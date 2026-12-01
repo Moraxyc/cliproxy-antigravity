@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -326,9 +327,13 @@ func canonContent(raw json.RawMessage) string {
 
 // canonText drops all whitespace: streamed replies come back split into parts at arbitrary points,
 // sometimes mid-word, so only the non-space characters are stable.
+// Magic Context prefixes echoed history with "§N§ " tags (sometimes mangled as `§N">§`) that were
+// never in the reply agy produced, so they are dropped before fingerprinting.
 func canonText(raw json.RawMessage) string {
-	return strings.Join(strings.Fields(canonContent(raw)), "")
+	return strings.Join(strings.Fields(magicContextTagRe.ReplaceAllString(canonContent(raw), "")), "")
 }
+
+var magicContextTagRe = regexp.MustCompile(`§\d+(?:">)?§`)
 
 func canonToolCalls(raw json.RawMessage) []string {
 	if len(raw) == 0 || string(raw) == "null" {

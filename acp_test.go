@@ -794,3 +794,21 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 		t.Fatalf("expected cached ACP session to be restored after 413 error, got %+v", restored)
 	}
 }
+
+func TestConvKeyIgnoresMagicContextTags(t *testing.T) {
+	plain := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"hello there"`)},
+	}
+	tagged := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"§3§ hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`[{"type":"text","text":"§4§ hello"},{"type":"text","text":"§5\">§ there"}]`)},
+	}
+	if convKey("s", nil, plain) != convKey("s", nil, tagged) {
+		t.Fatal("Magic Context tags changed the conversation key")
+	}
+	dropped := []chatMessage{plain[0], {Role: "assistant", Content: json.RawMessage(`"[dropped §4§]"`)}}
+	if convKey("s", nil, plain) == convKey("s", nil, dropped) {
+		t.Fatal("dropped placeholder must not match the original reply")
+	}
+}
