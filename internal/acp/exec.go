@@ -40,12 +40,12 @@ func BuildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg conf
 	var prompt string
 	toolFormat := config.EffectiveToolCallFormat(cfg)
 	if splitSystem {
-		systemPrompt, prompt, err = openai.BuildChatPromptSplitFor(chatReq, cfg.Workdir, &attachments, toolFormat)
+		systemPrompt, prompt, err = openai.BuildChatPromptSplit(chatReq, cfg.Workdir, &attachments, toolFormat)
 		if err == nil && systemPrompt != "" {
 			systemPrompt = cfg.SanitizeSystemPrompt(systemPrompt)
 		}
 	} else {
-		prompt, err = openai.BuildChatPromptWithAttachmentsFor(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, toolFormat)
+		prompt, err = openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, toolFormat)
 	}
 	if err != nil {
 		return nil, "", nil, "", err
@@ -62,9 +62,9 @@ func BuildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg conf
 			return nil, "", nil, "", err
 		}
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
+			text = openai.FileHandoffPromptSystemSplit(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		} else {
-			text = openai.FileHandoffPromptForFormat(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
+			text = openai.FileHandoffPrompt(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
@@ -83,7 +83,7 @@ func StagePrompt(cfg config.Config, opts agy.Options, prompt string, msgCount, t
 		log.Printf("cliproxy-antigravity: cannot stage oversized acp prompt: %v", err)
 	}
 	log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel)
-	return "", openai.PromptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, msgCount, toolCount)
+	return "", openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, msgCount, toolCount)
 }
 
 const acpWarningGuardMaxBytes = 1024
@@ -232,7 +232,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy
 	declared := openai.DeclaredToolNames(req.Payload)
 	toolCalls, isToolCall := openai.ExtractToolCallsWithSchemas(result.Response, len(declared) > 0, declared, openai.DeclaredToolSchemas(req.Payload))
 	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
-	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
+	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
 	return result, nil
 }
 
@@ -329,7 +329,7 @@ func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Op
 	if isToolCall {
 		retainedContent = filter.EmittedText()
 	}
-	plan.retainConvWithContent(conv, fullResponse, retainedContent, toolCalls, isToolCall)
+	plan.retainConv(conv, fullResponse, retainedContent, toolCalls, isToolCall)
 	if isToolCall {
 		if err := out.Emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {
 			out.CloseError(err)

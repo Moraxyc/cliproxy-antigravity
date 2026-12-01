@@ -25,7 +25,7 @@ func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (str
 	if err != nil {
 		return "", err
 	}
-	return BuildChatPrompt(req, nativeID, workdir)
+	return BuildChatPromptWithAttachments(req, nativeID, workdir, false, nil, config.ToolCallFormatTag)
 }
 
 func TestBuildPromptPreservesConversationRoles(t *testing.T) {
@@ -144,7 +144,7 @@ func TestExtractToolCalls(t *testing.T) {
 
 func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 	for _, response := range []string{"", "   \n\t "} {
-		_, err := MakeChatCompletion("agy/gemini-4-argon-high", nil, agy.Result{
+		_, err := MakeChatCompletion("agy/gemini-4-argon-high", nil, nil, agy.Result{
 			Status:   "SUCCESS",
 			Response: response,
 		})
@@ -162,7 +162,7 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
-	raw, err := MakeChatCompletion("gemini-3.8-flash-high", nil, agy.Result{
+	raw, err := MakeChatCompletion("gemini-3.8-flash-high", nil, nil, agy.Result{
 		Status:   "SUCCESS",
 		Response: "```tool_calls\n[{\"name\":\"search\",\"arguments\":{\"query\":\"golang\"}}]\n```",
 	})
@@ -189,7 +189,7 @@ func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsUsageAndConversation(t *testing.T) {
-	raw, err := MakeChatCompletion("agy/test", nil, agy.Result{
+	raw, err := MakeChatCompletion("agy/test", nil, nil, agy.Result{
 		ConversationID: "conv-xyz-99",
 		Status:         "SUCCESS",
 		Response:       "done",
@@ -478,7 +478,7 @@ func TestResolveToolNameSkipsAmbiguousNamespace(t *testing.T) {
 }
 
 func TestNormalizeToolCallsRewritesAlias(t *testing.T) {
-	raw, err := MakeChatCompletion("agy/test", []string{"read", "subagent"}, agy.Result{
+	raw, err := MakeChatCompletion("agy/test", []string{"read", "subagent"}, nil, agy.Result{
 		Status:   "SUCCESS",
 		Response: "```tool_calls\n[{\"name\":\"Agent\",\"arguments\":{\"agent\":\"scout\",\"task\":\"look\"}}]\n```",
 	})
@@ -563,7 +563,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err := BuildChatPrompt(req, "", "")
+	prompt, err := BuildChatPromptWithAttachments(req, "", "", false, nil, config.ToolCallFormatTag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,15 +576,15 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 }
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
-	withoutTools := FileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false)
+	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false, config.ToolCallFormatTag)
 	if strings.Contains(withoutTools, "tool_call") {
 		t.Fatalf("did not expect tool_call instructions when hasTools=false: %s", withoutTools)
 	}
-	withTools := FileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true)
+	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatTag)
 	if !strings.Contains(withTools, "<tool_call>") {
 		t.Fatalf("expected <tool_call> instructions when hasTools=true: %s", withTools)
 	}
-	withJSONTools := FileHandoffPromptForFormat("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatJSON)
+	withJSONTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatJSON)
 	if !strings.Contains(withJSONTools, "tool_calls") {
 		t.Fatalf("expected tool_calls instructions in json mode: %s", withJSONTools)
 	}
@@ -597,7 +597,7 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged, err := BuildChatPromptFor(req, "", "", true)
+	staged, err := BuildChatPromptWithAttachments(req, "", "", true, nil, config.ToolCallFormatTag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +612,7 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), 1234)
+	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), 1234, true, config.ToolCallFormatTag)
 	if !strings.Contains(handoff, "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
@@ -662,22 +662,6 @@ func TestWritePromptFileIsolatesEachTurn(t *testing.T) {
 	RemoveStagedPrompt(second)
 	if entries, _ := os.ReadDir(PromptStagingDir()); len(entries) != 0 {
 		t.Fatalf("staging root not empty: %v", entries)
-	}
-}
-
-func TestIsPathUnder(t *testing.T) {
-	base := filepath.Join(string(filepath.Separator), "home", "user")
-	cases := map[string]bool{
-		filepath.Join(base, "cliproxy-prompts"): true,
-		base:                                    true,
-		filepath.Join(base, "cliproxy-prompts", "x"):                         true,
-		filepath.Join(string(filepath.Separator), "tmp", "cliproxy-prompts"): false,
-		filepath.Join(string(filepath.Separator), "home", "user2"):           false,
-	}
-	for path, want := range cases {
-		if got := isPathUnder(path, base); got != want {
-			t.Fatalf("isPathUnder(%q, %q) = %v, want %v", path, base, got, want)
-		}
 	}
 }
 

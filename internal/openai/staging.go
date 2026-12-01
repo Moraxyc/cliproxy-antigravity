@@ -157,15 +157,7 @@ func RemoveStagedPrompt(path string) {
 }
 
 // FileHandoffPrompt is the short inline prompt sent when the request is staged.
-func FileHandoffPrompt(path string, promptBytes int) string {
-	return FileHandoffPromptFor(path, promptBytes, true)
-}
-
-func FileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
-	return FileHandoffPromptForFormat(path, promptBytes, hasTools, config.ToolCallFormatTag)
-}
-
-func FileHandoffPromptForFormat(path string, promptBytes int, hasTools bool, toolFormat string) string {
+func FileHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
@@ -184,11 +176,7 @@ func FileHandoffPromptForFormat(path string, promptBytes int, hasTools bool, too
 	return b.String()
 }
 
-func FileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool) string {
-	return FileHandoffPromptSystemSplitFor(path, promptBytes, hasTools, config.ToolCallFormatTag)
-}
-
-func FileHandoffPromptSystemSplitFor(path string, promptBytes int, hasTools bool, toolFormat string) string {
+func FileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) are stored in the file %s .\n", promptBytes, path)
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
@@ -203,21 +191,4 @@ func FileHandoffPromptSystemSplitFor(path string, promptBytes int, hasTools bool
 	}
 	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
 	return b.String()
-}
-
-// isPathUnder reports whether path is base or below it, comparing cleaned paths.
-func isPathUnder(path, base string) bool {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return false
-	}
-	absBase, err := filepath.Abs(base)
-	if err != nil {
-		return false
-	}
-	absPath, absBase = filepath.Clean(absPath), filepath.Clean(absBase)
-	if absPath == absBase {
-		return true
-	}
-	return strings.HasPrefix(absPath, absBase+string(filepath.Separator))
 }

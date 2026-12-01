@@ -88,11 +88,7 @@ func RemoveStagedPrompt(cfg config.Config, path string) {
 
 // FollowUpHandoffPrompt is sent on a continued session, whose opening prompt may have forbidden
 // file access, so it lifts that rule for exactly this file.
-func FollowUpHandoffPrompt(path string, promptBytes int, hasTools bool) string {
-	return FollowUpHandoffPromptFor(path, promptBytes, hasTools, config.ToolCallFormatTag)
-}
-
-func FollowUpHandoffPromptFor(path string, promptBytes int, hasTools bool, toolFormat string) string {
+func FollowUpHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", promptBytes, path)
 	b.WriteString("For this turn only, you may read exactly that one file, overriding the earlier rule against reading files. Read it in full with your file-reading tool, using offset/limit until you have consumed every line. Do not read any other file.\n")

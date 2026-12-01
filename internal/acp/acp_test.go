@@ -156,7 +156,7 @@ func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 
 func TestACPFollowUpPromptGuardsSlashCommands(t *testing.T) {
 	msg := []openai.Message{{Role: "user", Content: json.RawMessage(`"/usage"`)}}
-	out, err := openai.BuildFollowUpPrompt(msg, false, "", nil)
+	out, err := openai.BuildFollowUpPrompt(msg, false, "", nil, config.ToolCallFormatTag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestACPFollowUpPromptGuardsSlashCommands(t *testing.T) {
 	}
 
 	normal := []openai.Message{{Role: "user", Content: json.RawMessage(`"normal question"`)}}
-	out2, err := openai.BuildFollowUpPrompt(normal, false, "", nil)
+	out2, err := openai.BuildFollowUpPrompt(normal, false, "", nil, config.ToolCallFormatTag)
 	if err != nil || out2 != "normal question" {
 		t.Fatalf("normal follow-up = %q, %v", out2, err)
 	}
@@ -212,7 +212,7 @@ func TestACPPlanSessionReuseSkipsHistoricalAttachmentFetch(t *testing.T) {
 	}
 	fakeClient := &acpClient{dead: make(chan struct{})}
 	plan1 := &Plan{scope: ConvScope(cfg, opts), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfg}
-	plan1.retainConv(&Conv{client: fakeClient, sessionID: "sess-hist"}, "saw it", nil, false)
+	plan1.retainConv(&Conv{client: fakeClient, sessionID: "sess-hist"}, "saw it", "", nil, false)
 	t.Cleanup(DropAllConvs)
 
 	// Subsequent turn includes the old expired URL in history: PlanRequest must hit reuse without fetching it.
@@ -279,7 +279,7 @@ func TestACPFollowUpMediaFailureKeepsRetainedSessionAndWorkdirScope(t *testing.T
 	var closeBuf bytes.Buffer
 	fakeClient := &acpClient{dead: make(chan struct{}), in: nopWriteCloserBuf{&closeBuf}}
 	plan1 := &Plan{scope: ConvScope(cfgA, opts), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfgA}
-	plan1.retainConv(&Conv{client: fakeClient, sessionID: "sess-retain"}, "saw it", nil, false)
+	plan1.retainConv(&Conv{client: fakeClient, sessionID: "sess-retain"}, "saw it", "", nil, false)
 	t.Cleanup(DropAllConvs)
 
 	turn2DifferentWorkdir := pluginabi.ExecutorRequest{
@@ -359,7 +359,7 @@ func TestACPMessageContentReleasesEarlierMediaOnInvalidBlockTypeAndVideoStringUR
 		{Role: "user", Content: json.RawMessage(`{"unexpected":"object"}`)},
 	}
 	var attachments []media.PromptBlock
-	_, err = openai.BuildFollowUpPrompt(msgs, false, workdir, &attachments)
+	_, err = openai.BuildFollowUpPrompt(msgs, false, workdir, &attachments, config.ToolCallFormatTag)
 	if err == nil {
 		t.Fatal("expected error for object content")
 	}

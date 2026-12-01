@@ -205,11 +205,11 @@ func TestBuildChatPromptSplitForToolCallFormat(t *testing.T) {
 		Messages: []Message{{Role: "user", Content: json.RawMessage(`"hi"`)}},
 		Tools:    tools,
 	}
-	sysTag, _, err := BuildChatPromptSplitFor(req, "", nil, config.ToolCallFormatTag)
+	sysTag, _, err := BuildChatPromptSplit(req, "", nil, config.ToolCallFormatTag)
 	if err != nil || !strings.Contains(sysTag, "<tool_call name=") || strings.Contains(sysTag, fence+"tool_calls") {
 		t.Fatalf("tag system prompt unexpected: err=%v\n%s", err, sysTag)
 	}
-	sysJSON, _, err := BuildChatPromptSplitFor(req, "", nil, config.ToolCallFormatJSON)
+	sysJSON, _, err := BuildChatPromptSplit(req, "", nil, config.ToolCallFormatJSON)
 	if err != nil || !strings.Contains(sysJSON, fence+"tool_calls") {
 		t.Fatalf("json system prompt unexpected: err=%v\n%s", err, sysJSON)
 	}

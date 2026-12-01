@@ -40,10 +40,6 @@ func PrepareAgyExecution(req pluginabi.ExecutorRequest) (AgyExecution, error) {
 	return PrepareAgyExecutionWithOptions(req, true, true)
 }
 
-func PrepareAgyExecutionWithDiscovery(req pluginabi.ExecutorRequest, discover bool) (AgyExecution, error) {
-	return PrepareAgyExecutionWithOptions(req, discover, true)
-}
-
 func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, applyPromptLimit bool) (AgyExecution, error) {
 	cfg, err := config.WithAccount(config.Current(), req.AuthMetadata)
 	if err != nil {
@@ -69,7 +65,7 @@ func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, app
 		}
 	}
 	toolFormat := config.EffectiveToolCallFormat(cfg)
-	prompt, err := openai.BuildChatPromptWithAttachmentsFor(chatReq, nativeID, cfg.Workdir, false, nil, toolFormat)
+	prompt, err := openai.BuildChatPromptWithAttachments(chatReq, nativeID, cfg.Workdir, false, nil, toolFormat)
 	if err != nil {
 		return AgyExecution{}, err
 	}
@@ -77,9 +73,9 @@ func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, app
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == config.PromptActionError {
 			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-			return AgyExecution{}, openai.PromptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+			return AgyExecution{}, openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := openai.BuildChatPromptWithAttachmentsFor(chatReq, nativeID, cfg.Workdir, true, nil, toolFormat)
+		staged, buildErr := openai.BuildChatPromptWithAttachments(chatReq, nativeID, cfg.Workdir, true, nil, toolFormat)
 		if buildErr != nil {
 			return AgyExecution{}, buildErr
 		}
@@ -89,7 +85,7 @@ func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, app
 			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = openai.FileHandoffPromptForFormat(path, len(staged), len(chatReq.Tools) > 0, toolFormat)
+		run.prompt = openai.FileHandoffPrompt(path, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		run.stagedBytes = len(staged)
 		run.cleanup = func() { openai.RemoveStagedPrompt(path) }
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {

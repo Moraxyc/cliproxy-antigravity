@@ -24,23 +24,9 @@ const (
 	BridgeReadPolicyHybrid = "You have no filesystem, shell, network, or editor tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Never leave the reply empty.\n\n"
 )
 
-func BuildChatPrompt(req CompletionRequest, convID, workdir string) (string, error) {
-	return BuildChatPromptWithAttachments(req, convID, workdir, false, nil)
-}
-
-// BuildChatPromptFor renders the forwarded prompt. When staged is true the
-// preamble permits reading the single request file that the handoff names.
-func BuildChatPromptFor(req CompletionRequest, convID, workdir string, staged bool) (string, error) {
-	return BuildChatPromptWithAttachments(req, convID, workdir, staged, nil)
-}
-
 // BuildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
-func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock) (string, error) {
-	return BuildChatPromptWithAttachmentsFor(req, convID, workdir, staged, attachments, config.ToolCallFormatTag)
-}
-
-func BuildChatPromptWithAttachmentsFor(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
+func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -78,7 +64,7 @@ func BuildChatPromptWithAttachmentsFor(req CompletionRequest, convID, workdir st
 		if len(tools) > 20 {
 			tools = tools[:20]
 		}
-		WriteToolInstructionFor(&b, tools, toolFormat)
+		WriteToolInstruction(&b, tools, toolFormat)
 	}
 
 	for i, msg := range messages {
@@ -141,11 +127,7 @@ func messageHasAttachments(raw json.RawMessage) bool {
 // BuildChatPromptSplit separates bridge preamble, client tool declarations, and leading
 // system/developer messages into systemPrompt (for ACP _meta.antigravity.systemPrompt.append)
 // while keeping the conversation transcript and attachments in userPrompt.
-func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]media.PromptBlock) (string, string, error) {
-	return BuildChatPromptSplitFor(req, workdir, attachments, config.ToolCallFormatTag)
-}
-
-func BuildChatPromptSplitFor(req CompletionRequest, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, string, error) {
+func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, string, error) {
 	splitIdx := 0
 	for splitIdx < len(req.Messages) {
 		msg := req.Messages[splitIdx]
@@ -174,7 +156,7 @@ func BuildChatPromptSplitFor(req CompletionRequest, workdir string, attachments 
 		if len(tools) > 20 {
 			tools = tools[:20]
 		}
-		WriteToolInstructionFor(&sysB, tools, toolFormat)
+		WriteToolInstruction(&sysB, tools, toolFormat)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := MessageContent(msg.Content, workdir, nil)
@@ -247,11 +229,7 @@ func BuildChatPromptSplitFor(req CompletionRequest, workdir string, attachments 
 	return strings.TrimRight(sysB.String(), "\n"), userB.String(), nil
 }
 
-func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock) (string, error) {
-	return BuildFollowUpPromptFor(messages, hasTools, workdir, attachments, config.ToolCallFormatTag)
-}
-
-func BuildFollowUpPromptFor(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
+func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
 	if !hasTools && len(messages) == 1 && CanonRole(messages[0].Role) == "user" {
 		content, err := MessageContent(messages[0].Content, workdir, attachments)
 		if err != nil {
@@ -291,11 +269,7 @@ func BuildFollowUpPromptFor(messages []Message, hasTools bool, workdir string, a
 }
 
 // WriteToolInstruction renders the client-side tool calling contract.
-func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage) {
-	WriteToolInstructionFor(b, tools, config.ToolCallFormatTag)
-}
-
-func WriteToolInstructionFor(b *strings.Builder, tools []json.RawMessage, format string) {
+func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage, format string) {
 	if format != config.ToolCallFormatJSON {
 		writeTagToolInstruction(b, tools)
 		return

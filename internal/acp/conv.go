@@ -164,11 +164,6 @@ func (p *Plan) ensureFullFor(splitSystem bool) ([]media.PromptBlock, string, err
 	return p.full, p.systemPrompt, nil
 }
 
-func (p *Plan) EnsureFull() ([]media.PromptBlock, error) {
-	blocks, _, err := p.ensureFullFor(false)
-	return blocks, err
-}
-
 // Release frees the request's media references and staged prompt files once the turn is over.
 func (p *Plan) Release() {
 	p.clearFullArtifacts()
@@ -244,13 +239,13 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config.Con
 		following := chatReq.Messages[last+1:]
 		hasTools := len(chatReq.Tools) > 0
 		toolFormat := config.EffectiveToolCallFormat(cfg)
-		text, err := openai.BuildFollowUpPromptFor(following, hasTools, cfg.Workdir, &attachments, toolFormat)
+		text, err := openai.BuildFollowUpPrompt(following, hasTools, cfg.Workdir, &attachments, toolFormat)
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
 			staged := openai.SanitizeStagedPrompt(text)
 			var path string
 			if path, err = StagePrompt(cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
-				text = FollowUpHandoffPromptFor(path, len(staged), hasTools, toolFormat)
+				text = FollowUpHandoffPrompt(path, len(staged), hasTools, toolFormat)
 			} else {
 				media.ReleaseRefs(media.PathsFromBlocks(attachments))
 			}
@@ -276,11 +271,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config.Con
 }
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
-func (p *Plan) retainConv(conv *Conv, reply string, toolCalls []openai.ToolCall, isToolCall bool) {
-	p.retainConvWithContent(conv, reply, "", toolCalls, isToolCall)
-}
-
-func (p *Plan) retainConvWithContent(conv *Conv, reply, emittedContent string, toolCalls []openai.ToolCall, isToolCall bool) {
+func (p *Plan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []openai.ToolCall, isToolCall bool) {
 	if conv == nil {
 		return
 	}
