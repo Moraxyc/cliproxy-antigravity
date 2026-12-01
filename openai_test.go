@@ -1151,3 +1151,137 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 		t.Fatalf("expected stream to close with %v, got %v", emitErr, closedErr)
 	}
 }
+
+func TestExtractToolCallsFencedVariants(t *testing.T) {
+	// Bare leading ``` fence is recovered when tools are declared, ignored otherwise.
+	bareLeading := "```\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
+	if calls, ok := extractToolCalls(bareLeading, true); !ok || len(calls) != 1 || calls[0].Function.Name != "read" {
+		t.Fatalf("leading bare fence not recovered: ok=%v calls=%+v", ok, calls)
+	}
+	if _, ok := extractToolCalls(bareLeading, false); ok {
+		t.Fatalf("leading bare fence must not become a tool call when allowBare=false")
+	}
+
+	// Singular tool_call, 4-backtick fence, uppercase JSON, tilde fence, and nested fence.
+	variants := []string{
+		"```tool_call\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]\n```",
+		"````tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo ```md```\"}}]\n````",
+		"```JSON\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]\n```",
+		"~~~tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]\n~~~",
+		"```\n```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]\n```\n```",
+		"```\n```json\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]\n```\n```",
+		"Do not mention ```tool_calls``` inline.\n\n```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]\n```",
+	}
+	for _, resp := range variants {
+		calls, ok := extractToolCalls(resp, true)
+		if !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+			t.Fatalf("variant failed: %q -> ok=%v calls=%+v", resp, ok, calls)
+		}
+	}
+
+	// Terminal ```json or bare ``` after leading status/prose when allowBare=true.
+	for _, resp := range []string{
+		"⏵ Reading file\n```json\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```",
+		"Let me check:\n\n```\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```",
+	} {
+		calls, ok := extractToolCalls(resp, true)
+		if !ok || len(calls) != 1 || calls[0].Function.Name != "read" {
+			t.Fatalf("terminal fence after prose failed: %q -> ok=%v calls=%+v", resp, ok, calls)
+		}
+	}
+
+	// Terminal ```json without arguments key must not hijack ordinary JSON data.
+	plainJSON := "Here is user object:\n\n```json\n{\"name\":\"alice\",\"age\":30}\n```"
+	if calls, ok := extractToolCalls(plainJSON, true); ok {
+		t.Fatalf("plain JSON object without arguments hijacked as tool call: %+v", calls)
+	}
+
+	// OpenAI wrapper shapes + concatenated JSON objects inside ```tool_calls.
+	wrapped := "```tool_calls\n{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"x\"}}}]}\n```"
+	if calls, ok := extractToolCalls(wrapped, true); !ok || len(calls) != 1 || calls[0].Function.Name != "read" {
+		t.Fatalf("wrapped tool_calls failed: ok=%v calls=%+v", ok, calls)
+	}
+	multi := "```tool_calls\n{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}\n{\"name\":\"read\",\"arguments\":{\"path\":\"b\"}}\n```"
+	if calls, ok := extractToolCalls(multi, true); !ok || len(calls) != 2 {
+		t.Fatalf("concatenated objects failed: ok=%v calls=%+v", ok, calls)
+	}
+
+	// Invalid JSON mistakes commonly emitted by models inside ```tool_calls: \', \d, raw newlines, trailing commas.
+	escapedSingleQuote := "```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"python3 -c \\\"o.get(\\'k\\')\\\"\",},},]\n```"
+	calls, ok := extractToolCalls(escapedSingleQuote, true)
+	if !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+		t.Fatalf("invalid \\' + trailing comma not recovered: ok=%v calls=%+v", ok, calls)
+	}
+	var parsedArgs struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &parsedArgs); err != nil || parsedArgs.Command != "python3 -c \"o.get('k')\"" {
+		t.Fatalf("unexpected repaired command: err=%v cmd=%q", err, parsedArgs.Command)
+	}
+
+	regexEscapeAndRawNewline := "```tool_calls\n[{\"name\":\"grep\",\"arguments\":{\"pattern\":\"\\d+\",\"note\":\"line1\nline2\"}}]\n```"
+	grepCalls, ok := extractToolCalls(regexEscapeAndRawNewline, true)
+	if !ok || len(grepCalls) != 1 || grepCalls[0].Function.Name != "grep" {
+		t.Fatalf("regex escape + raw newline not recovered: ok=%v calls=%+v", ok, grepCalls)
+	}
+	var grepArgs struct {
+		Pattern string `json:"pattern"`
+		Note    string `json:"note"`
+	}
+	if err := json.Unmarshal([]byte(grepCalls[0].Function.Arguments), &grepArgs); err != nil || grepArgs.Pattern != "\\d+" || grepArgs.Note != "line1\nline2" {
+		t.Fatalf("unexpected repaired grep args: err=%v args=%+v", err, grepArgs)
+	}
+
+	// Backslash before raw newline (e.g. shell line continuation) inside string.
+	backslashRawNewline := "```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"git commit -- \\\n  a.nix \\\n  b.nix\",\"timeout\":60}}]\n```"
+	contCalls, ok := extractToolCalls(backslashRawNewline, true)
+	if !ok || len(contCalls) != 1 || contCalls[0].Function.Name != "bash" {
+		t.Fatalf("backslash+raw newline not recovered: ok=%v calls=%+v", ok, contCalls)
+	}
+	var contArgs struct {
+		Command string `json:"command"`
+		Timeout int    `json:"timeout"`
+	}
+	if err := json.Unmarshal([]byte(contCalls[0].Function.Arguments), &contArgs); err != nil || contArgs.Command != "git commit -- \\\n  a.nix \\\n  b.nix" || contArgs.Timeout != 60 {
+		t.Fatalf("unexpected repaired continuation args: err=%v args=%+v", err, contArgs)
+	}
+
+	// Extra stray closing brace before array end.
+	extraBrace := "```tool_calls\n[{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 1;\"}}}\n]\n```"
+	if braceCalls, ok := extractToolCalls(extraBrace, true); !ok || len(braceCalls) != 1 || braceCalls[0].Function.Name != "codemode" {
+		t.Fatalf("stray closing brace not recovered: ok=%v calls=%+v", ok, braceCalls)
+	}
+
+	// Unescaped double quotes inside string values: even count (Nix snippet) + odd count (regex [^"]).
+	unescapedNix := "```tool_calls\n[{\"name\":\"write\",\"arguments\":{\"path\":\"pkg.nix\",\"content\":\"pname = \"arcmd\";\\nver = \"1.0\";\"}}]\n```"
+	nixCalls, ok := extractToolCalls(unescapedNix, true)
+	if !ok || len(nixCalls) != 1 || nixCalls[0].Function.Name != "write" {
+		t.Fatalf("unescaped quotes in Nix content not recovered: ok=%v calls=%+v", ok, nixCalls)
+	}
+	var nixArgs struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(nixCalls[0].Function.Arguments), &nixArgs); err != nil || nixArgs.Path != "pkg.nix" || nixArgs.Content != "pname = \"arcmd\";\nver = \"1.0\";" {
+		t.Fatalf("unexpected repaired Nix args: err=%v args=%+v", err, nixArgs)
+	}
+
+	oddQuoteRegex := "```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"grep -oE 'pkg_[^\"]+\\.deb'\",\"timeout\":20}},{\"name\":\"read\",\"arguments\":{\"path\":\"x\"}}]\n```"
+	oddCalls, ok := extractToolCalls(oddQuoteRegex, true)
+	if !ok || len(oddCalls) != 2 || oddCalls[0].Function.Name != "bash" || oddCalls[1].Function.Name != "read" {
+		t.Fatalf("odd unescaped quote with ] not recovered: ok=%v calls=%+v", ok, oddCalls)
+	}
+	var oddArgs struct {
+		Command string `json:"command"`
+		Timeout int    `json:"timeout"`
+	}
+	if err := json.Unmarshal([]byte(oddCalls[0].Function.Arguments), &oddArgs); err != nil || oddArgs.Command != "grep -oE 'pkg_[^\"]+\\.deb'" || oddArgs.Timeout != 20 {
+		t.Fatalf("unexpected repaired regex args: err=%v args=%+v", err, oddArgs)
+	}
+
+	// Bare (unfenced) JSON array containing odd unescaped quote + ] inside string.
+	bareOddQuote := "[{\"name\":\"bash\",\"arguments\":{\"command\":\"grep -oE '[^\"]+'\"}}]"
+	if bareCalls, ok := extractToolCalls(bareOddQuote, true); !ok || len(bareCalls) != 1 || bareCalls[0].Function.Name != "bash" {
+		t.Fatalf("bare odd unescaped quote not recovered: ok=%v calls=%+v", ok, bareCalls)
+	}
+}
