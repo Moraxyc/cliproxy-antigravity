@@ -226,6 +226,9 @@ func TestClassifyAgyErrorStructured(t *testing.T) {
 	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
 		t.Fatalf("unexpected error: %#v", pe)
 	}
+	if pe.RetryAfterSeconds != 84*3600+11*60+49 {
+		t.Fatalf("expected retry-after 303109s from error text, got %d", pe.RetryAfterSeconds)
+	}
 	if strings.Contains(pe.Message, "AGY_ERROR") {
 		t.Fatalf("structured line leaked into message: %q", pe.Message)
 	}
@@ -289,3 +292,110 @@ func TestParsePluginConfigLimits(t *testing.T) {
 		t.Fatalf("unexpected defaults: %#v", def)
 	}
 }
+
+func TestClassifyAgyErrorExtractsRetryAfter(t *testing.T) {
+	pe := asPluginError(classifyAgyError(errors.New("You have exhausted your capacity on this model. Your limit will reset after 4h59m10s."), ""))
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("capacity exhausted = %#v", pe)
+	}
+	if pe.RetryAfterSeconds != 4*3600+59*60+10 {
+		t.Fatalf("RetryAfterSeconds = %d, want %d", pe.RetryAfterSeconds, 4*3600+59*60+10)
+	}
+
+	resetAt := time.Now().Add(5 * time.Hour).UTC().Truncate(time.Second)
+	peTS := asPluginError(classifyAgyError(errors.New("Model capacity exhausted; resets at "+resetAt.Format(time.RFC3339)), ""))
+	if peTS.HTTPStatus != http.StatusTooManyRequests || peTS.RetryAfterSeconds <= 0 {
+		t.Fatalf("expected 429 with positive retry-after from timestamp, got %#v", peTS)
+	}
+
+	// Context/token limit errors must never be misclassified as 429 rate limits.
+	peCtx := asPluginError(classifyAgyError(errors.New("context token limit exceeded"), ""))
+	if peCtx.HTTPStatus == http.StatusTooManyRequests {
+		t.Fatalf("context limit misclassified as 429: %#v", peCtx)
+	}
+}
+
+func TestHandleExecutionErrorEnriches5hFromUsageAndEnforcesGroup(t *testing.T) {
+	reset5h := time.Now().Add(4*time.Hour + 45*time.Minute).UTC().Format(time.RFC3339)
+	initial := agyLimits{
+		Groups: []agyLimitGroup{{
+			Name:        "Gemini Models",
+			Description: "Models within this group: Gemini 3.8 Flash, Gemini 4 Hydrogen (XHigh)",
+			Buckets: []agyLimitBucket{
+				{ID: "gemini-5h", Window: "5h", RemainingFraction: float64Ptr(0.1), ResetTime: reset5h},
+			},
+		}},
+	}
+	exhausted := agyLimits{
+		Groups: []agyLimitGroup{{
+			Name:        "Gemini Models",
+			Description: "Models within this group: Gemini 3.8 Flash, Gemini 4 Hydrogen (XHigh)",
+			Buckets: []agyLimitBucket{
+				{ID: "gemini-5h", Window: "5h", RemainingFraction: float64Ptr(0), ResetTime: reset5h},
+			},
+		}},
+	}
+
+	step := 0
+	prev := fetchLimitsFunc
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		step++
+		if step == 1 {
+			return initial, nil
+		}
+		return exhausted, nil
+	}
+	invalidateLimits()
+	t.Cleanup(func() {
+		fetchLimitsFunc = prev
+		invalidateLimits()
+	})
+
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	cfg.AccountHome = "/tmp/acct-5h"
+	_, _, _ = currentLimits(cfg)
+
+	// Error without duration in msg should refresh /usage and pick up 5h reset_time.
+	err := handleExecutionError(cfg, "gemini-4-hydrogen", pRetryableError("agy_rate_limit", "RESOURCE_EXHAUSTED", http.StatusTooManyRequests))
+	pe := asPluginError(err)
+	if pe.RetryAfterSeconds < 4*3600 {
+		t.Fatalf("expected ~5h RetryAfterSeconds, got %d", pe.RetryAfterSeconds)
+	}
+
+	// Another model in the same group is immediately blocked by checkModelLimits.
+	blocked := asPluginError(checkModelLimits(cfg, "gemini-3.8-flash"))
+	if blocked.HTTPStatus != http.StatusTooManyRequests || blocked.Code != "agy_quota_exhausted" || blocked.RetryAfterSeconds < 4*3600 {
+		t.Fatalf("expected sibling model to inherit 5h cooldown, got %#v", blocked)
+	}
+}
+
+func TestHandleExecutionErrorRecordsRuntime5hWhenUsageLagging(t *testing.T) {
+	lagging := agyLimits{
+		Groups: []agyLimitGroup{{
+			Name:        "Claude + GPT models",
+			Description: "Models within this group: Claude Sonnet 4.6, Claude Opus 4.6",
+			Buckets: []agyLimitBucket{
+				{ID: "3p-5h", Window: "5h", Disabled: true, RemainingFraction: float64Ptr(1)},
+			},
+		}},
+	}
+	stubLimits(t, lagging, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	cfg.AccountHome = "/tmp/acct-lagging"
+	_, _, _ = currentLimits(cfg)
+
+	orig := classifyAgyError(errors.New("Individual quota reached. Resets in 4h55m0s."), "")
+	pe := asPluginError(handleExecutionError(cfg, "claude-sonnet-4-6", orig))
+	if pe.RetryAfterSeconds != 4*3600+55*60 {
+		t.Fatalf("RetryAfterSeconds = %d", pe.RetryAfterSeconds)
+	}
+
+	blocked := asPluginError(checkModelLimits(cfg, "claude-opus-4-6-thinking"))
+	if blocked.HTTPStatus != http.StatusTooManyRequests || blocked.Code != "agy_quota_exhausted" || blocked.RetryAfterSeconds <= 4*3600 {
+		t.Fatalf("expected runtime 5h cooldown for sibling model, got %#v", blocked)
+	}
+}
+
+func float64Ptr(v float64) *float64 { return &v }

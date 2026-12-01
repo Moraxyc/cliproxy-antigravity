@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1192,6 +1195,90 @@ type agyStructuredError struct {
 	Reason     string `json:"reason"`
 }
 
+var (
+	resetDurationPhraseRe = regexp.MustCompile(`(?i)(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+([0-9][0-9a-zA-Z.\s,]*?)(?:\.|,|;|$|\n)`)
+	resetAtPhraseRe       = regexp.MustCompile(`(?i)(?:resets?\s+at|reset[_ ]?time[:= ]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
+	durationTokenRe       = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s|ms)\b`)
+)
+
+func parseDurationFlexible(raw string) (time.Duration, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return d, true
+	}
+	matches := durationTokenRe.FindAllStringSubmatch(s, -1)
+	if len(matches) == 0 {
+		return 0, false
+	}
+	var total time.Duration
+	for _, m := range matches {
+		val, err := strconv.ParseFloat(m[1], 64)
+		if err != nil || val < 0 {
+			continue
+		}
+		switch strings.ToLower(m[2]) {
+		case "d", "day", "days":
+			total += time.Duration(val * float64(24*time.Hour))
+		case "h", "hr", "hrs", "hour", "hours":
+			total += time.Duration(val * float64(time.Hour))
+		case "m", "min", "mins", "minute", "minutes":
+			total += time.Duration(val * float64(time.Minute))
+		case "s", "sec", "secs", "second", "seconds":
+			total += time.Duration(val * float64(time.Second))
+		case "ms":
+			total += time.Duration(val * float64(time.Millisecond))
+		}
+	}
+	if total <= 0 {
+		return 0, false
+	}
+	return total, true
+}
+
+func secondsFromResetTimestamp(raw string, now time.Time) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if ts, err := time.Parse(layout, s); err == nil && ts.After(now) {
+			return int(math.Ceil(ts.Sub(now).Seconds()))
+		}
+	}
+	return 0
+}
+
+func extractRetryAfterSeconds(msg string, now time.Time) int {
+	if m := resetAtPhraseRe.FindStringSubmatch(msg); len(m) == 2 {
+		if secs := secondsFromResetTimestamp(m[1], now); secs > 0 {
+			return secs
+		}
+	}
+	for _, m := range resetDurationPhraseRe.FindAllStringSubmatch(msg, -1) {
+		if len(m) != 2 {
+			continue
+		}
+		if d, ok := parseDurationFlexible(m[1]); ok && d > 0 {
+			return int(math.Ceil(d.Seconds()))
+		}
+	}
+	return 0
+}
+
+func isQuotaExhaustionMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") {
+		return true
+	}
+	if strings.Contains(lower, "exhausted") && (strings.Contains(lower, "capacity") || (!strings.Contains(lower, "context") && !strings.Contains(lower, "token") && strings.Contains(lower, "limit"))) {
+		return true
+	}
+	return !strings.Contains(lower, "context") && !strings.Contains(lower, "token") && (strings.Contains(lower, "usage limit") || strings.Contains(lower, "limit reached") || strings.Contains(lower, "limit exceeded") || strings.Contains(lower, "credits balance") || strings.Contains(lower, "credit balance") || strings.Contains(lower, "spend cap") || strings.Contains(lower, "prepaid balance"))
+}
+
 const agyErrorPrefix = "AGY_ERROR:"
 
 // splitAgyStderr separates the last structured AGY_ERROR line from the human-readable stderr text.
@@ -1242,11 +1329,13 @@ func classifyAgyError(err error, stderr string) error {
 		return pRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
 	}
 
+	retryAfter := extractRetryAfterSeconds(msg, time.Now())
+
 	if hasStructured {
 		switch {
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			markLimitsStale()
-			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
+			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable, RetryAfterSeconds: retryAfter}
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
@@ -1259,14 +1348,14 @@ func classifyAgyError(err error, stderr string) error {
 	}
 
 	switch {
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
+	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), isQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
 		markLimitsStale()
-		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
+		return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pError(errorCodeRequestScoped, nonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):
 		return pError(errorCodeModelNotFound, nonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
-	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "credential"):
+	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "log back in"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "authentication"), strings.Contains(lower, "credential"):
 		return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 	default:
 		return &pluginError{Code: "agy_execution_error", Message: nonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
@@ -1380,7 +1469,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 		result, err := executeNonStreamACP(req, cfg, opts)
 		if err != nil {
-			return executorResponse{}, err
+			return executorResponse{}, handleExecutionError(cfg, opts.NativeModel, err)
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
@@ -1416,7 +1505,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		run.cleanup()
 	}
 	if err != nil {
-		return executorResponse{}, err
+		return executorResponse{}, handleExecutionError(cfg, opts.NativeModel, err)
 	}
 	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
@@ -1478,7 +1567,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		closePluginStream(streamID, classifyAgyError(err, stderr.String()))
+		closePluginStream(streamID, handleExecutionError(cfg, opts.NativeModel, classifyAgyError(err, stderr.String())))
 		return
 	}
 	activeProcesses.add(cmd)
@@ -1573,12 +1662,12 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 	if streamError != "" {
-		out.closeError(classifyAgyError(errors.New(streamError), stderr.String()))
+		out.closeError(handleExecutionError(cfg, opts.NativeModel, classifyAgyError(errors.New(streamError), stderr.String())))
 		return
 	}
 	if terminal == nil {
 		if waitErr != nil {
-			out.closeError(classifyAgyError(waitErr, stderr.String()))
+			out.closeError(handleExecutionError(cfg, opts.NativeModel, classifyAgyError(waitErr, stderr.String())))
 		} else {
 			out.closeError(pError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
 		}
@@ -1586,11 +1675,11 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	}
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := nonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
-		out.closeError(classifyAgyError(errors.New(msg), stderr.String()))
+		out.closeError(handleExecutionError(cfg, opts.NativeModel, classifyAgyError(errors.New(msg), stderr.String())))
 		return
 	}
 	if waitErr != nil {
-		out.closeError(classifyAgyError(waitErr, stderr.String()))
+		out.closeError(handleExecutionError(cfg, opts.NativeModel, classifyAgyError(waitErr, stderr.String())))
 		return
 	}
 

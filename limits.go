@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -163,12 +164,14 @@ func fetchAgyLimits(cfg pluginConfig) (agyLimits, error) {
 
 type limitsCache struct {
 	sync.Mutex
-	limits     *agyLimits
-	fetchedAt  time.Time
-	binaryPath string
-	lastErr    error
-	stale      bool
-	refreshing bool
+	limits           *agyLimits
+	fetchedAt        time.Time
+	binaryPath       string
+	lastErr          error
+	stale            bool
+	refreshing       bool
+	refreshDone      chan struct{}
+	runtimeExhausted map[string]time.Time
 }
 
 // limitsState holds one cache per account home ("" is the CLIProxyAPI process HOME).
@@ -223,9 +226,14 @@ func (c *limitsCache) needsRefreshLocked(cfg pluginConfig) bool {
 func (c *limitsCache) store(cfg pluginConfig, limits agyLimits, err error) {
 	c.Lock()
 	defer c.Unlock()
+	now := time.Now()
 	binaryChanged := c.binaryPath != cfg.BinaryPath
 	c.refreshing = false
-	c.fetchedAt = time.Now()
+	if c.refreshDone != nil {
+		close(c.refreshDone)
+		c.refreshDone = nil
+	}
+	c.fetchedAt = now
 	c.binaryPath = cfg.BinaryPath
 	c.stale = false
 	c.lastErr = err
@@ -234,6 +242,23 @@ func (c *limitsCache) store(cfg pluginConfig, limits agyLimits, err error) {
 	} else if binaryChanged {
 		c.limits = nil
 	}
+	for k, resetAt := range c.runtimeExhausted {
+		if !resetAt.After(now) {
+			delete(c.runtimeExhausted, k)
+		}
+	}
+}
+
+func (c *limitsCache) startRefreshLocked(cfg pluginConfig) chan struct{} {
+	if !c.refreshing {
+		c.refreshing = true
+		c.refreshDone = make(chan struct{})
+		go func() {
+			limits, err := fetchLimitsFunc(cfg)
+			c.store(cfg, limits, err)
+		}()
+	}
+	return c.refreshDone
 }
 
 // currentLimits returns the cached limits, refreshing synchronously when they are stale.
@@ -261,12 +286,8 @@ func cachedLimits(cfg pluginConfig) *agyLimits {
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	defer c.Unlock()
-	if c.needsRefreshLocked(cfg) && !c.refreshing {
-		c.refreshing = true
-		go func() {
-			limits, err := fetchLimitsFunc(cfg)
-			c.store(cfg, limits, err)
-		}()
+	if c.needsRefreshLocked(cfg) {
+		c.startRefreshLocked(cfg)
 	}
 	if c.binaryPath != cfg.BinaryPath {
 		return nil
@@ -274,29 +295,215 @@ func cachedLimits(cfg pluginConfig) *agyLimits {
 	return c.limits
 }
 
+const staleLimitsWait = 2 * time.Second
+
+func refreshLimitsBounded(cfg pluginConfig, maxWait time.Duration) *agyLimits {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	var done chan struct{}
+	if c.needsRefreshLocked(cfg) {
+		done = c.startRefreshLocked(cfg)
+	} else if c.refreshing {
+		done = c.refreshDone
+	}
+	c.Unlock()
+	if done != nil && maxWait > 0 {
+		timer := time.NewTimer(maxWait)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	c.Lock()
+	defer c.Unlock()
+	if c.binaryPath != cfg.BinaryPath {
+		return nil
+	}
+	return c.limits
+}
+
+func limitsForCheck(cfg pluginConfig) *agyLimits {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	stale := c.stale
+	c.Unlock()
+	if stale {
+		return refreshLimitsBounded(cfg, staleLimitsWait)
+	}
+	return cachedLimits(cfg)
+}
+
+func runtimeLimitKey(limits *agyLimits, nativeModel string) string {
+	if group := limits.groupForModel(nativeModel); group != nil && strings.TrimSpace(group.Name) != "" {
+		return "group:" + group.Name
+	}
+	if slug := slugifyModelLabel(nativeModel); slug != "" {
+		return "model:" + slug
+	}
+	return ""
+}
+
+func recordRuntimeQuotaExhaustion(cfg pluginConfig, nativeModel string, retryAfterSeconds int, now time.Time) {
+	if !cfg.LimitsTracking || retryAfterSeconds <= 0 {
+		return
+	}
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	key := runtimeLimitKey(c.limits, nativeModel)
+	if key == "" {
+		return
+	}
+	resetAt := now.Add(time.Duration(retryAfterSeconds) * time.Second)
+	if c.runtimeExhausted == nil {
+		c.runtimeExhausted = map[string]time.Time{}
+	}
+	for k, existing := range c.runtimeExhausted {
+		if !existing.After(now) {
+			delete(c.runtimeExhausted, k)
+		}
+	}
+	if resetAt.After(c.runtimeExhausted[key]) {
+		c.runtimeExhausted[key] = resetAt
+	}
+}
+
+func activeRuntimeQuotaReset(cfg pluginConfig, group *agyLimitGroup, nativeModel string, now time.Time) (time.Time, bool) {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	var best time.Time
+	checkKey := func(key string) {
+		if key == "" {
+			return
+		}
+		if t, ok := c.runtimeExhausted[key]; ok {
+			if !t.After(now) {
+				delete(c.runtimeExhausted, key)
+				return
+			}
+			if t.After(best) {
+				best = t
+			}
+		}
+	}
+	if group != nil && strings.TrimSpace(group.Name) != "" {
+		checkKey("group:" + group.Name)
+	}
+	if slug := slugifyModelLabel(nativeModel); slug != "" {
+		checkKey("model:" + slug)
+	}
+	if group != nil && strings.TrimSpace(group.Name) != "" {
+		for k, t := range c.runtimeExhausted {
+			if !t.After(now) {
+				delete(c.runtimeExhausted, k)
+				continue
+			}
+			if !strings.HasPrefix(k, "model:") {
+				continue
+			}
+			modelSlug := strings.TrimPrefix(k, "model:")
+			if g := c.limits.groupForModel(modelSlug); g != nil && g.Name == group.Name && t.After(best) {
+				best = t
+			}
+		}
+	}
+	return best, !best.IsZero()
+}
+
 // checkModelLimits rejects a request up front when the model's quota group is known to be exhausted.
 func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 	if !cfg.LimitsTracking || !cfg.EnforceLimits {
 		return nil
 	}
-	group := cachedLimits(cfg).groupForModel(nativeModel)
-	if group == nil {
+	limits := limitsForCheck(cfg)
+	group := limits.groupForModel(nativeModel)
+	now := time.Now()
+	var (
+		exhaustedBucket *agyLimitBucket
+		bestReset       time.Time
+	)
+	if group != nil {
+		for i := range group.Buckets {
+			b := &group.Buckets[i]
+			if !b.exhausted(now) {
+				continue
+			}
+			if reset, ok := b.resetAt(); ok {
+				if exhaustedBucket == nil || reset.After(bestReset) {
+					exhaustedBucket = b
+					bestReset = reset
+				}
+			} else if exhaustedBucket == nil {
+				exhaustedBucket = b
+			}
+		}
+	}
+	rtReset, hasRT := activeRuntimeQuotaReset(cfg, group, nativeModel, now)
+	if exhaustedBucket == nil && !hasRT {
 		return nil
 	}
+	if hasRT && rtReset.After(bestReset) {
+		bestReset = rtReset
+	}
+	var msg string
+	if exhaustedBucket != nil {
+		msg = fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(exhaustedBucket.Window, exhaustedBucket.ID), group.Name)
+	} else if group != nil {
+		msg = fmt.Sprintf("Antigravity limit for %s is exhausted", group.Name)
+	} else {
+		msg = fmt.Sprintf("Antigravity limit for %s is exhausted", nonEmpty(nativeModel, "model"))
+	}
+	retryAfter := 0
+	if bestReset.After(now) {
+		msg += fmt.Sprintf("; resets at %s (in %s)", bestReset.UTC().Format(time.RFC3339), bestReset.Sub(now).Round(time.Minute))
+		retryAfter = int(math.Ceil(bestReset.Sub(now).Seconds()))
+	}
+	return &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+}
+
+// handleExecutionError enriches 429 quota failures with RetryAfterSeconds from /usage
+// and records runtime group exhaustion so CLIProxyAPI can cool down and rotate accounts.
+func handleExecutionError(cfg pluginConfig, nativeModel string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pe *pluginError
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusTooManyRequests {
+		return err
+	}
+	markAccountLimitsStale(cfg)
 	now := time.Now()
+	if pe.RetryAfterSeconds > 0 {
+		recordRuntimeQuotaExhaustion(cfg, nativeModel, pe.RetryAfterSeconds, now)
+		return err
+	}
+	if !cfg.LimitsTracking {
+		return err
+	}
+	limits := refreshLimitsBounded(cfg, staleLimitsWait)
+	group := limits.groupForModel(nativeModel)
+	if group == nil {
+		return err
+	}
+	var bestReset time.Time
 	for _, b := range group.Buckets {
 		if !b.exhausted(now) {
 			continue
 		}
-		msg := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(b.Window, b.ID), group.Name)
-		retryAfter := 0
-		if reset, ok := b.resetAt(); ok {
-			msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
-			retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
+		if reset, ok := b.resetAt(); ok && reset.After(bestReset) {
+			bestReset = reset
 		}
-		return &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
 	}
-	return nil
+	if bestReset.After(now) {
+		retryAfter := int(math.Ceil(bestReset.Sub(now).Seconds()))
+		if retryAfter > 0 {
+			pe.RetryAfterSeconds = retryAfter
+			recordRuntimeQuotaExhaustion(cfg, nativeModel, retryAfter, now)
+		}
+	}
+	return err
 }
 
 // limitHeaders describes the quota group of a model as response headers.
