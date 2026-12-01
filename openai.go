@@ -258,9 +258,66 @@ func ensurePrivateStagingDir() (string, error) {
 	return dir, nil
 }
 
+func isStagedControlByte(b byte) bool {
+	if b == '\t' || b == '\n' || b == '\r' {
+		return false
+	}
+	return b < 0x20 || b == 0x7f
+}
+
+// sanitizeStagedPrompt escapes control bytes and replaces invalid UTF-8 sequences so agy's
+// text-file reader never rejects a staged prompt.txt as binary.
+func sanitizeStagedPrompt(s string) string {
+	needsSanitize := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if isStagedControlByte(b) {
+				needsSanitize = true
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			needsSanitize = true
+			break
+		}
+		i += size
+	}
+	if !needsSanitize {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if isStagedControlByte(c) {
+				fmt.Fprintf(&b, "\\x%02x", c)
+			} else {
+				b.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
+	prompt = sanitizeStagedPrompt(prompt)
 	base, err := ensurePrivateStagingDir()
 	if err != nil {
 		return "", err

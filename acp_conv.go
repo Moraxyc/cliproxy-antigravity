@@ -193,10 +193,11 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		hasTools := len(chatReq.Tools) > 0
 		text, err := buildFollowUpPrompt(following, hasTools, cfg.Workdir, &attachments)
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
+			staged := sanitizeStagedPrompt(text)
 			var path string
-			if path, err = stageACPPrompt(cfg, opts, text, len(following), len(chatReq.Tools)); err == nil {
+			if path, err = stageACPPrompt(cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
-				text = followUpHandoffPrompt(path, len(text), hasTools)
+				text = followUpHandoffPrompt(path, len(staged), hasTools)
 			} else {
 				releaseMediaRefs(mediaPathsFromBlocks(attachments))
 			}

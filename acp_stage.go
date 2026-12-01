@@ -64,7 +64,7 @@ func writeACPStagedPrompt(cfg pluginConfig, prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
-	_, writeErr := file.WriteString(prompt)
+	_, writeErr := file.WriteString(sanitizeStagedPrompt(prompt))
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = os.RemoveAll(dir)

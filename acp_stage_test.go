@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func acpTestTurn(t *testing.T, authMeta map[string]any, messages string) string {
@@ -147,5 +150,97 @@ func TestACPSessionIndexPersistsAndIsTakenOnce(t *testing.T) {
 	resetACPSessionIndexForTest(dir)
 	if got := takeSavedACPSession("k"); got != "" {
 		t.Fatalf("taken session still saved: %q", got)
+	}
+}
+
+func TestACPStagedPromptSanitizesControlBytesAndMatchesSize(t *testing.T) {
+	cfg := pluginConfig{Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: promptActionStage}
+	dirty := "prefix\x00\x02\x1b[31m" + string([]byte{0xff}) + "\n"
+	path, err := writeACPStagedPrompt(cfg, dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeACPStagedPrompt(cfg, path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		t.Fatalf("ACP staged file contains NUL or invalid UTF-8: %q", raw)
+	}
+	want := "prefix\\x00\\x02\\x1b[31m\ufffd\n"
+	if string(raw) != want {
+		t.Fatalf("ACP staged content = %q, want %q", string(raw), want)
+	}
+
+	// Verify both buildACPBlocks (full replay) and planACP (follow-up) report the sanitized byte size.
+	msgPayload, err := json.Marshal([]map[string]any{
+		{"role": "user", "content": strings.Repeat("a\x00", 350)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatReq, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-hydrogen","messages":` + string(msgPayload) + `}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, mediaPaths, stagedPath, err := buildACPBlocks(chatReq, agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseMediaRefs(mediaPaths)
+	defer removeACPStagedPrompt(cfg, stagedPath)
+	stagedRaw, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(stagedRaw, 0) >= 0 {
+		t.Fatalf("buildACPBlocks staged file still contains NUL bytes")
+	}
+	handoffText := blocks[0]["text"].(string)
+	wantSizeTag := fmt.Sprintf("(%d bytes)", len(stagedRaw))
+	if !strings.Contains(handoffText, wantSizeTag) {
+		t.Fatalf("handoff prompt %q missing exact byte size %s", handoffText, wantSizeTag)
+	}
+
+	// Follow-up staging via planACP using a saved session.
+	resetACPSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { resetACPSessionIndexForTest("") })
+	followCfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: promptActionStage}
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	prior := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"ok"`)},
+	}
+	saveACPSession(convKey(convScope(followCfg, opts), nil, prior), "sess-follow")
+
+	followBlob := strings.Repeat("b\x00", 350)
+	followMsgs, err := json.Marshal([]map[string]any{
+		{"role": "user", "content": "hi"},
+		{"role": "assistant", "content": "ok"},
+		{"role": "user", "content": followBlob},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":` + string(followMsgs) + `}`)}, opts, followCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.release()
+	if len(plan.stagedPaths) != 1 {
+		t.Fatalf("expected 1 staged follow-up path, got %v", plan.stagedPaths)
+	}
+	followRaw, err := os.ReadFile(plan.stagedPaths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(followRaw, 0) >= 0 {
+		t.Fatalf("follow-up staged file still contains NUL bytes")
+	}
+	followText := plan.follow[0]["text"].(string)
+	wantFollowTag := fmt.Sprintf("(%d bytes)", len(followRaw))
+	if !strings.Contains(followText, wantFollowTag) {
+		t.Fatalf("follow-up handoff %q missing exact byte size %s", followText, wantFollowTag)
 	}
 }

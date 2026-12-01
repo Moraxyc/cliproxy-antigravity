@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (string, error) {
@@ -1361,5 +1364,83 @@ func TestToolStreamFilter(t *testing.T) {
 	s8 := "⏵ Checking\n```json\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \\'hi\\'\",},}]\n```"
 	if emitted8 := feedCharByChar(f8, s8); emitted8 != "⏵ Checking\n" {
 		t.Fatalf("expected only leading prose emitted, got %q", emitted8)
+	}
+}
+
+func TestSanitizeStagedPromptAndWritePromptFile(t *testing.T) {
+	clean := "line1\tcol2\r\n中文🚀"
+	if got := sanitizeStagedPrompt(clean); got != clean {
+		t.Fatalf("clean text changed: got %q, want %q", got, clean)
+	}
+
+	dirty := "rodata:\x00\x01\x1b[31mred\x7f" + string([]byte{0xff, 0xfe}) + "\nend"
+	got := sanitizeStagedPrompt(dirty)
+	want := "rodata:\\x00\\x01\\x1b[31mred\\x7f\ufffd\ufffd\nend"
+	if got != want {
+		t.Fatalf("sanitizeStagedPrompt = %q, want %q", got, want)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("sanitized prompt is not valid UTF-8: %q", got)
+	}
+	if sanitizeStagedPrompt(got) != got {
+		t.Fatalf("sanitizeStagedPrompt is not idempotent")
+	}
+
+	useTempStagingDir(t)
+	path, err := writePromptFile(dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	removeStagedPrompt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		t.Fatalf("staged prompt file contains NUL or invalid UTF-8: %q", raw)
+	}
+	if string(raw) != want {
+		t.Fatalf("staged file content = %q, want %q", string(raw), want)
+	}
+
+	// Print mode staging reports the sanitized byte length matching the written file.
+	setConfig(pluginConfig{BinaryPath: "agy", MaxPromptBytes: 128, MaxPromptAction: promptActionStage})
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+	payload, err := json.Marshal(map[string]any{
+		"model": "agy/default",
+		"messages": []map[string]any{
+			{"role": "user", "content": strings.Repeat("a\x00", 120)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := prepareAgyExecution(rpcExecutorRequest{Model: "agy/default", Payload: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.cleanup != nil {
+		defer run.cleanup()
+	}
+	if run.stagedBytes <= 0 {
+		t.Fatalf("expected staged turn, got stagedBytes=%d", run.stagedBytes)
+	}
+	// Verify stagedBytes and handoff byte count match the sanitized file size.
+	entries, err := os.ReadDir(promptStagingDir())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 staged turn dir, got %v (err=%v)", entries, err)
+	}
+	stagedRaw, err := os.ReadFile(filepath.Join(promptStagingDir(), entries[0].Name(), "prompt.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stagedRaw) != run.stagedBytes {
+		t.Fatalf("stagedBytes=%d does not match written file size %d", run.stagedBytes, len(stagedRaw))
+	}
+	if wantTag := fmt.Sprintf("(%d bytes)", len(stagedRaw)); !strings.Contains(run.prompt, wantTag) {
+		t.Fatalf("handoff prompt %q missing exact byte size %s", run.prompt, wantTag)
+	}
+	if bytes.IndexByte(stagedRaw, 0) >= 0 {
+		t.Fatalf("staged file still contains NUL bytes")
 	}
 }

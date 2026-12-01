@@ -195,12 +195,13 @@ func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginCo
 	}
 	text := prompt
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
-		stagedPath, err = stageACPPrompt(cfg, opts, strings.Replace(prompt, bridgeReadPolicy, bridgeReadPolicyStaged, 1), len(chatReq.Messages), len(chatReq.Tools))
+		staged := sanitizeStagedPrompt(strings.Replace(prompt, bridgeReadPolicy, bridgeReadPolicyStaged, 1))
+		stagedPath, err = stageACPPrompt(cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
 			releaseMediaRefs(mediaPathsFromBlocks(attachments))
 			return nil, nil, "", err
 		}
-		text = fileHandoffPromptFor(stagedPath, len(prompt), len(chatReq.Tools) > 0)
+		text = fileHandoffPromptFor(stagedPath, len(staged), len(chatReq.Tools) > 0)
 	}
 	blocks = []acpPromptBlock{{"type": "text", "text": text}}
 	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), stagedPath, nil

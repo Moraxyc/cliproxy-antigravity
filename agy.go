@@ -1439,6 +1439,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 		if buildErr != nil {
 			return agyExecution{}, buildErr
 		}
+		staged = sanitizeStagedPrompt(staged)
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
