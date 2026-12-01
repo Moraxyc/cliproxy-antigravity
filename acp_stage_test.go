@@ -83,3 +83,69 @@ func TestACPOversizedPromptsAreStaged(t *testing.T) {
 		t.Fatalf("staged turn directories left behind: %v", entries)
 	}
 }
+
+func TestACPResumesSavedSessionAfterRestart(t *testing.T) {
+	useTempModelCache(t)
+	_, pidLog, _, promptLog := setupFakeACP(t)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "resume@example.com")
+	authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+	reply := acpTestTurn(t, authMeta, `[{"role":"user","content":"hello"}]`)
+	// A restarted plugin loses its live sessions and reloads the index from disk.
+	closeAllACP()
+	dropAllConvs()
+	acpSessionIndex.Lock()
+	acpSessionIndex.loaded = false
+	acpSessionIndex.Unlock()
+
+	acpTestTurn(t, authMeta, `[{"role":"user","content":"hello"},{"role":"assistant","content":"`+reply+`"},{"role":"user","content":"follow up"}]`)
+	resumed, _ := os.ReadFile(pidLog + ".resume")
+	wantSession := strings.TrimSuffix(strings.TrimPrefix(reply, "acp ok ("), ")")
+	if strings.TrimSpace(string(resumed)) != wantSession {
+		t.Fatalf("resumed %q, want %q", resumed, wantSession)
+	}
+	if last := lastPromptLine(t, promptLog); !strings.Contains(last, `"text":"follow up"`) || strings.Contains(last, "hello") {
+		t.Fatalf("resumed turn replayed history: %s", last)
+	}
+}
+
+func TestACPFailedResumeReplaysInFull(t *testing.T) {
+	useTempModelCache(t)
+	_, pidLog, _, promptLog := setupFakeACP(t)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "replay@example.com")
+	authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+	reply := acpTestTurn(t, authMeta, `[{"role":"user","content":"hello"}]`)
+	closeAllACP()
+	dropAllConvs()
+	acpSessionIndex.Lock()
+	for k := range acpSessionIndex.m {
+		acpSessionIndex.m[k] = savedACPSession{SessionID: "sess-missing", Saved: acpSessionIndex.m[k].Saved}
+	}
+	acpSessionIndex.Unlock()
+
+	acpTestTurn(t, authMeta, `[{"role":"user","content":"hello"},{"role":"assistant","content":"`+reply+`"},{"role":"user","content":"follow up"}]`)
+	if resumed, _ := os.ReadFile(pidLog + ".resume"); strings.TrimSpace(string(resumed)) != "sess-missing" {
+		t.Fatalf("saved session was not tried: %q", resumed)
+	}
+	if last := lastPromptLine(t, promptLog); !strings.Contains(last, reply) || !strings.Contains(last, "follow up") {
+		t.Fatalf("failed resume did not replay the transcript: %s", last)
+	}
+}
+
+func TestACPSessionIndexPersistsAndIsTakenOnce(t *testing.T) {
+	dir := t.TempDir()
+	resetACPSessionIndexForTest(dir)
+	t.Cleanup(func() { resetACPSessionIndexForTest("") })
+	saveACPSession("k", "sess-9")
+	resetACPSessionIndexForTest(dir)
+	if got := takeSavedACPSession("k"); got != "sess-9" {
+		t.Fatalf("after reload got %q", got)
+	}
+	resetACPSessionIndexForTest(dir)
+	if got := takeSavedACPSession("k"); got != "" {
+		t.Fatalf("taken session still saved: %q", got)
+	}
+}

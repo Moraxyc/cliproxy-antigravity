@@ -105,10 +105,12 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full        []acpPromptBlock
-	hasFull     bool
-	follow      []acpPromptBlock
-	reuse       *acpConv
+	full    []acpPromptBlock
+	hasFull bool
+	follow  []acpPromptBlock
+	reuse   *acpConv
+	// resumeID names a saved agy session to continue with session/resume when no live one matched.
+	resumeID    string
 	stagedPaths []string
 	scope       string
 	tools       []json.RawMessage
@@ -177,9 +179,15 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
-	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
-		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
+	// Always take the saved entry: once this request continues the session, the old key no longer
+	// describes it.
+	resumeID := takeSavedACPSession(key)
 	if conv != nil {
+		resumeID = ""
+	}
+	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "resume": resumeID != "", "n": len(chatReq.Messages),
+		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
+	if conv != nil || resumeID != "" {
 		var attachments []acpPromptBlock
 		following := chatReq.Messages[last+1:]
 		hasTools := len(chatReq.Tools) > 0
@@ -195,11 +203,16 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		}
 		if err == nil {
 			plan.reuse = conv
+			plan.resumeID = resumeID
 			plan.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
 			plan.mediaRefs = append(plan.mediaRefs, mediaPathsFromBlocks(attachments)...)
 			return plan, nil
 		}
-		restoreConv(key, conv)
+		if conv != nil {
+			restoreConv(key, conv)
+		} else {
+			saveACPSession(key, resumeID)
+		}
 		return nil, err
 	}
 	if _, err := plan.ensureFull(); err != nil {
@@ -229,6 +242,7 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
 		"scope": p.scope, "msgs": describeMessages(history)})
 	putConv(key, conv)
+	saveACPSession(key, conv.sessionID)
 }
 
 func lastAssistantIndex(messages []chatMessage) int {

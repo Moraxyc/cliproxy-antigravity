@@ -57,6 +57,14 @@ while IFS= read -r line; do
     session/close)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
+    session/resume)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$sid" >> "$ACP_PID_LOG.resume"
+      case "$sid" in
+        sess-missing) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found: session"}}\n' "$id" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+      esac
+      ;;
   esac
 done
 `
@@ -82,6 +90,7 @@ func setupFakeACP(t *testing.T) (pluginConfig, string, string, string) {
 	cfg.BinaryPath = bin
 	cfg.Mode = modeACP
 	cfg.Workdir = dir
+	resetACPSessionIndexForTest(t.TempDir())
 	resetACPQuiesceForTest()
 	setConfig(cfg)
 	t.Cleanup(func() {

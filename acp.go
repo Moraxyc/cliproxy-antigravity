@@ -813,6 +813,20 @@ func (c *acpClient) newSession(ctx context.Context, cwd string) (acpSessionInfo,
 	return info, nil
 }
 
+// resumeSession reopens a stored agy conversation without replaying its history (agy >= 1.5.0).
+func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string) (acpSessionInfo, error) {
+	var info acpSessionInfo
+	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
+	defer cancel()
+	raw, err := c.call(sctx, "session/resume", map[string]any{"sessionId": sessionID, "cwd": cwd, "mcpServers": []any{}})
+	if err != nil {
+		return info, err
+	}
+	_ = json.Unmarshal(raw, &info)
+	info.SessionID = sessionID
+	return info, nil
+}
+
 func (c *acpClient) closeSession(sessionID string) {
 	c.unregister(sessionID)
 	if !c.alive() {
@@ -927,7 +941,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	}
 	var blocks []acpPromptBlock
 	var reuse *acpConv
-	if plan.reuse != nil {
+	if plan.reuse != nil || plan.resumeID != "" {
 		blocks, reuse = plan.follow, plan.reuse
 	} else {
 		var err error
@@ -935,15 +949,18 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, err
 		}
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
-	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
-	// fresh session whose resident died; both only before any chunk reached the client.
-	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
+	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan.resumeID)
+	// A reused session that is gone (agy restarted, session evicted) or a saved one that cannot be
+	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
+	// chunk reached the client.
+	continued := reuse != nil || plan.resumeID != ""
+	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil &&
+		(retryable || errors.Is(err, errACPResumeFailed) || (continued && sessionGone(err))) {
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil, "")
 	}
 	return result, conv, err
 }
@@ -953,9 +970,12 @@ func sessionGone(err error) bool {
 	return strings.Contains(msg, "session") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "no such"))
 }
 
-// runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
-// open for the caller to retain; retryable=true only when the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onDelta func(string) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+var errACPResumeFailed = errors.New("agy acp could not resume saved session")
+
+// runACPOnce runs one turn on reuse's live session, on saved session resumeID, or on a fresh
+// one. A successful turn leaves the session open for the caller to retain; retryable=true only when
+// the resident died under the request.
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onDelta func(string) error, onPromptStart func(), reuse *acpConv, resumeID string) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	if reuse != nil {
@@ -972,12 +992,25 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 		}
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
-		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
-		if err != nil {
+		var info acpSessionInfo
+		if resumeID != "" {
+			if info, err = c.resumeSession(ctx, resolveSessionWorkdir(cfg.Workdir), resumeID); err != nil {
+				return agyResult{}, nil, fmt.Errorf("%w: %v", errACPResumeFailed, c.wrapErr(err)), !c.alive()
+			}
+		} else if info, err = c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir)); err != nil {
 			return agyResult{}, nil, c.wrapErr(err), !c.alive()
 		}
 		sessionID = info.SessionID
-		if model := acpModelChoice(opts, info.modelSet()); model != "" {
+		models := info.modelSet()
+		if resumeID != "" && len(models.Bases)+len(models.Variants) == 0 {
+			c.mu.Lock()
+			models = c.models
+			c.mu.Unlock()
+		}
+		// Without a model list the effort variant cannot be resolved; a resumed session already runs the
+		// model its fingerprint scope names, so it keeps it.
+		canChoose := resumeID == "" || len(models.Bases)+len(models.Variants) > 0
+		if model := acpModelChoice(opts, models); canChoose && model != "" {
 			if _, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model}); err != nil {
 				c.closeSession(sessionID)
 				var rpcErr *acpRPCError
