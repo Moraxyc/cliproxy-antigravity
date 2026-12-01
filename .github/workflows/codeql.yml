@@ -23,8 +23,8 @@ jobs:
       - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # v1
 
       - name: Export Nix devShell PATH
-        run: nix develop --command bash -c 'printf "%s
-" "$PATH"' >> "$GITHUB_PATH"
+        run: |
+          nix develop --command bash -c 'printf "%s\n" "$PATH"' >> "$GITHUB_PATH"
 
       - uses: github/codeql-action/init@v3
         with:

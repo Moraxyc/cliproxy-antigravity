@@ -146,4 +146,10 @@ jobs:
             printing && /^## / { exit }
             printing { print }
           ' CHANGELOG.md > dist/release-notes.md
-          gh release create "${GITHUB_REF_NAME}"             dist/release/*.zip             dist/release/checksums.txt             --title "${GITHUB_REF_NAME}"             --verify-tag             --notes-file dist/release-notes.md             --generate-notes
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/release/*.zip \
+            dist/release/checksums.txt \
+            --title "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --notes-file dist/release-notes.md \
+            --generate-notes
