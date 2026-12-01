@@ -1,0 +1,64 @@
+# Accounts & Quotas
+
+## Multiple Accounts
+
+`agy` stores its login, settings, and sessions in `$HOME/.gemini/antigravity-cli`. To serve multiple Antigravity accounts, each account uses its own `HOME` directory. The plugin invokes `agy` with `HOME` and `USERPROFILE` pointing at the account's home, sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and on Linux isolates D-Bus/Secret Service (`DBUS_SESSION_BUS_ADDRESS=/dev/null`, `SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22`) so accounts never collide in the desktop keyring.
+
+### Adding Accounts via the CLIProxyAPI Panel
+
+The plugin registers an **Antigravity accounts** sidebar page and an **Antigravity CLI** card on the OAuth login page (supported on Linux and macOS):
+
+1. Click **Add account**, copy or open the Google sign-in URL, and sign in.
+2. Paste the returned Google authorization code (on the sidebar page) or full callback URL (on the OAuth card).
+3. The plugin runs official `agy` sign-in inside a fresh home under `accounts_dir` (default `~/.agy-accounts`) and writes an auth JSON file in CLIProxyAPI's `auth-dir`.
+
+Panel notes:
+- **Hide email addresses** masks emails, auth filenames, and home paths in the browser view only.
+- **Disable** takes an account out of rotation and retires its `model.for_auth` registrations.
+- **Remove** deletes the auth file while keeping the signed-in home on disk, writing a `.cpa-auth-file-issued` marker so `accounts_dir` will not recreate a deleted auth file on restart.
+
+### Adding Accounts Manually
+
+1. Sign in to each account in its own directory:
+
+   ```bash
+   mkdir -p ~/.agy-accounts/work ~/.agy-accounts/personal
+   HOME=~/.agy-accounts/work agy
+   HOME=~/.agy-accounts/personal agy
+   ```
+
+2. Set `accounts_dir` in `config.yaml` (or create `antigravity-<name>.json` files manually in `auth-dir` with `"type": "agy"` and `"home": "/path/to/home"`):
+
+   ```yaml
+   plugins:
+     configs:
+       cliproxy-antigravity:
+         accounts_dir: "~/.agy-accounts"
+   ```
+
+Without an enabled `agy` auth file, no `agy` models are registered. An auth file omitting `home` uses the CLIProxyAPI process `HOME`.
+
+### Routing Across Accounts
+
+For new chats without `conversation_id`, CLIProxyAPI selects an eligible account using `routing.strategy` (`round-robin`, `fill-first`, or `weighted-round-robin` with numeric `weight` fields in auth files). Warm ACP turns emit `X-AGY-ACP-Transcript` for soft affinity and fall back cleanly when the pinned account is cooling down.
+
+## Usage Limits & Quota Headers
+
+With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quotas per model group via `agy /usage` and exposes them in three ways:
+
+1. **Management API**:
+   - `GET /v0/management/agy/limits` (add `?refresh=1` to bypass the cache)
+   - `GET /v0/management/agy/accounts` (per-account limits with `Cache-Control: no-store`; add `?refresh=1` to refresh)
+2. **CLIProxyAPI Quota API**: implements `quota_provider` (`quota.identifier`, `quota.describe`, `quota.fetch`), backing `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota`.
+3. **Response Headers** (forwarded when `requests.passthrough-headers: true` is set in CLIProxyAPI):
+   - `X-AGY-Limit-Group`
+   - `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset` (and `5h` / window equivalents)
+   - `X-Antigravity-Quota-5h-Remaining-Fraction`, `X-Antigravity-Quota-5h-Reset`
+   - `X-Antigravity-Quota-1d-Remaining-Fraction`, `X-Antigravity-Quota-1d-Reset`
+   - `X-Antigravity-Quota-7d-Remaining-Fraction`, `X-Antigravity-Quota-7d-Reset`
+
+### Error Classification & Runtime Cooldowns
+
+- Client payload faults return `request_scoped` (`400`) without cooling down credentials; unrecognized models return `model_not_found` (`404`).
+- Quota/rate-limit errors (`agy_rate_limit` / `agy_quota_exhausted`, HTTP `429`) extract `retry_after_seconds` from `AGY_ERROR` stderr payloads, reset phrases/timestamps, or ACP inline `⚠` warning banners, and record runtime group cooldowns so CLIProxyAPI rotates to another account.
+- Streaming failures propagate structured `error_detail` via `host.stream.close` to preserve their HTTP status and `retry_after_seconds`.

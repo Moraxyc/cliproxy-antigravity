@@ -1,0 +1,72 @@
+# Developer Guide
+
+## Repository Layout
+
+- `cmd/plugin/` — C-ABI bridge (`abi.h`, `abi.c`) and `c-shared` entry point (`main.go`) exporting `cliproxyPluginCall` and `cliproxyPluginShutdown`.
+- `internal/pluginabi/` — C-ABI envelope/payload types, error helpers, `HostCaller`, and stream helpers.
+- `internal/config/` — YAML parsing, validation, binary allowlist, sensitive-word obfuscation/replacement, and platform staging directory privacy checks.
+- `internal/proc/` — Active process registry and Unix/Windows process-group & PTY management.
+- `internal/agy/` — `agy` CLI execution, model catalog discovery & cache, `/usage` limit tracking & runtime cooldowns, OAuth login, account reconciliation, and embedded `assets/accounts_page.html`.
+- `internal/media/` — Multimodal attachment staging, reference-counted `.cliproxy_media` cache, and remote URL SSRF validation.
+- `internal/openai/` — Chat Completions codec, prompt rendering & `print` staging, SSE stream filter, `<tool_call>` tag parser, and `tool_calls` JSON repair.
+- `internal/acp/` — Resident `agy acp` stdio process pool, session persistence (`acp-sessions.json`), soft affinity (`acp-affinity.json`), and ACP prompt staging (`cpa-stage/`).
+- `internal/plugin/` — Method router (`HandleMethod`), conversation routing/scheduler (`conversations.go`), `print` execution (`print.go`), and management routes (`management.go`).
+- `flake.nix`, `dev/`, `nix/` — Nix builds, `treefmt` (`gofmt` + `nixfmt`), Zig CC portable builds, ABI smoke test, Windows `go vet`, and frontend test checks.
+- `scripts/` — `abi_smoke.py` and `accounts_page_test.mjs`.
+- `.github/workflows/` — `ci.yml`, `release.yml`, and `codeql.yml`.
+
+## Building & Testing
+
+### With Nix
+
+```bash
+nix develop          # Enter dev shell (go, gopls, gcc, python3, nodejs, git)
+nix build            # Build native shared library into ./result
+nix flake check      # Run treefmt, go vet, go test -race, ABI smoke, accounts-page test, Windows vet, and portable builds
+nix fmt              # Format Go and Nix files (gofmt + nixfmt)
+```
+
+Cross-compile portable binaries from Linux via Zig CC:
+
+```bash
+nix build .#portable-linux-amd64
+nix build .#portable-linux-arm64
+nix build .#portable-windows-amd64
+nix build .#portable-windows-arm64
+```
+
+### Without Nix
+
+Requires Go `1.23+`, a working C toolchain, Python 3 (ABI smoke test), and Node.js (accounts page tests):
+
+```bash
+gofmt -w cmd internal scripts
+CGO_ENABLED=1 go vet ./...
+CGO_ENABLED=0 GOOS=windows go vet ./internal/...
+CGO_ENABLED=1 go test -race -v ./...
+CGO_ENABLED=1 go build -buildmode=c-shared -ldflags="-X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=$(tr -d '[:space:]' < VERSION)" -o /tmp/cliproxy-antigravity.so ./cmd/plugin
+EXPECTED_PLUGIN_VERSION="$(tr -d '[:space:]' < VERSION)" python3 scripts/abi_smoke.py /tmp/cliproxy-antigravity.so
+node --test scripts/accounts_page_test.mjs
+```
+
+All tests must stay deterministic, offline, and never invoke a real `agy` binary.
+
+## CI & Releases
+
+- **`ci.yml`**: Runs `nix flake check --print-build-logs` on Linux (`ubuntu-latest`) and macOS (`macos-15-intel`, `macos-15`), uploads Linux/Windows portable builds and Darwin `.dylib` artifacts (checking `otool -L` for unwanted `/opt/homebrew`, `/usr/local`, or `/nix/store` links).
+- **`release.yml`**: Triggered on `v*` tags (verified against `VERSION`). Builds all 6 platform archives (`cliproxy-antigravity_<version>_<os>_<arch>.zip`), generates `checksums.txt`, and publishes the GitHub Release.
+- **`codeql.yml`**: Exports the Nix devShell toolchain and runs CodeQL Go analysis.
+
+## Syncing with Upstream
+
+This fork tracks [`adeebahmad01/cliproxy-antigravity`](https://github.com/adeebahmad01/cliproxy-antigravity) as `upstream`:
+
+```bash
+git fetch upstream
+git merge upstream/main   # or rebase a dedicated sync branch before merging to main
+```
+
+After resolving any conflicts against `cmd/plugin/` and `internal/`:
+1. If `go.mod` or `go.sum` changed, update `vendorHash` in `nix/package.nix`.
+2. Update `VERSION` and `CHANGELOG.md` if syncing an upstream release.
+3. Run `nix flake check` to verify Go tests (including `-race`), Windows vet, ABI smoke tests, frontend tests, formatting, and portable builds before pushing.
