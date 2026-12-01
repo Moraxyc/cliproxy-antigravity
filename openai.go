@@ -160,8 +160,13 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
+	// Limit to 20 tools to prevent schema bloat; deferred tools are handled by the client.
 	if len(req.Tools) > 0 {
-		writeToolInstruction(&b, req.Tools)
+		tools := req.Tools
+		if len(tools) > 20 {
+			tools = tools[:20]
+		}
+		writeToolInstruction(&b, tools)
 	}
 
 	for i, msg := range messages {

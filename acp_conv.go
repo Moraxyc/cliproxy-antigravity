@@ -185,8 +185,12 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if conv != nil {
 		resumeID = ""
 	}
+	hitSize := 0
+	if conv != nil {
+		hitSize = len(conv.sessionID) // rough size marker: session exists
+	}
 	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "resume": resumeID != "", "n": len(chatReq.Messages),
-		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
+		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1]), "cacheSize": hitSize})
 	if conv != nil || resumeID != "" {
 		var attachments []acpPromptBlock
 		following := chatReq.Messages[last+1:]
