@@ -25,128 +25,40 @@ type savedACPSession struct {
 	Saved     time.Time `json:"saved"`
 }
 
-var acpSessionIndex = struct {
-	sync.Mutex
-	loaded bool
-	m      map[string]savedACPSession
-}{}
-
-// acpSessionIndexDirOverride lets tests isolate the index file.
-var acpSessionIndexDirOverride string
-
-func acpSessionIndexPath() string {
-	dir := acpSessionIndexDirOverride
-	if dir == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil || cache == "" {
-			return ""
-		}
-		dir = filepath.Join(cache, config.PluginID)
-	}
-	return filepath.Join(dir, "acp-sessions.json")
-}
-
-// loadSessionIndexLocked reads the index once; a missing or corrupt file starts empty.
-func loadSessionIndexLocked() {
-	if acpSessionIndex.loaded {
-		return
-	}
-	acpSessionIndex.loaded = true
-	acpSessionIndex.m = map[string]savedACPSession{}
-	path := acpSessionIndexPath()
-	if path == "" {
-		return
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	var m map[string]savedACPSession
-	if json.Unmarshal(raw, &m) == nil {
-		for k, v := range m {
-			if v.SessionID != "" && time.Since(v.Saved) < acpSessionIndexTTL {
-				acpSessionIndex.m[k] = v
-			}
-		}
-	}
-}
-
-func persistSessionIndexLocked() {
-	path := acpSessionIndexPath()
-	if path == "" {
-		return
-	}
-	raw, err := json.Marshal(acpSessionIndex.m)
-	if err != nil {
-		return
-	}
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".acp-sessions-*")
-	if err != nil {
-		return
-	}
-	_, writeErr := tmp.Write(raw)
-	closeErr := tmp.Close()
-	if writeErr != nil || closeErr != nil || os.Rename(tmp.Name(), path) != nil {
-		_ = os.Remove(tmp.Name())
-	}
-}
-
-func SaveSession(key, sessionID string) {
-	acpSessionIndex.Lock()
-	defer acpSessionIndex.Unlock()
-	loadSessionIndexLocked()
-	acpSessionIndex.m[key] = savedACPSession{SessionID: sessionID, Saved: time.Now()}
-	for k, v := range acpSessionIndex.m {
-		if time.Since(v.Saved) >= acpSessionIndexTTL {
-			delete(acpSessionIndex.m, k)
-		}
-	}
-	for len(acpSessionIndex.m) > acpSessionIndexMax {
-		oldestKey := ""
-		var oldest time.Time
-		for k, v := range acpSessionIndex.m {
-			if oldestKey == "" || v.Saved.Before(oldest) {
-				oldestKey, oldest = k, v.Saved
-			}
-		}
-		delete(acpSessionIndex.m, oldestKey)
-	}
-	persistSessionIndexLocked()
-}
-
-// TakeSavedSession removes and returns the session stored under key, so two requests never
-// resume the same session at once.
-func TakeSavedSession(key string) string {
-	acpSessionIndex.Lock()
-	defer acpSessionIndex.Unlock()
-	loadSessionIndexLocked()
-	v, ok := acpSessionIndex.m[key]
-	if !ok {
-		return ""
-	}
-	delete(acpSessionIndex.m, key)
-	persistSessionIndexLocked()
-	if time.Since(v.Saved) >= acpSessionIndexTTL {
-		return ""
-	}
-	return v.SessionID
-}
-
 type savedACPAffinity struct {
 	Home  string    `json:"home"`
 	Saved time.Time `json:"saved"`
 }
 
-var acpAffinityIndex = struct {
-	sync.Mutex
-	loaded bool
-	m      map[string]savedACPAffinity
-}{}
+// acpSessionIndexDirOverride lets tests isolate the index files.
+var acpSessionIndexDirOverride string
 
-func acpAffinityIndexPath() string {
+type persistentIndex[T any] struct {
+	mu      sync.Mutex
+	loaded  bool
+	m       map[string]T
+	file    string
+	tmpPref string
+	valid   func(T) bool
+	savedAt func(T) time.Time
+}
+
+var (
+	acpSessionIndex = &persistentIndex[savedACPSession]{
+		file:    "acp-sessions.json",
+		tmpPref: ".acp-sessions-*",
+		valid:   func(v savedACPSession) bool { return v.SessionID != "" },
+		savedAt: func(v savedACPSession) time.Time { return v.Saved },
+	}
+	acpAffinityIndex = &persistentIndex[savedACPAffinity]{
+		file:    "acp-affinity.json",
+		tmpPref: ".acp-affinity-*",
+		valid:   func(v savedACPAffinity) bool { return v.Home != "" },
+		savedAt: func(v savedACPAffinity) time.Time { return v.Saved },
+	}
+)
+
+func (idx *persistentIndex[T]) path() string {
 	dir := acpSessionIndexDirOverride
 	if dir == "" {
 		cache, err := os.UserCacheDir()
@@ -155,16 +67,17 @@ func acpAffinityIndexPath() string {
 		}
 		dir = filepath.Join(cache, config.PluginID)
 	}
-	return filepath.Join(dir, "acp-affinity.json")
+	return filepath.Join(dir, idx.file)
 }
 
-func loadAffinityIndexLocked() {
-	if acpAffinityIndex.loaded {
+// loadLocked reads the index once; a missing or corrupt file starts empty.
+func (idx *persistentIndex[T]) loadLocked() {
+	if idx.loaded {
 		return
 	}
-	acpAffinityIndex.loaded = true
-	acpAffinityIndex.m = map[string]savedACPAffinity{}
-	path := acpAffinityIndexPath()
+	idx.loaded = true
+	idx.m = map[string]T{}
+	path := idx.path()
 	if path == "" {
 		return
 	}
@@ -172,29 +85,29 @@ func loadAffinityIndexLocked() {
 	if err != nil {
 		return
 	}
-	var m map[string]savedACPAffinity
+	var m map[string]T
 	if json.Unmarshal(raw, &m) == nil {
 		for k, v := range m {
-			if v.Home != "" && time.Since(v.Saved) < acpSessionIndexTTL {
-				acpAffinityIndex.m[k] = v
+			if idx.valid(v) && time.Since(idx.savedAt(v)) < acpSessionIndexTTL {
+				idx.m[k] = v
 			}
 		}
 	}
 }
 
-func persistAffinityIndexLocked() {
-	path := acpAffinityIndexPath()
+func (idx *persistentIndex[T]) persistLocked() {
+	path := idx.path()
 	if path == "" {
 		return
 	}
-	raw, err := json.Marshal(acpAffinityIndex.m)
+	raw, err := json.Marshal(idx.m)
 	if err != nil {
 		return
 	}
 	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".acp-affinity-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), idx.tmpPref)
 	if err != nil {
 		return
 	}
@@ -203,70 +116,132 @@ func persistAffinityIndexLocked() {
 	if writeErr != nil || closeErr != nil || os.Rename(tmp.Name(), path) != nil {
 		_ = os.Remove(tmp.Name())
 	}
+}
+
+func (idx *persistentIndex[T]) put(key string, val T) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.loadLocked()
+	idx.m[key] = val
+	for k, v := range idx.m {
+		if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
+			delete(idx.m, k)
+		}
+	}
+	for len(idx.m) > acpSessionIndexMax {
+		oldestKey := ""
+		var oldest time.Time
+		for k, v := range idx.m {
+			ts := idx.savedAt(v)
+			if oldestKey == "" || ts.Before(oldest) {
+				oldestKey, oldest = k, ts
+			}
+		}
+		delete(idx.m, oldestKey)
+	}
+	idx.persistLocked()
+}
+
+func (idx *persistentIndex[T]) take(key string) (T, bool) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.loadLocked()
+	v, ok := idx.m[key]
+	if !ok {
+		var zero T
+		return zero, false
+	}
+	delete(idx.m, key)
+	idx.persistLocked()
+	if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
+		var zero T
+		return zero, false
+	}
+	return v, true
+}
+
+func (idx *persistentIndex[T]) get(key string) (T, bool) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.loadLocked()
+	v, ok := idx.m[key]
+	if !ok {
+		var zero T
+		return zero, false
+	}
+	if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
+		delete(idx.m, key)
+		idx.persistLocked()
+		var zero T
+		return zero, false
+	}
+	return v, true
+}
+
+func (idx *persistentIndex[T]) nonEmpty() bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.loadLocked()
+	return len(idx.m) > 0
+}
+
+func (idx *persistentIndex[T]) reset() {
+	idx.mu.Lock()
+	idx.loaded = false
+	idx.m = nil
+	idx.mu.Unlock()
+}
+
+func (idx *persistentIndex[T]) reload() {
+	idx.mu.Lock()
+	idx.loaded = false
+	idx.mu.Unlock()
+}
+
+func SaveSession(key, sessionID string) {
+	acpSessionIndex.put(key, savedACPSession{SessionID: sessionID, Saved: time.Now()})
+}
+
+// TakeSavedSession removes and returns the session stored under key, so two requests never
+// resume the same session at once.
+func TakeSavedSession(key string) string {
+	v, ok := acpSessionIndex.take(key)
+	if !ok {
+		return ""
+	}
+	return v.SessionID
 }
 
 func SaveAffinity(transcriptKey, homeHash string) {
 	if transcriptKey == "" || homeHash == "" {
 		return
 	}
-	acpAffinityIndex.Lock()
-	defer acpAffinityIndex.Unlock()
-	loadAffinityIndexLocked()
-	acpAffinityIndex.m[transcriptKey] = savedACPAffinity{Home: homeHash, Saved: time.Now()}
-	for k, v := range acpAffinityIndex.m {
-		if time.Since(v.Saved) >= acpSessionIndexTTL {
-			delete(acpAffinityIndex.m, k)
-		}
-	}
-	for len(acpAffinityIndex.m) > acpSessionIndexMax {
-		oldestKey := ""
-		var oldest time.Time
-		for k, v := range acpAffinityIndex.m {
-			if oldestKey == "" || v.Saved.Before(oldest) {
-				oldestKey, oldest = k, v.Saved
-			}
-		}
-		delete(acpAffinityIndex.m, oldestKey)
-	}
-	persistAffinityIndexLocked()
+	acpAffinityIndex.put(transcriptKey, savedACPAffinity{Home: homeHash, Saved: time.Now()})
 }
 
 func LookupAffinity(transcriptKey string) string {
 	if transcriptKey == "" {
 		return ""
 	}
-	acpAffinityIndex.Lock()
-	defer acpAffinityIndex.Unlock()
-	loadAffinityIndexLocked()
-	v, ok := acpAffinityIndex.m[transcriptKey]
+	v, ok := acpAffinityIndex.get(transcriptKey)
 	if !ok {
-		return ""
-	}
-	if time.Since(v.Saved) >= acpSessionIndexTTL {
-		delete(acpAffinityIndex.m, transcriptKey)
-		persistAffinityIndexLocked()
 		return ""
 	}
 	return v.Home
 }
 
 func HasAffinity() bool {
-	acpAffinityIndex.Lock()
-	defer acpAffinityIndex.Unlock()
-	loadAffinityIndexLocked()
-	return len(acpAffinityIndex.m) > 0
+	return acpAffinityIndex.nonEmpty()
 }
 
 func ReloadSessionIndexForTest() {
-	acpSessionIndex.Lock()
-	acpSessionIndex.loaded = false
-	acpSessionIndex.Unlock()
+	acpSessionIndex.reload()
 }
 
 func SetSavedSessionForTest(key, sessionID string) {
-	acpSessionIndex.Lock()
-	defer acpSessionIndex.Unlock()
-	loadSessionIndexLocked()
+	acpSessionIndex.mu.Lock()
+	defer acpSessionIndex.mu.Unlock()
+	acpSessionIndex.loadLocked()
 	if entry, ok := acpSessionIndex.m[key]; ok {
 		entry.SessionID = sessionID
 		acpSessionIndex.m[key] = entry
@@ -276,13 +251,10 @@ func SetSavedSessionForTest(key, sessionID string) {
 }
 
 func ResetSessionIndexForTest(dir string) {
-	acpSessionIndex.Lock()
+	acpSessionIndex.mu.Lock()
 	acpSessionIndex.loaded = false
 	acpSessionIndex.m = nil
 	acpSessionIndexDirOverride = dir
-	acpSessionIndex.Unlock()
-	acpAffinityIndex.Lock()
-	acpAffinityIndex.loaded = false
-	acpAffinityIndex.m = nil
-	acpAffinityIndex.Unlock()
+	acpSessionIndex.mu.Unlock()
+	acpAffinityIndex.reset()
 }
