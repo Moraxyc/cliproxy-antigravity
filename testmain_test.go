@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -16,7 +18,14 @@ func TestMain(m *testing.M) {
 	os.Setenv("HOME", home)
 	os.Setenv("USERPROFILE", home)
 	if runtime.GOOS != "windows" {
-		os.Setenv("PATH", home+":/usr/bin:/bin")
+		dirs := []string{home}
+		for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+			if d != "" && !isExecutableFile(filepath.Join(d, "agy")) {
+				dirs = append(dirs, d)
+			}
+		}
+		dirs = append(dirs, "/usr/bin", "/bin")
+		os.Setenv("PATH", strings.Join(dirs, string(os.PathListSeparator)))
 	}
 	binarySearchDirectories = func() []string { return nil }
 	if found := resolveBinaryPath("agy"); isExecutableFile(found) {

@@ -107,6 +107,7 @@ func addHandoffContext(req *chatCompletionRequest) error {
 const (
 	bridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
+	bridgeReadPolicyHybrid = "You have no filesystem, shell, network, or editor tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Never leave the reply empty.\n\n"
 )
 
 func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
@@ -206,6 +207,129 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	}
 
 	return b.String(), nil
+}
+
+func messageHasAttachments(raw json.RawMessage) bool {
+	if len(raw) == 0 || raw[0] != '[' {
+		return false
+	}
+	var blocks []map[string]any
+	if json.Unmarshal(raw, &blocks) != nil {
+		return false
+	}
+	for _, block := range blocks {
+		kind, _ := block["type"].(string)
+		switch kind {
+		case "image_url", "input_image", "image", "input_audio", "video_url", "input_video", "file", "input_file":
+			return true
+		}
+	}
+	return false
+}
+
+// buildChatPromptSplit separates bridge preamble, client tool declarations, and leading
+// system/developer messages into systemPrompt (for ACP _meta.antigravity.systemPrompt.append)
+// while keeping the conversation transcript and attachments in userPrompt.
+func buildChatPromptSplit(req chatCompletionRequest, workdir string, attachments *[]acpPromptBlock) (string, string, error) {
+	splitIdx := 0
+	for splitIdx < len(req.Messages) {
+		msg := req.Messages[splitIdx]
+		role := strings.TrimSpace(strings.ToLower(msg.Role))
+		if role != "system" && role != "developer" {
+			break
+		}
+		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+			break
+		}
+		if messageHasAttachments(msg.Content) {
+			break
+		}
+		splitIdx++
+	}
+	if splitIdx >= len(req.Messages) {
+		splitIdx = 0
+	}
+
+	var sysB strings.Builder
+	sysB.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
+	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
+	sysB.WriteString(bridgeReadPolicyHybrid)
+	if len(req.Tools) > 0 {
+		tools := req.Tools
+		if len(tools) > 20 {
+			tools = tools[:20]
+		}
+		writeToolInstruction(&sysB, tools)
+	}
+	for i, msg := range req.Messages[:splitIdx] {
+		content, err := messageContent(msg.Content, workdir, nil)
+		if err != nil {
+			return "", "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
+		}
+		if content == "" {
+			continue
+		}
+		if msg.Name != "" {
+			sysB.WriteString("--- system name=" + msg.Name + " ---\n")
+		}
+		sysB.WriteString(strings.TrimRight(content, "\n"))
+		sysB.WriteString("\n\n")
+	}
+
+	remaining := req.Messages[splitIdx:]
+	if len(remaining) == 1 && canonRole(remaining[0].Role) == "user" && remaining[0].ToolCallID == "" && (len(remaining[0].ToolCalls) == 0 || string(remaining[0].ToolCalls) == "null" || string(remaining[0].ToolCalls) == "[]") {
+		content, err := messageContent(remaining[0].Content, workdir, attachments)
+		if err != nil {
+			return "", "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", splitIdx+1, err), http.StatusBadRequest)
+		}
+		if !startsWithSlash(content) {
+			return strings.TrimRight(sysB.String(), "\n"), content, nil
+		}
+		var wrapped strings.Builder
+		wrapped.WriteString("--- message 1 role=user ---\n")
+		wrapped.WriteString(content)
+		if !strings.HasSuffix(content, "\n") {
+			wrapped.WriteByte('\n')
+		}
+		return strings.TrimRight(sysB.String(), "\n"), wrapped.String(), nil
+	}
+
+	var userB strings.Builder
+	for i, msg := range remaining {
+		role := strings.TrimSpace(strings.ToLower(msg.Role))
+		if role == "" {
+			role = "user"
+		}
+		content, err := messageContent(msg.Content, workdir, attachments)
+		if err != nil {
+			return "", "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", splitIdx+i+1, err), http.StatusBadRequest)
+		}
+		userB.WriteString("--- message ")
+		userB.WriteString(fmt.Sprintf("%d", i+1))
+		userB.WriteString(" role=")
+		userB.WriteString(role)
+		if msg.Name != "" {
+			userB.WriteString(" name=")
+			userB.WriteString(msg.Name)
+		}
+		if msg.ToolCallID != "" {
+			userB.WriteString(" tool_call_id=")
+			userB.WriteString(msg.ToolCallID)
+		}
+		userB.WriteString(" ---\n")
+		if content != "" {
+			userB.WriteString(content)
+			if !strings.HasSuffix(content, "\n") {
+				userB.WriteByte('\n')
+			}
+		}
+		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+			userB.WriteString("Prior assistant tool calls:\n")
+			userB.WriteString(compactJSON(string(msg.ToolCalls)))
+			userB.WriteByte('\n')
+		}
+	}
+	return strings.TrimRight(sysB.String(), "\n"), userB.String(), nil
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -387,6 +511,19 @@ func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
 	} else {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
+	}
+	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	return b.String()
+}
+
+func fileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) are stored in the file %s .\n", promptBytes, path)
+	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	if hasTools {
+		b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+	} else {
+		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}
 	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
 	return b.String()
@@ -1565,6 +1702,9 @@ func makeChatCompletion(requestedModel string, declared []string, result agyResu
 			"role":    "assistant",
 			"content": result.Response,
 		}
+	}
+	if result.Thinking != "" {
+		message["reasoning_content"] = result.Thinking
 	}
 
 	payload := map[string]any{

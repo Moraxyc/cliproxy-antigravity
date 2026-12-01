@@ -131,11 +131,12 @@ type acpClient struct {
 	sessions map[string]*acpSink
 	models   acpModelSet
 
-	skipPermissions bool
-	dead            chan struct{}
-	deadOnce        sync.Once
-	deadErr         error
-	stderr          *tailBuffer
+	skipPermissions            bool
+	supportsSystemPromptAppend bool
+	dead                       chan struct{}
+	deadOnce                   sync.Once
+	deadErr                    error
+	stderr                     *tailBuffer
 }
 
 type tailBuffer struct {
@@ -443,7 +444,7 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 
 	ctx, cancel := context.WithTimeout(context.Background(), acpInitTimeout)
 	defer cancel()
-	_, err = c.call(ctx, "initialize", map[string]any{
+	initRaw, err := c.call(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo":         map[string]any{"name": pluginID, "version": pluginVersion},
@@ -452,6 +453,20 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 		untrackTempACP(c)
 		c.shutdown(err)
 		return nil, c.wrapErr(err)
+	}
+	var initRes struct {
+		AgentCapabilities struct {
+			Meta struct {
+				Antigravity struct {
+					SystemPrompt struct {
+						Append bool `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"agentCapabilities"`
+	}
+	if json.Unmarshal(initRaw, &initRes) == nil {
+		c.supportsSystemPromptAppend = initRes.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
 	}
 	_ = temporary
 	return c, nil
@@ -794,11 +809,21 @@ func (s acpSessionInfo) modelSet() acpModelSet {
 	return set
 }
 
-func (c *acpClient) newSession(ctx context.Context, cwd string) (acpSessionInfo, error) {
+func (c *acpClient) newSession(ctx context.Context, cwd, systemPrompt string) (acpSessionInfo, error) {
 	var info acpSessionInfo
 	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
 	defer cancel()
-	raw, err := c.call(sctx, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if systemPrompt != "" {
+		params["_meta"] = map[string]any{
+			"antigravity": map[string]any{
+				"systemPrompt": map[string]any{
+					"append": systemPrompt,
+				},
+			},
+		}
+	}
+	raw, err := c.call(sctx, "session/new", params)
 	if err != nil {
 		return info, err
 	}
@@ -845,7 +870,7 @@ func (c *acpClient) listModels(ctx context.Context, cwd string) (acpModelSet, er
 	if len(cached.Bases)+len(cached.Variants) > 0 && time.Since(cached.Fetched) < acpModelCacheTTL {
 		return cached, nil
 	}
-	info, err := c.newSession(ctx, cwd)
+	info, err := c.newSession(ctx, cwd, "")
 	if err != nil {
 		return acpModelSet{}, err
 	}
@@ -922,9 +947,10 @@ func drainACP(limit time.Duration) {
 	})
 }
 
-// runACP executes one prompt on the resident agy for cfg's account. onDelta, when set, receives
-// assistant text as it streams; returning an error from it cancels the ACP turn.
-func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
+// runACP executes one prompt on the resident agy for cfg's account. onDelta and onThought,
+// when set, receive assistant text and thinking deltas as they stream; returning an error from
+// either cancels the ACP turn.
+func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -932,35 +958,28 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	defer cancel()
 
 	emitted := false
-	wrapped := func(text string) error {
+	wrappedDelta := func(text string) error {
 		emitted = true
 		if onDelta == nil {
 			return nil
 		}
 		return onDelta(text)
 	}
-	var blocks []acpPromptBlock
-	var reuse *acpConv
-	if plan.reuse != nil || plan.resumeID != "" {
-		blocks, reuse = plan.follow, plan.reuse
-	} else {
-		var err error
-		if blocks, err = plan.ensureFull(); err != nil {
-			return agyResult{}, nil, err
+	var wrappedThought func(string) error
+	if onThought != nil {
+		wrappedThought = func(text string) error {
+			emitted = true
+			return onThought(text)
 		}
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan.resumeID)
+	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse, plan.resumeID)
 	// A reused session that is gone (agy restarted, session evicted) or a saved one that cannot be
 	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
 	// chunk reached the client.
-	continued := reuse != nil || plan.resumeID != ""
+	continued := plan.reuse != nil || plan.resumeID != ""
 	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil &&
 		(retryable || errors.Is(err, errACPResumeFailed) || (continued && sessionGone(err))) {
-		full, fullErr := plan.ensureFull()
-		if fullErr != nil {
-			return agyResult{}, nil, fullErr
-		}
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil, "")
+		result, conv, err, _ = runACPOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, "")
 	}
 	return result, conv, err
 }
@@ -975,10 +994,12 @@ var errACPResumeFailed = errors.New("agy acp could not resume saved session")
 // runACPOnce runs one turn on reuse's live session, on saved session resumeID, or on a fresh
 // one. A successful turn leaves the session open for the caller to retain; retryable=true only when
 // the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onDelta func(string) error, onPromptStart func(), reuse *acpConv, resumeID string) (agyResult, *acpConv, error, bool) {
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onDelta, onThought func(string) error, onPromptStart func(), reuse *acpConv, resumeID string) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
+	var blocks []acpPromptBlock
 	if reuse != nil {
+		blocks = plan.follow
 		c, sessionID = reuse.client, reuse.sessionID
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
@@ -994,11 +1015,18 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 		defer c.busy.Add(-1)
 		var info acpSessionInfo
 		if resumeID != "" {
+			blocks = plan.follow
 			if info, err = c.resumeSession(ctx, resolveSessionWorkdir(cfg.Workdir), resumeID); err != nil {
 				return agyResult{}, nil, fmt.Errorf("%w: %v", errACPResumeFailed, c.wrapErr(err)), !c.alive()
 			}
-		} else if info, err = c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir)); err != nil {
-			return agyResult{}, nil, c.wrapErr(err), !c.alive()
+		} else {
+			var systemPrompt string
+			if blocks, systemPrompt, err = plan.ensureFullFor(c.supportsSystemPromptAppend); err != nil {
+				return agyResult{}, nil, err, false
+			}
+			if info, err = c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir), systemPrompt); err != nil {
+				return agyResult{}, nil, c.wrapErr(err), !c.alive()
+			}
 		}
 		sessionID = info.SessionID
 		models := info.modelSet()
@@ -1026,7 +1054,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onDelta)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought)
 	if err != nil {
 		c.closeSession(sessionID)
 		return result, nil, err, retryable
@@ -1035,8 +1063,8 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
 }
 
-// runACPTurn sends one prompt on an open session and streams its reply through onDelta.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onDelta func(string) error) (agyResult, error, bool) {
+// runACPTurn sends one prompt on an open session and streams its reply and thought chunks.
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onDelta, onThought func(string) error) (agyResult, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -1049,17 +1077,30 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	}()
 
 	var text strings.Builder
+	var thinking strings.Builder
 	cancelTurn := func() {
 		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
 	}
 	handle := func(items []acpUpdate) error {
 		for _, u := range items {
-			if u.Kind != "agent_message_chunk" || u.Text == "" {
+			if u.Text == "" {
 				continue
 			}
-			text.WriteString(u.Text)
-			if err := onDelta(u.Text); err != nil {
-				return err
+			switch u.Kind {
+			case "agent_thought_chunk":
+				thinking.WriteString(u.Text)
+				if onThought != nil {
+					if err := onThought(u.Text); err != nil {
+						return err
+					}
+				}
+			case "agent_message_chunk":
+				text.WriteString(u.Text)
+				if onDelta != nil {
+					if err := onDelta(u.Text); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		return nil
@@ -1099,6 +1140,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				ConversationID: sessionID,
 				Status:         "SUCCESS",
 				Response:       text.String(),
+				Thinking:       thinking.String(),
 				Usage:          acpUsageToAgy(res.Usage),
 			}, nil, false
 		case <-ctx.Done():

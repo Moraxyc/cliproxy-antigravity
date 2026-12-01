@@ -188,23 +188,40 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 
 // buildACPBlocks renders the full replay prompt. stagedPath is set when the prompt went to a file.
 func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) (blocks []acpPromptBlock, mediaPaths []string, stagedPath string, err error) {
+	blocks, _, mediaPaths, stagedPath, err = buildACPBlocksFor(chatReq, opts, cfg, false)
+	return blocks, mediaPaths, stagedPath, err
+}
+
+func buildACPBlocksFor(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig, splitSystem bool) (blocks []acpPromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+	var prompt string
+	if splitSystem {
+		systemPrompt, prompt, err = buildChatPromptSplit(chatReq, cfg.Workdir, &attachments)
+	} else {
+		prompt, err = buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+	}
 	if err != nil {
-		return nil, nil, "", err
+		return nil, "", nil, "", err
 	}
 	text := prompt
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
-		staged := sanitizeStagedPrompt(strings.Replace(prompt, bridgeReadPolicy, bridgeReadPolicyStaged, 1))
+		staged := sanitizeStagedPrompt(prompt)
+		if !splitSystem {
+			staged = sanitizeStagedPrompt(strings.Replace(prompt, bridgeReadPolicy, bridgeReadPolicyStaged, 1))
+		}
 		stagedPath, err = stageACPPrompt(cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
 			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			return nil, nil, "", err
+			return nil, "", nil, "", err
 		}
-		text = fileHandoffPromptFor(stagedPath, len(staged), len(chatReq.Tools) > 0)
+		if splitSystem {
+			text = fileHandoffPromptSystemSplit(stagedPath, len(staged), len(chatReq.Tools) > 0)
+		} else {
+			text = fileHandoffPromptFor(stagedPath, len(staged), len(chatReq.Tools) > 0)
+		}
 	}
 	blocks = []acpPromptBlock{{"type": "text", "text": text}}
-	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), stagedPath, nil
+	return append(blocks, attachments...), systemPrompt, mediaPathsFromBlocks(attachments), stagedPath, nil
 }
 
 // stageACPPrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
@@ -355,7 +372,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	}
 	defer plan.release()
 
-	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
+	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
 		return agyResult{}, err
 	}
@@ -395,6 +412,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		}
 		return nil
 	}
+	onThought := func(thought string) error {
+		return out.emit(map[string]any{"reasoning_content": thought}, nil, nil)
+	}
 
 	acpCtx, acpCancel := context.WithCancel(context.Background())
 	defer acpCancel()
@@ -404,6 +424,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		opts,
 		plan,
 		onDelta,
+		onThought,
 		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
 		func() bool { return !out.hasSent() },
 	)

@@ -22,6 +22,7 @@ const (
 	// promptStagedHeader carries the staged prompt size on translated routes.
 	promptStagedHeader = "X-AGY-Prompt-Staged"
 	handoffHeader      = "X-AGY-Continue-On-Another-Account"
+	acpAffinityHeader  = "X-AGY-ACP-Transcript"
 	sessionHomeAttr    = "agy_session_home"
 )
 
@@ -224,6 +225,26 @@ func pickConversationAccount(req schedulerRequest) (schedulerResponse, error) {
 		if handoff {
 			return schedulerResponse{}, handoffNeedsID()
 		}
+		if tKey := strings.TrimSpace(req.Options.Headers.Get(acpAffinityHeader)); tKey != "" {
+			if homeHash := lookupACPAffinity(tKey); homeHash != "" {
+				var best schedulerResponse
+				var priority int
+				for _, candidate := range req.Candidates {
+					if candidate.ID == "" || !strings.EqualFold(candidate.Provider, providerID) {
+						continue
+					}
+					if candidate.Attributes[sessionHomeAttr] != homeHash {
+						continue
+					}
+					if !best.Handled || candidate.Priority > priority || (candidate.Priority == priority && candidate.ID < best.AuthID) {
+						best = schedulerResponse{Handled: true, AuthID: candidate.ID}
+						priority = candidate.Priority
+					}
+				}
+				// Soft affinity: fall back to CLIProxyAPI strategy when the warm account is unavailable.
+				return best, nil
+			}
+		}
 		return schedulerResponse{}, nil
 	}
 	ref, err := parseConversation(id)
@@ -260,6 +281,16 @@ func conversationRoutingHeaders(body []byte) http.Header {
 	id := requestConversationID(readConversationFields(body), nil, nil)
 	if strings.HasPrefix(id, conversationPrefix) {
 		return http.Header{http.CanonicalHeaderKey(conversationHeader): []string{id}}
+	}
+	if currentConfig().Mode == modeACP && len(body) > 0 && hasACPAffinity() {
+		if chatReq, err := decodeChatRequest(body); err == nil {
+			if last := lastAssistantIndex(chatReq.Messages); last >= 0 && last < len(chatReq.Messages)-1 {
+				tKey := acpTranscriptKey(chatReq.Tools, chatReq.Messages[:last+1])
+				if lookupACPAffinity(tKey) != "" {
+					return http.Header{http.CanonicalHeaderKey(acpAffinityHeader): []string{tKey}}
+				}
+			}
+		}
 	}
 	return nil
 }

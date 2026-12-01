@@ -105,10 +105,13 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full    []acpPromptBlock
-	hasFull bool
-	follow  []acpPromptBlock
-	reuse   *acpConv
+	full         []acpPromptBlock
+	systemPrompt string
+	fullMode     int // 0=unset, 1=inline, 2=split
+	fullMedia    []string
+	fullStaged   string
+	follow       []acpPromptBlock
+	reuse        *acpConv
 	// resumeID names a saved agy session to continue with session/resume when no live one matched.
 	resumeID    string
 	stagedPaths []string
@@ -122,25 +125,49 @@ type acpPlan struct {
 	mediaRefs   []string
 }
 
-func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
-	if p.hasFull {
-		return p.full, nil
+func (p *acpPlan) clearFullArtifacts() {
+	if len(p.fullMedia) > 0 {
+		releaseMediaRefs(p.fullMedia)
+		p.fullMedia = nil
 	}
-	full, paths, staged, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
+	if p.fullStaged != "" {
+		removeACPStagedPrompt(p.cfg, p.fullStaged)
+		p.fullStaged = ""
+	}
+}
+
+func (p *acpPlan) ensureFullFor(splitSystem bool) ([]acpPromptBlock, string, error) {
+	want := 1
+	if splitSystem {
+		want = 2
+	}
+	if p.fullMode == want {
+		return p.full, p.systemPrompt, nil
+	}
+	p.clearFullArtifacts()
+	full, systemPrompt, paths, staged, err := buildACPBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem)
 	if err != nil {
-		return nil, err
-	}
-	if staged != "" {
-		p.stagedPaths = append(p.stagedPaths, staged)
+		p.fullMode = 0
+		p.full = nil
+		p.systemPrompt = ""
+		return nil, "", err
 	}
 	p.full = full
-	p.hasFull = true
-	p.mediaRefs = append(p.mediaRefs, paths...)
-	return p.full, nil
+	p.systemPrompt = systemPrompt
+	p.fullMode = want
+	p.fullMedia = paths
+	p.fullStaged = staged
+	return p.full, p.systemPrompt, nil
+}
+
+func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
+	blocks, _, err := p.ensureFullFor(false)
+	return blocks, err
 }
 
 // release frees the request's media references and staged prompt files once the turn is over.
 func (p *acpPlan) release() {
+	p.clearFullArtifacts()
 	if len(p.mediaRefs) > 0 {
 		releaseMediaRefs(p.mediaRefs)
 		p.mediaRefs = nil
@@ -170,9 +197,15 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		debug:    cfg.ConvDebugFile,
 	}
 	last := lastAssistantIndex(chatReq.Messages)
+	preferSplit := func() bool {
+		if c := livePooledACP(cfg); c != nil {
+			return c.supportsSystemPromptAppend
+		}
+		return true
+	}
 	if last < 0 || last == len(chatReq.Messages)-1 {
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if _, err := plan.ensureFull(); err != nil {
+		if _, _, err := plan.ensureFullFor(preferSplit()); err != nil {
 			return nil, err
 		}
 		return plan, nil
@@ -220,7 +253,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		}
 		return nil, err
 	}
-	if _, err := plan.ensureFull(); err != nil {
+	if _, _, err := plan.ensureFullFor(preferSplit()); err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -256,6 +289,15 @@ func (p *acpPlan) retainConvWithContent(conv *acpConv, reply, emittedContent str
 		"scope": p.scope, "msgs": describeMessages(history)})
 	putConv(key, conv)
 	saveACPSession(key, conv.sessionID)
+	if home := sessionHome(p.cfg.AccountHome); home != "" {
+		saveACPAffinity(acpTranscriptKey(p.tools, history), home)
+	}
+}
+
+// acpTranscriptKey fingerprints a conversation independent of account/model scope so the
+// scheduler can softly pin follow-up turns to the account holding the warm ACP session.
+func acpTranscriptKey(tools []json.RawMessage, messages []chatMessage) string {
+	return convKey("", tools, messages)
 }
 
 func lastAssistantIndex(messages []chatMessage) int {
