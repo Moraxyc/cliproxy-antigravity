@@ -6,146 +6,144 @@ on:
       - "v*"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
-  contents: write
+  contents: read
 
 env:
   PLUGIN_ID: cliproxy-antigravity
 
 jobs:
-  test:
-    name: Test
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+  build-nix-portable:
+    name: Build Linux & Windows (Nix)
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.23.x"
-          cache: false
-      - name: Unit tests
-        run: CGO_ENABLED=1 go test -v ./...
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-  build:
-    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: test
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < VERSION)
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "$version" != "${GITHUB_REF_NAME#v}" ]]; then
+            echo "VERSION ($version) != tag (${GITHUB_REF_NAME#v})" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: wimpysworld/nothing-but-nix@b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2 # v12
+        with:
+          hatchet-protocol: cleave
+
+      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # v1
+        with:
+          extra-conf: |
+            build-dir = /nix/build
+
+      - run: nix flake check --print-build-logs
+
+      - name: Build portable packages
+        run: |
+          set -euo pipefail
+          for target in linux-amd64 linux-arm64 windows-amd64 windows-arm64; do
+            nix build ".#portable-$target" -o "result-$target" --print-build-logs
+            platform="${target//-/_}"
+            mkdir -p "dist/$platform"
+            cp -L "result-$target/lib/cliproxyapi/plugins/${target%-*}/${target#*-}/${PLUGIN_ID}."* "dist/$platform/"
+            chmod 0755 "dist/$platform/${PLUGIN_ID}."*
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lib-nix-portable
+          path: dist/
+          if-no-files-found: error
+
+  build-darwin:
+    name: Build darwin/${{ matrix.goarch }} (Nix)
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            goos: linux
-            goarch: amd64
-            ext: so
-          - os: ubuntu-latest
-            goos: linux
-            goarch: arm64
-            ext: so
-            cc: aarch64-linux-gnu-gcc
-            extra_apt: gcc-aarch64-linux-gnu
-          - os: macos-latest
-            goos: darwin
-            goarch: arm64
-            ext: dylib
-          - os: macos-latest
-            goos: darwin
-            goarch: amd64
-            ext: dylib
-          - os: ubuntu-latest
-            goos: windows
-            goarch: amd64
-            ext: dll
-            cc: x86_64-w64-mingw32-gcc
-            extra_apt: gcc-mingw-w64-x86-64
-    runs-on: ${{ matrix.os }}
+          - goarch: amd64
+            runner: macos-15-intel
+          - goarch: arm64
+            runner: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.23.x"
-          cache: false
-      - name: Install cross-compiler
-        if: matrix.extra_apt != ''
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.extra_apt }}
-      - name: Build and package
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # v1
+
+      - run: nix flake check --print-build-logs
+
+      - name: Build shared library
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-          LIB_NAME="${PLUGIN_ID}.${{ matrix.ext }}"
-          ARCHIVE_NAME="${PLUGIN_ID}_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
-
-          if [ -n "${{ matrix.cc }}" ]; then
-            export CC="${{ matrix.cc }}"
-          fi
-          # Pin the baseline instruction set so the library loads on older CPUs and VMs
-          # (CLIProxyAPI's recommendation for distributed c-shared plugins).
-          if [ "${{ matrix.goarch }}" = "amd64" ]; then
-            export GOAMD64=v1 CGO_CFLAGS="-march=x86-64"
-          else
-            export GOARM64=v8.0 CGO_CFLAGS="-march=armv8-a"
+          nix build .#cliproxy-antigravity -o result --print-build-logs
+          out="dist/darwin_${{ matrix.goarch }}"
+          mkdir -p "$out"
+          cp -L "result/lib/cliproxyapi/plugins/darwin/${{ matrix.goarch }}/${PLUGIN_ID}.dylib" "$out/"
+          chmod 0755 "${out}/${PLUGIN_ID}.dylib"
+          if otool -L "${out}/${PLUGIN_ID}.dylib" | grep -qE '/(opt/homebrew|usr/local|nix/store)/'; then
+            otool -L "${out}/${PLUGIN_ID}.dylib" >&2
+            exit 1
           fi
 
-          CGO_ENABLED=1 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
-            go build -trimpath -buildmode=c-shared \
-            -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${VERSION}" \
-            -o "dist/${LIB_NAME}" ./cmd/plugin
-          rm -f dist/*.h
-
-          # Verify the embedded version on native runners before packaging.
-          if [ "$(go env GOOS)" = "${{ matrix.goos }}" ] && [ "$(go env GOARCH)" = "${{ matrix.goarch }}" ]; then
-            EXPECTED_PLUGIN_VERSION="${VERSION}" python3 scripts/abi_smoke.py "dist/${LIB_NAME}"
-          fi
-
-          go run scripts/package-release.go \
-            -library "dist/${LIB_NAME}" \
-            -archive "dist/${ARCHIVE_NAME}" \
-            -checksum "dist/${ARCHIVE_NAME}.sha256"
-
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: artifacts-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: |
-            dist/*.zip
-            dist/*.sha256
+          name: lib-darwin-${{ matrix.goarch }}
+          path: dist/
           if-no-files-found: error
 
   release:
     name: Release
-    needs: build
+    needs: [build-nix-portable, build-darwin]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: artifacts-*
+          pattern: lib-*
+          path: dist/lib
           merge-multiple: true
-          path: dist
-      - name: Create checksums and publish release
+
+      - name: Package archives
+        env:
+          VERSION: ${{ needs.build-nix-portable.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            zip -j -X -9 "dist/release/${PLUGIN_ID}_${VERSION}_${platform}.zip" "dist/lib/${platform}/${PLUGIN_ID}."*
+          done
+          (cd dist/release && sha256sum -- *.zip | sort -k2 > checksums.txt)
+          cat dist/release/checksums.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cliproxy-antigravity-release-${{ needs.build-nix-portable.outputs.version }}
+          path: dist/release/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cd dist
-          cat *.sha256 | sort > checksums.txt
-          echo "Generated checksums.txt:"
-          cat checksums.txt
-          cd ..
           awk -v header="## [${GITHUB_REF_NAME#v}]" '
             index($0, header) == 1 { printing = 1; next }
             printing && /^## / { exit }
             printing { print }
           ' CHANGELOG.md > dist/release-notes.md
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/*.zip \
-            dist/checksums.txt \
-            --title "${GITHUB_REF_NAME}" \
-            --verify-tag \
-            --notes-file dist/release-notes.md \
-            --generate-notes
+          gh release create "${GITHUB_REF_NAME}"             dist/release/*.zip             dist/release/checksums.txt             --title "${GITHUB_REF_NAME}"             --verify-tag             --notes-file dist/release-notes.md             --generate-notes

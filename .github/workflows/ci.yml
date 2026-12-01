@@ -14,85 +14,72 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    name: Lint
+  linux:
+    name: Nix Checks & Portable Cross Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: wimpysworld/nothing-but-nix@b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2 # v12
         with:
-          go-version: "1.23.x"
-          cache: false
-      - name: Format check
+          hatchet-protocol: cleave
+
+      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # v1
+        with:
+          extra-conf: |
+            build-dir = /nix/build
+
+      - name: Run Nix flake checks
+        run: nix flake check --print-build-logs
+
+      - name: Build portable packages
         run: |
-          unformatted="$(gofmt -l cmd internal scripts)"
-          if [ -n "$unformatted" ]; then
-            echo "Run 'make fmt'. Unformatted files:"
-            echo "$unformatted"
-            exit 1
-          fi
-      - name: Vet
-        run: CGO_ENABLED=1 go vet ./...
+          set -euo pipefail
+          for target in linux-amd64 linux-arm64 windows-amd64 windows-arm64; do
+            nix build ".#portable-$target" -o "result-$target" --print-build-logs
+            mkdir -p "dist/$target"
+            cp -L "result-$target/lib/cliproxyapi/plugins/${target%-*}/${target#*-}/"* "result-$target/include/"* "dist/$target/"
+          done
 
-  test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          go-version: "1.23.x"
-          cache: false
-      - name: Unit tests
-        run: CGO_ENABLED=1 go test -race -v ./...
-      - name: Build dynamic plugin
-        run: CGO_ENABLED=1 go build -buildmode=c-shared -ldflags="-X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=0.0.0-ci" -o "$RUNNER_TEMP/cliproxy-antigravity.lib" ./cmd/plugin
-      - name: ABI smoke test
-        run: EXPECTED_PLUGIN_VERSION=0.0.0-ci python3 scripts/abi_smoke.py "$RUNNER_TEMP/cliproxy-antigravity.lib"
+          name: cliproxy-antigravity-portable
+          path: dist/
+          if-no-files-found: error
 
-  # Cross-compile every release target so a platform-specific break shows up on
-  # the PR instead of on the tag.
-  build:
-    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+  darwin:
+    name: Nix Checks & Build darwin/${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            goos: linux
-            goarch: arm64
-            cc: aarch64-linux-gnu-gcc
-            extra_apt: gcc-aarch64-linux-gnu
-          - os: macos-latest
-            goos: darwin
-            goarch: amd64
-          - os: ubuntu-latest
-            goos: windows
-            goarch: amd64
-            cc: x86_64-w64-mingw32-gcc
-            extra_apt: gcc-mingw-w64-x86-64
-    runs-on: ${{ matrix.os }}
+          - goarch: amd64
+            runner: macos-15-intel
+          - goarch: arm64
+            runner: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.23.x"
-          cache: false
-      - name: Install cross-compiler
-        if: matrix.extra_apt != ''
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.extra_apt }}
-      - name: Build
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # v1
+
+      - name: Run Nix flake checks
+        run: nix flake check --print-build-logs
+
+      - name: Build shared library
         run: |
           set -euo pipefail
-          if [ -n "${{ matrix.cc }}" ]; then
-            export CC="${{ matrix.cc }}"
+          nix build .#cliproxy-antigravity -o result --print-build-logs
+          out="dist/darwin_${{ matrix.goarch }}"
+          mkdir -p "$out"
+          cp -L "result/lib/cliproxyapi/plugins/darwin/${{ matrix.goarch }}/cliproxy-antigravity.dylib" "$out/"
+          if otool -L "${out}/cliproxy-antigravity.dylib" | grep -qE '/(opt/homebrew|usr/local|nix/store)/'; then
+            otool -L "${out}/cliproxy-antigravity.dylib" >&2
+            exit 1
           fi
-          CGO_ENABLED=1 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
-            go build -trimpath -buildmode=c-shared -o "$RUNNER_TEMP/plugin.lib" ./cmd/plugin
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cliproxy-antigravity-darwin-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
