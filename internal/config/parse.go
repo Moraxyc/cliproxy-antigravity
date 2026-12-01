@@ -1,0 +1,395 @@
+package config
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+func yamlNodeUnwrap(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n
+}
+
+func yamlNodeIsNullOrEmpty(n *yaml.Node) bool {
+	n = yamlNodeUnwrap(n)
+	if n == nil || n.Kind == 0 {
+		return true
+	}
+	if n.Kind == yaml.ScalarNode {
+		if n.Tag == "!!null" {
+			return true
+		}
+		if strings.TrimSpace(n.Value) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSensitiveWordsNode(val *yaml.Node) ([]string, error) {
+	val = yamlNodeUnwrap(val)
+	if yamlNodeIsNullOrEmpty(val) {
+		return nil, nil
+	}
+	if val.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("line %d: sensitive_words must be a list of strings", val.Line)
+	}
+	out := make([]string, 0, len(val.Content))
+	for _, item := range val.Content {
+		item = yamlNodeUnwrap(item)
+		if item == nil || item.Kind != yaml.ScalarNode || item.Tag == "!!null" {
+			continue
+		}
+		if s := strings.TrimSpace(item.Value); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func parseSensitiveWordsReplaceNode(val *yaml.Node) (map[string]string, error) {
+	val = yamlNodeUnwrap(val)
+	if yamlNodeIsNullOrEmpty(val) {
+		return nil, nil
+	}
+	if val.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("line %d: sensitive_words_replace must be a string map", val.Line)
+	}
+	out := make(map[string]string, len(val.Content)/2)
+	for i := 0; i+1 < len(val.Content); i += 2 {
+		k := yamlNodeUnwrap(val.Content[i])
+		v := yamlNodeUnwrap(val.Content[i+1])
+		if k == nil || k.Kind != yaml.ScalarNode || strings.TrimSpace(k.Value) == "" {
+			continue
+		}
+		if v == nil || v.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("line %d: sensitive_words_replace value for %q must be a string", k.Line, k.Value)
+		}
+		if v.Tag == "!!null" {
+			out[k.Value] = ""
+			continue
+		}
+		out[k.Value] = v.Value
+	}
+	return out, nil
+}
+
+func parseSensitivePatternsReplaceNode(val *yaml.Node) ([]SensitivePatternRule, error) {
+	val = yamlNodeUnwrap(val)
+	if yamlNodeIsNullOrEmpty(val) {
+		return nil, nil
+	}
+	if val.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("line %d: sensitive_patterns_replace must be a list of {pattern, replacement} objects", val.Line)
+	}
+	out := make([]SensitivePatternRule, 0, len(val.Content))
+	for _, item := range val.Content {
+		item = yamlNodeUnwrap(item)
+		if item == nil || item.Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("line %d: sensitive_patterns_replace entry must be a mapping", item.Line)
+		}
+		var rule SensitivePatternRule
+		for i := 0; i+1 < len(item.Content); i += 2 {
+			k := yamlNodeUnwrap(item.Content[i])
+			v := yamlNodeUnwrap(item.Content[i+1])
+			if k == nil || k.Kind != yaml.ScalarNode || v == nil || v.Kind != yaml.ScalarNode {
+				continue
+			}
+			switch NormalizeKey(k.Value) {
+			case "pattern":
+				if v.Tag != "!!null" {
+					rule.Pattern = v.Value
+				}
+			case "replacement":
+				if v.Tag != "!!null" {
+					rule.Replacement = v.Value
+				}
+			}
+		}
+		if strings.TrimSpace(rule.Pattern) != "" {
+			out = append(out, rule)
+		}
+	}
+	return out, nil
+}
+
+func applySensitiveConfigNode(cfg *Config, key string, val *yaml.Node) (bool, error) {
+	switch key {
+	case "sensitive_words":
+		words, err := parseSensitiveWordsNode(val)
+		if err != nil {
+			return true, err
+		}
+		cfg.SensitiveWords = append(cfg.SensitiveWords, words...)
+		return true, nil
+	case "sensitive_words_replace":
+		repl, err := parseSensitiveWordsReplaceNode(val)
+		if err != nil {
+			return true, err
+		}
+		if len(repl) > 0 {
+			if cfg.SensitiveWordsReplace == nil {
+				cfg.SensitiveWordsReplace = make(map[string]string, len(repl))
+			}
+			for k, v := range repl {
+				cfg.SensitiveWordsReplace[k] = v
+			}
+		}
+		return true, nil
+	case "sensitive_patterns_replace":
+		pats, err := parseSensitivePatternsReplaceNode(val)
+		if err != nil {
+			return true, err
+		}
+		cfg.SensitivePatternsReplace = append(cfg.SensitivePatternsReplace, pats...)
+		return true, nil
+	}
+	return false, nil
+}
+
+func Parse(raw []byte) (Config, error) {
+	cfg := Default()
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return cfg, nil
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return Config{}, fmt.Errorf("parse plugin config YAML: %w", err)
+	}
+	if len(doc.Content) == 0 {
+		return cfg, nil
+	}
+	root := yamlNodeUnwrap(doc.Content[0])
+	if root == nil || root.Kind == 0 || (root.Kind == yaml.ScalarNode && root.Tag == "!!null") {
+		return cfg, nil
+	}
+	if root.Kind != yaml.MappingNode {
+		return Config{}, fmt.Errorf("line %d: plugin config must be a YAML mapping", root.Line)
+	}
+
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		keyNode := yamlNodeUnwrap(root.Content[i])
+		valNode := yamlNodeUnwrap(root.Content[i+1])
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || valNode == nil {
+			continue
+		}
+		key := NormalizeKey(keyNode.Value)
+		lineNo := valNode.Line
+
+		if handled, err := applySensitiveConfigNode(&cfg, key, valNode); handled {
+			if err != nil {
+				return Config{}, err
+			}
+			continue
+		}
+		if key == "antigravity" && valNode.Kind == yaml.MappingNode {
+			for j := 0; j+1 < len(valNode.Content); j += 2 {
+				subK := yamlNodeUnwrap(valNode.Content[j])
+				subV := yamlNodeUnwrap(valNode.Content[j+1])
+				if subK == nil || subK.Kind != yaml.ScalarNode || subV == nil {
+					continue
+				}
+				subKey := NormalizeKey(subK.Value)
+				if handled, err := applySensitiveConfigNode(&cfg, subKey, subV); handled {
+					if err != nil {
+						return Config{}, err
+					}
+					continue
+				}
+				if subKey == "system_prompt_append" && subV.Kind == yaml.ScalarNode && !yamlNodeIsNullOrEmpty(subV) {
+					parsed, err := strconv.ParseBool(strings.TrimSpace(subV.Value))
+					if err != nil {
+						return Config{}, fmt.Errorf("line %d: system_prompt_append must be true or false", subV.Line)
+					}
+					cfg.DisableSystemPromptAppend = !parsed
+				}
+				if subKey == "tool_call_format" && subV.Kind == yaml.ScalarNode && !yamlNodeIsNullOrEmpty(subV) {
+					fmtVal := strings.ToLower(strings.TrimSpace(subV.Value))
+					if fmtVal != ToolCallFormatTag && fmtVal != ToolCallFormatJSON {
+						return Config{}, fmt.Errorf("line %d: tool_call_format must be tag or json", subV.Line)
+					}
+					cfg.ToolCallFormat = fmtVal
+				}
+			}
+			continue
+		}
+
+		if valNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		if yamlNodeIsNullOrEmpty(valNode) {
+			continue
+		}
+		value := strings.TrimSpace(valNode.Value)
+
+		switch key {
+		case "binary_path":
+			if value != "" {
+				if err := ValidateBinaryPath(value); err != nil {
+					return Config{}, fmt.Errorf("line %d: %w", lineNo, err)
+				}
+				cfg.BinaryPath = ExpandHome(value)
+			}
+		case "workdir":
+			cleaned, err := ValidateWorkdir(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			cfg.Workdir = cleaned
+		case "print_timeout":
+			if _, err := time.ParseDuration(value); err != nil {
+				return Config{}, fmt.Errorf("line %d: invalid print_timeout %q: %w", lineNo, value, err)
+			}
+			cfg.PrintTimeout = value
+		case "dangerously_skip_permissions":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: dangerously_skip_permissions must be true or false", lineNo)
+			}
+			cfg.DangerouslySkipPermissions = parsed
+		case "sandbox":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: sandbox must be true or false", lineNo)
+			}
+			cfg.Sandbox = parsed
+		case "reasoning_effort", "effort":
+			effort := NormalizeEffort(value)
+			if effort == "" {
+				return Config{}, fmt.Errorf("line %d: invalid reasoning_effort %q: must be low, medium, high, xhigh, or max", lineNo, value)
+			}
+			cfg.DefaultReasoningEffort = effort
+		case "limits_tracking":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: limits_tracking must be true or false", lineNo)
+			}
+			cfg.LimitsTracking = parsed
+		case "limits_refresh_interval":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < 10*time.Second {
+				return Config{}, fmt.Errorf("line %d: invalid limits_refresh_interval %q: must be a duration of at least 10s", lineNo, value)
+			}
+			cfg.LimitsRefreshInterval = value
+		case "enforce_limits":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: enforce_limits must be true or false", lineNo)
+			}
+			cfg.EnforceLimits = parsed
+		case "max_prompt_bytes":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || (parsed != 0 && parsed < 16*1024) {
+				return Config{}, fmt.Errorf("line %d: invalid max_prompt_bytes %q: must be 0 (disabled) or an integer >= 16384", lineNo, value)
+			}
+			cfg.MaxPromptBytes = parsed
+		case "max_prompt_action":
+			action := strings.ToLower(value)
+			if action != PromptActionStage && action != PromptActionError {
+				return Config{}, fmt.Errorf("line %d: max_prompt_action must be stage or error", lineNo)
+			}
+			cfg.MaxPromptAction = action
+		case "stream_keepalive_interval":
+			d, err := time.ParseDuration(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: %w", lineNo, value, err)
+			}
+			if d == 0 {
+				cfg.StreamKeepaliveInterval = ""
+			} else if d < MinStreamKeepalive {
+				return Config{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 15s (or 0s to disable)", lineNo, value)
+			} else {
+				cfg.StreamKeepaliveInterval = value
+			}
+		case "mode":
+			mode := strings.ToLower(value)
+			if mode != ModeACP && mode != ModePrint {
+				return Config{}, fmt.Errorf("line %d: mode must be acp or print", lineNo)
+			}
+			cfg.Mode = mode
+		case "conv_debug_file":
+			cfg.ConvDebugFile = ExpandHome(value)
+		case "accounts_dir":
+			cleaned, err := ValidateWorkdir(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: invalid accounts_dir: %w", lineNo, err)
+			}
+			cfg.AccountsDir = cleaned
+		case "system_prompt_append":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: system_prompt_append must be true or false", lineNo)
+			}
+			cfg.DisableSystemPromptAppend = !parsed
+		case "tool_call_format":
+			fmtVal := strings.ToLower(value)
+			if fmtVal != ToolCallFormatTag && fmtVal != ToolCallFormatJSON {
+				return Config{}, fmt.Errorf("line %d: tool_call_format must be tag or json", lineNo)
+			}
+			cfg.ToolCallFormat = fmtVal
+		}
+	}
+
+	if err := ValidateBinaryPath(cfg.BinaryPath); err != nil {
+		return Config{}, err
+	}
+	if _, err := buildSensitiveWordMatcher(cfg.SensitiveWords, cfg.SensitiveWordsReplace, cfg.SensitivePatternsReplace); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func NormalizeKey(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.ReplaceAll(s, "-", "_")
+	return s
+}
+
+func StripYAMLComment(line string) string {
+	var quote rune
+	escaped := false
+	for i, r := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote == '"' && r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '\'' || r == '"' {
+			if quote == 0 {
+				quote = r
+			} else if quote == r {
+				quote = 0
+			}
+			continue
+		}
+		if r == '#' && quote == 0 {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func UnquoteYAMLScalar(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 {
+		if v[0] == '\'' && v[len(v)-1] == '\'' {
+			return strings.ReplaceAll(v[1:len(v)-1], "''", "'")
+		}
+		if v[0] == '"' && v[len(v)-1] == '"' {
+			if unquoted, err := strconv.Unquote(v); err == nil {
+				return unquoted
+			}
+		}
+	}
+	return v
+}

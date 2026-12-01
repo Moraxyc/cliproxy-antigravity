@@ -1,0 +1,136 @@
+package plugin
+
+import (
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+func setTestConversationConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
+
+func TestConversationSchedulerOnlyOverridesNativeRequests(t *testing.T) {
+	setTestConversationConfig(t)
+	owner := config.SessionHome(t.TempDir())
+	ref := ConversationRef{NativeID: "native-session", Home: owner, Managed: true}
+	pickReq := pluginabi.SchedulerRequest{
+		Providers: []string{"agy"},
+		Candidates: []pluginabi.SchedulerCandidate{
+			{ID: "second", Provider: "agy", Priority: 10, Attributes: map[string]string{agy.SessionHomeAttr: config.SessionHome(t.TempDir())}},
+			{ID: "original", Provider: "agy", Priority: 0, Attributes: map[string]string{agy.SessionHomeAttr: owner}},
+			{ID: "duplicate-home", Provider: "agy", Priority: -1, Attributes: map[string]string{agy.SessionHomeAttr: owner}},
+			{ID: "foreign", Provider: "openai", Priority: 20, Attributes: map[string]string{agy.SessionHomeAttr: "foreign"}},
+		},
+	}
+
+	if pick, err := PickConversationAccount(pickReq); err != nil || pick.Handled {
+		t.Fatalf("new chats must be left to CLIProxyAPI: %+v, %v", pick, err)
+	}
+	// Verify the body-to-scheduler path, and ensure the owner beats higher priorities.
+	pickReq.Options.Headers = ConversationRoutingHeaders([]byte(`{"conversation_id":"` + ref.ClientID() + `"}`))
+	if pick, err := PickConversationAccount(pickReq); err != nil || pick.AuthID != "original" {
+		t.Fatalf("resume selected %+v, error %v", pick, err)
+	}
+	pickReq.Candidates = pickReq.Candidates[:1]
+	if _, err := PickConversationAccount(pickReq); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
+		t.Fatalf("unavailable original should return a conflict: %v", err)
+	}
+	pickReq.Options.Headers.Set(agy.HandoffHeader, "true")
+	if pick, err := PickConversationAccount(pickReq); err != nil || pick.AuthID != "second" {
+		t.Fatalf("handoff selected %+v, error %v", pick, err)
+	}
+	pickReq.Candidates[0].Attributes[agy.SessionHomeAttr] = owner
+	if _, err := PickConversationAccount(pickReq); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
+		t.Fatalf("same-home duplicate should not count as an alternate: %v", err)
+	}
+	pickReq.Providers = []string{"openai"}
+	if pick, err := PickConversationAccount(pickReq); err != nil || pick.Handled {
+		t.Fatalf("unrelated providers must not be affected: %+v, %v", pick, err)
+	}
+}
+
+func TestPrepareExecutionPinsOrReplaysConversation(t *testing.T) {
+	setTestConversationConfig(t)
+	owner, alternate := t.TempDir(), t.TempDir()
+	ref := ConversationRef{NativeID: "native-session", Home: config.SessionHome(owner), Managed: true}
+	id := ref.ClientID()
+	req := pluginabi.ExecutorRequest{
+		Model:        "agy/default",
+		AuthID:       "alice@example.invalid.json",
+		AuthMetadata: map[string]any{"home": owner},
+		Payload: []byte(`{"conversation_id":"` + id + `","messages":[
+			{"role":"user","content":"Earlier question"},
+			{"role":"assistant","content":"Earlier answer"},
+			{"role":"user","content":"Next turn"}
+		]}`),
+	}
+	run, err := PrepareAgyExecution(req)
+	if err != nil || run.opts.ConversationID != "native-session" || run.prompt != "Next turn" {
+		t.Fatalf("resume should send just the new turn and native ID: %+v, %v", run, err)
+	}
+	req.AuthMetadata["home"] = alternate
+	if _, err := PrepareAgyExecution(req); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
+		t.Fatalf("executor must enforce affinity even if the scheduler is bypassed: %v", err)
+	}
+	req.Headers = make(http.Header)
+	req.Headers.Set(agy.HandoffHeader, "true")
+	run, err = PrepareAgyExecution(req)
+	if err != nil || run.opts.ConversationID != "" || !strings.Contains(run.prompt, "Earlier question") || !strings.Contains(run.prompt, "Earlier answer") || !strings.Contains(run.prompt, "Next turn") {
+		t.Fatalf("handoff should clear the native ID and keep the transcript: %+v, %v", run, err)
+	}
+	req.AuthMetadata["home"] = owner
+	if _, err := PrepareAgyExecution(req); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
+		t.Fatalf("executor must not hand off to the original home: %v", err)
+	}
+	req.AuthMetadata["home"] = alternate
+	req.Payload = []byte(`{"conversation_id":"` + id + `","messages":[{"role":"user","content":"Next turn"}]}`)
+	if _, err := PrepareAgyExecution(req); pluginabi.AsError(err).HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("handoff without past context must fail: %v", err)
+	}
+	req.Payload = []byte(`{"conversation_id":"` + id + `","agy_replay_summary":"Prior chat summary","messages":[{"role":"user","content":"Next turn"}]}`)
+	run, err = PrepareAgyExecution(req)
+	if err != nil || run.opts.ConversationID != "" || !strings.Contains(run.prompt, "Prior chat summary") {
+		t.Fatalf("handoff may replay a supplied summary: %+v, %v", run, err)
+	}
+}
+
+func TestManagedSessionCannotResumeThroughDefaultHomeFallback(t *testing.T) {
+	setTestConversationConfig(t)
+	ref := ConversationRef{NativeID: "native-session", Home: config.SessionHome(""), Managed: true}
+	dest := ConversationRef{Home: ref.Home}
+	if _, _, err := ResolveConversation(ref.ClientID(), nil, dest); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
+		t.Fatalf("disabled managed credentials must not be bypassed via direct routing: %v", err)
+	}
+	ref.Managed = false
+	if id, _, err := ResolveConversation(ref.ClientID(), nil, dest); err != nil || id != ref.NativeID {
+		t.Fatalf("normal default-HOME resumes must work: %q, %v", id, err)
+	}
+}
+
+func TestInvalidConversationIDFailsClosed(t *testing.T) {
+	setTestConversationConfig(t)
+	ref := ConversationRef{NativeID: "native-session", Home: config.SessionHome(filepath.Join(t.TempDir(), "private@example.invalid"))}
+	id := ref.ClientID()
+	if !strings.HasPrefix(id, conversationPrefix) {
+		t.Fatalf("expected signed ID, got %q", id)
+	}
+	replacement := byte('A')
+	if id[len(conversationPrefix)] == replacement {
+		replacement = 'B'
+	}
+	tampered := conversationPrefix + string(replacement) + id[len(conversationPrefix)+1:]
+	if _, _, err := ResolveConversation(tampered, nil, ref); pluginabi.AsError(err).HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("modified ID must fail closed: %v", err)
+	}
+}

@@ -1,0 +1,564 @@
+package acp
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (nopWriteCloser) Close() error                { return nil }
+
+type nopWriteCloserBuf struct{ *bytes.Buffer }
+
+func (nopWriteCloserBuf) Close() error { return nil }
+
+const fakeACPAgy = `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+echo "$$" >> "$ACP_PID_LOG"
+session_n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    session/new)
+      session_n=$((session_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]}],"models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh","name":"Gemini 4 Hydrogen (XHigh)"},{"modelId":"gemini-4-hydrogen-max","name":"Gemini 4 Hydrogen (Max)"}]}}}\n' "$id" "$session_n"
+      ;;
+    session/set_model)
+      model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$model" >> "$ACP_MODEL_LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
+      ;;
+    session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/resume)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$sid" >> "$ACP_PID_LOG.resume"
+      case "$sid" in
+        sess-missing) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found: session"}}\n' "$id" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+      esac
+      ;;
+  esac
+done
+`
+
+func setupFakeACP(t *testing.T) (config.Config, string, string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte(fakeACPAgy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidLog := filepath.Join(dir, "pids.log")
+	modelLog := filepath.Join(dir, "models.log")
+	promptLog := filepath.Join(dir, "prompts.log")
+	t.Setenv("ACP_PID_LOG", pidLog)
+	t.Setenv("ACP_MODEL_LOG", modelLog)
+	t.Setenv("ACP_PROMPT_LOG", promptLog)
+
+	prevCache := agy.ModelCacheDirOverride
+	agy.ModelCacheDirOverride = t.TempDir()
+	t.Cleanup(func() { agy.ModelCacheDirOverride = prevCache })
+
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.Mode = config.ModeACP
+	cfg.Workdir = dir
+	ResetSessionIndexForTest(t.TempDir())
+	ResetQuiesceForTest()
+	config.Set(cfg)
+	t.Cleanup(func() {
+		CloseAll()
+		ResetQuiesceForTest()
+		config.Set(config.Default())
+	})
+	return cfg, pidLog, modelLog, promptLog
+}
+
+func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
+	models := acpModelSet{
+		Bases: []acpModelOption{{ID: "gemini-4-hydrogen"}},
+		Variants: []acpModelOption{
+			{ID: "gemini-4-hydrogen-xhigh"},
+			{ID: "gemini-4-hydrogen-max"},
+		},
+	}
+	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}, models); got != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("got %q, want gemini-4-hydrogen-xhigh", got)
+	}
+	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "max"}, models); got != "gemini-4-hydrogen-max" {
+		t.Fatalf("got %q, want gemini-4-hydrogen-max", got)
+	}
+	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
+		t.Fatalf("missing variant should fall back to base model, got %q", got)
+	}
+}
+
+func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeACP
+	if !UseACP(cfg, agy.Options{}) {
+		t.Fatal("expected ACP when mode=acp and no conversation_id")
+	}
+	if UseACP(cfg, agy.Options{ConversationID: "agy.v1.abc"}) {
+		t.Fatal("requests with conversation_id must stay on print mode")
+	}
+	cfg.Mode = config.ModePrint
+	if UseACP(cfg, agy.Options{}) {
+		t.Fatal("mode=print must not use ACP")
+	}
+}
+
+func TestACPFollowUpPromptGuardsSlashCommands(t *testing.T) {
+	msg := []openai.Message{{Role: "user", Content: json.RawMessage(`"/usage"`)}}
+	out, err := openai.BuildFollowUpPrompt(msg, false, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if openai.StartsWithSlash(out) {
+		t.Fatalf("slash-command follow-up must be wrapped, got %q", out)
+	}
+	if !strings.Contains(out, "--- message role=user ---") || !strings.Contains(out, "/usage") {
+		t.Fatalf("unexpected wrapped follow-up: %q", out)
+	}
+
+	normal := []openai.Message{{Role: "user", Content: json.RawMessage(`"normal question"`)}}
+	out2, err := openai.BuildFollowUpPrompt(normal, false, "", nil)
+	if err != nil || out2 != "normal question" {
+		t.Fatalf("normal follow-up = %q, %v", out2, err)
+	}
+}
+
+func TestACPPermissionRequestDenialAndAllow(t *testing.T) {
+	var buf bytes.Buffer
+	denyClient := &acpClient{in: nopWriteCloserBuf{&buf}, skipPermissions: false}
+	denyClient.answerAgentRequest(acpMessage{
+		ID:     json.RawMessage("1"),
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{"options":[{"optionId":"allow-once","kind":"allow_once"}]}`),
+	})
+	if !strings.Contains(buf.String(), `"outcome":"cancelled"`) {
+		t.Fatalf("expected cancelled permission outcome, got %s", buf.String())
+	}
+
+	buf.Reset()
+	allowClient := &acpClient{in: nopWriteCloserBuf{&buf}, skipPermissions: true}
+	allowClient.answerAgentRequest(acpMessage{
+		ID:     json.RawMessage("2"),
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{"options":[{"optionId":"allow-once","kind":"allow_once"}]}`),
+	})
+	if !strings.Contains(buf.String(), `"optionId":"allow-once"`) {
+		t.Fatalf("expected selected allow option, got %s", buf.String())
+	}
+}
+
+func TestACPPlanSessionReuseSkipsHistoricalAttachmentFetch(t *testing.T) {
+	setupFakeACP(t)
+	cfg := config.Current()
+	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
+
+	turn1Payload := []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
+		{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://expired.example.com/gone.png"}}]}
+	]}`)
+	chat1, err := openai.DecodeRequest(turn1Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeClient := &acpClient{dead: make(chan struct{})}
+	plan1 := &Plan{scope: ConvScope(cfg, opts), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfg}
+	plan1.retainConv(&Conv{client: fakeClient, sessionID: "sess-hist"}, "saw it", nil, false)
+	t.Cleanup(DropAllConvs)
+
+	// Subsequent turn includes the old expired URL in history: PlanRequest must hit reuse without fetching it.
+	prev := media.RemoteFetchClientOverride
+	media.RemoteFetchClientOverride = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("unexpected historical fetch for %s", r.URL.String())
+		}),
+	}
+	t.Cleanup(func() { media.RemoteFetchClientOverride = prev })
+
+	turn2Req := pluginabi.ExecutorRequest{
+		Model: "agy/gemini-4-hydrogen:xhigh",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
+			{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://expired.example.com/gone.png"}}]},
+			{"role":"assistant","content":"saw it"},
+			{"role":"user","content":"follow up"}
+		]}`),
+	}
+	plan2, err := PlanRequest(turn2Req, opts, cfg)
+	if err != nil {
+		t.Fatalf("PlanRequest failed on cached session with expired historical URL: %v", err)
+	}
+	if plan2.reuse == nil || plan2.reuse.sessionID != "sess-hist" {
+		t.Fatalf("expected retained session reuse, got %+v", plan2.reuse)
+	}
+}
+
+func TestACPResolveSessionWorkdirAndSetModelErrorClassification(t *testing.T) {
+	wd := ResolveSessionWorkdir("")
+	if !filepath.IsAbs(wd) {
+		t.Fatalf("ResolveSessionWorkdir(\"\") = %q, want absolute path", wd)
+	}
+	if !isACPModelRejection(&acpRPCError{Code: -32602, Message: "invalid params"}) {
+		t.Fatal("expected -32602 to classify as model rejection")
+	}
+	if isACPModelRejection(&acpRPCError{Code: -32601, Message: "method not found"}) {
+		t.Fatal("-32601 method not found must not classify as model_not_found")
+	}
+	if isACPModelRejection(&acpRPCError{Code: -32603, Message: "rate limit exceeded"}) {
+		t.Fatal("-32603 rate limit must not classify as model_not_found")
+	}
+}
+
+func TestACPFollowUpMediaFailureKeepsRetainedSessionAndWorkdirScope(t *testing.T) {
+	setupFakeACP(t)
+	cfgA := config.Current()
+	cfgA.Workdir = t.TempDir()
+	cfgB := cfgA
+	cfgB.Workdir = t.TempDir()
+	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
+
+	if ConvScope(cfgA, opts) == ConvScope(cfgB, opts) {
+		t.Fatal("expected ConvScope to isolate conversations across different workdirs")
+	}
+
+	turn1Payload := []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
+		{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://expired.example.com/gone.png"}}]}
+	]}`)
+	chat1, err := openai.DecodeRequest(turn1Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var closeBuf bytes.Buffer
+	fakeClient := &acpClient{dead: make(chan struct{}), in: nopWriteCloserBuf{&closeBuf}}
+	plan1 := &Plan{scope: ConvScope(cfgA, opts), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfgA}
+	plan1.retainConv(&Conv{client: fakeClient, sessionID: "sess-retain"}, "saw it", nil, false)
+	t.Cleanup(DropAllConvs)
+
+	turn2DifferentWorkdir := pluginabi.ExecutorRequest{
+		Model: "agy/gemini-4-hydrogen:xhigh",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
+			{"role":"user","content":"look"},
+			{"role":"assistant","content":"saw it"},
+			{"role":"user","content":"follow up"}
+		]}`),
+	}
+	if p, err := PlanRequest(turn2DifferentWorkdir, opts, cfgB); err != nil || p.reuse != nil {
+		t.Fatalf("expected workdir miss without reuse, got p=%+v err=%v", p, err)
+	}
+
+	prev := media.RemoteFetchClientOverride
+	allowFollowUp := false
+	media.RemoteFetchClientOverride = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Host, "expired.example.com") {
+				return nil, fmt.Errorf("unexpected historical fetch for %s", r.URL.String())
+			}
+			if !allowFollowUp {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("unavailable")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/png"}},
+				Body:       io.NopCloser(strings.NewReader("ok-img")),
+			}, nil
+		}),
+	}
+	t.Cleanup(func() { media.RemoteFetchClientOverride = prev })
+
+	turn2Req := pluginabi.ExecutorRequest{
+		Model: "agy/gemini-4-hydrogen:xhigh",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
+			{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://expired.example.com/gone.png"}}]},
+			{"role":"assistant","content":"saw it"},
+			{"role":"user","content":[{"type":"text","text":"now this"},{"type":"image_url","image_url":{"url":"https://cdn.example.com/new.png"}}]}
+		]}`),
+	}
+	if _, err := PlanRequest(turn2Req, opts, cfgA); err == nil {
+		t.Fatal("expected follow-up attachment failure")
+	}
+	if closeBuf.Len() != 0 {
+		t.Fatalf("retained session must stay open on follow-up failure, got close write: %q", closeBuf.String())
+	}
+
+	allowFollowUp = true
+	plan2, err := PlanRequest(turn2Req, opts, cfgA)
+	if err != nil {
+		t.Fatalf("expected retry to succeed: %v", err)
+	}
+	if plan2.reuse == nil || plan2.reuse.sessionID != "sess-retain" {
+		t.Fatalf("expected retained session sess-retain on retry, got %+v", plan2.reuse)
+	}
+}
+
+func TestACPMessageContentReleasesEarlierMediaOnInvalidBlockTypeAndVideoStringURL(t *testing.T) {
+	workdir := t.TempDir()
+	keep := map[string]bool{}
+	videoBlock, label, err := media.MediaBlock(map[string]any{
+		"type":      "input_video",
+		"video_url": "data:video/mp4;base64," + base64.StdEncoding.EncodeToString([]byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'm', 'p', '4', '2'}),
+	}, workdir, keep)
+	if err != nil || label != "video" || videoBlock["type"] != "resource_link" {
+		t.Fatalf("expected string video_url to stage as resource_link, got block=%+v label=%q err=%v", videoBlock, label, err)
+	}
+	media.ReleaseRefs(media.PathsFromBlocks([]media.PromptBlock{videoBlock}))
+
+	msgs := []openai.Message{
+		{Role: "user", Content: json.RawMessage(fmt.Sprintf(`[{"type":"input_audio","input_audio":{"data":%q,"format":"wav"}}]`, base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))))},
+		{Role: "user", Content: json.RawMessage(`{"unexpected":"object"}`)},
+	}
+	var attachments []media.PromptBlock
+	_, err = openai.BuildFollowUpPrompt(msgs, false, workdir, &attachments)
+	if err == nil {
+		t.Fatal("expected error for object content")
+	}
+	if refs := media.ActiveMediaRefCount(); refs != 0 {
+		t.Fatalf("expected all active media refs released on error, got %d remaining", refs)
+	}
+}
+
+func TestACPWriteCancellationAndTempShutdown(t *testing.T) {
+	client := &acpClient{
+		writeCh:  make(chan acpWriteReq),
+		pending:  map[int64]chan acpReply{},
+		sessions: map[string]*acpSink{},
+		dead:     make(chan struct{}),
+		in:       nopWriteCloser{},
+		cmd:      &exec.Cmd{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.call(ctx, "session/prompt", map[string]any{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !client.alive() {
+		t.Fatal("client must stay alive when ctx expires before enqueue")
+	}
+
+	ResetQuiesceForTest()
+	t.Cleanup(ResetQuiesceForTest)
+	temp := &acpClient{
+		dead: make(chan struct{}),
+		in:   nopWriteCloser{},
+		cmd:  &exec.Cmd{},
+	}
+	acpPool.Lock()
+	acpPool.temps[temp] = struct{}{}
+	acpPool.Unlock()
+	RetireAll()
+	if temp.alive() {
+		t.Fatal("expected RetireAll to shut down tracked temporary discovery client")
+	}
+}
+
+func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
+	config.Set(config.Config{BinaryPath: "agy", Mode: config.ModeACP, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionError})
+	t.Cleanup(func() {
+		DropAllConvs()
+		config.Set(config.Default())
+	})
+	cfg := config.Current()
+	opts := agy.Options{NativeModel: "gemini-4-hydrogen"}
+
+	blob := strings.Repeat("x", 30000)
+	fullReq := pluginabi.ExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + blob + `"}]}`),
+	}
+	_, err := PlanRequest(fullReq, opts, cfg)
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusRequestEntityTooLarge || pe.Code != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("expected 413 %s for oversized ACP full prompt, got %v", pluginabi.ErrorCodeRequestScoped, err)
+	}
+
+	priorMsgs := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"hello"`)},
+	}
+	client := &acpClient{
+		dead: make(chan struct{}),
+		in:   nopWriteCloser{},
+		cmd:  &exec.Cmd{},
+	}
+	key := ConvKey(ConvScope(cfg, opts), nil, priorMsgs)
+	PutConv(key, &Conv{client: client, sessionID: "sess-1"})
+
+	followReq := pluginabi.ExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + `"}]}`),
+	}
+	_, err = PlanRequest(followReq, opts, cfg)
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusRequestEntityTooLarge || pe.Code != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("expected 413 %s for oversized ACP follow-up, got %v", pluginabi.ErrorCodeRequestScoped, err)
+	}
+	if restored := TakeConv(key); restored == nil || restored.sessionID != "sess-1" {
+		t.Fatalf("expected cached ACP session to be restored after 413 error, got %+v", restored)
+	}
+}
+
+func TestConvKeyIgnoresMagicContextTags(t *testing.T) {
+	plain := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"hello there"`)},
+	}
+	tagged := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"§3§ hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`[{"type":"text","text":"§4§ hello"},{"type":"text","text":"§5\">§ there"}]`)},
+	}
+	if ConvKey("s", nil, plain) != ConvKey("s", nil, tagged) {
+		t.Fatal("Magic Context tags changed the conversation key")
+	}
+	dropped := []openai.Message{plain[0], {Role: "assistant", Content: json.RawMessage(`"[dropped §4§]"`)}}
+	if ConvKey("s", nil, plain) == ConvKey("s", nil, dropped) {
+		t.Fatal("dropped placeholder must not match the original reply")
+	}
+}
+
+func TestACPStageWithoutWorkdirReturns413(t *testing.T) {
+	cfg := config.Config{BinaryPath: "agy", Mode: config.ModeACP, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionStage}
+	req := pluginabi.ExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + strings.Repeat("x", 30000) + `"}]}`),
+	}
+	_, err := PlanRequest(req, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 when an oversized ACP prompt cannot be staged, got %v", err)
+	}
+}
+
+func TestACPRetiresDisabledHomesWithoutKillingBusyTurns(t *testing.T) {
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	fakeRes := func(home string) *acpClient {
+		return &acpClient{key: "fake:" + home, home: home, cmd: &exec.Cmd{}, in: nopWriteCloser{}, dead: make(chan struct{})}
+	}
+	residentA, residentB := fakeRes(homeA), fakeRes(homeB)
+	residentB.busy.Store(1)
+	acpPool.Lock()
+	acpPool.clients = map[string]*acpClient{residentA.key: residentA, residentB.key: residentB}
+	acpPool.Unlock()
+	t.Cleanup(func() {
+		acpPool.Lock()
+		acpPool.clients = map[string]*acpClient{}
+		acpPool.Unlock()
+	})
+
+	RetireExcept(map[string]bool{homeA: true})
+	time.Sleep(150 * time.Millisecond)
+	if !residentB.alive() {
+		t.Fatal("busy resident was killed mid-turn")
+	}
+	if !residentA.alive() {
+		t.Fatal("enabled resident was closed")
+	}
+	residentB.busy.Store(0)
+	deadline := time.Now().Add(3 * time.Second)
+	for residentB.alive() && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if residentB.alive() {
+		t.Fatal("idle disabled resident was not closed")
+	}
+
+	RetireExcept(map[string]bool{})
+	deadline = time.Now().Add(3 * time.Second)
+	for residentA.alive() && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if residentA.alive() {
+		t.Fatal("last disabled account resident was not retired")
+	}
+}
+
+func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
+	if err := ClassifyWarningReply("⚠ Caution: check disk space before upgrading."); err != nil {
+		t.Fatalf("normal prose misclassified as error: %v", err)
+	}
+	if err := ClassifyWarningReply("⚠ Quota overview:\n1. Check /usage."); err != nil {
+		t.Fatalf("multi-line prose misclassified as error: %v", err)
+	}
+
+	authErr := pluginabi.AsError(ClassifyWarningReply("\n⚠ Authentication expired. log back in.\n"))
+	if authErr.HTTPStatus != http.StatusUnauthorized || authErr.Code != "agy_authentication_error" {
+		t.Fatalf("unexpected auth warning classification: %#v", authErr)
+	}
+	midTurn := pluginabi.AsError(ClassifyWarningReply("Partial response.\n\n⚠ Individual quota reached. Resets in 10m.\n"))
+	if midTurn.HTTPStatus != http.StatusTooManyRequests || midTurn.RetryAfterSeconds != 600 {
+		t.Fatalf("unexpected mid-turn warning classification: %#v", midTurn)
+	}
+	twoLine := pluginabi.AsError(ClassifyWarningReply("⚠ Individual quota reached.\nResets in 10m.\n"))
+	if twoLine.HTTPStatus != http.StatusTooManyRequests || twoLine.RetryAfterSeconds != 600 {
+		t.Fatalf("unexpected two-line warning classification: %#v", twoLine)
+	}
+
+	g1 := &StreamGuard{}
+	if got := g1.Feed("\n"); got != "" {
+		t.Fatalf("expected leading whitespace to hold, got %q", got)
+	}
+	if got := g1.Feed("Hello"); got != "\nHello" {
+		t.Fatalf("expected release on non-warning text, got %q", got)
+	}
+	if got := g1.Feed("!"); got != "!" {
+		t.Fatalf("expected pass-through after decision, got %q", got)
+	}
+
+	g2 := &StreamGuard{}
+	if got := g2.Feed("⚠ Note: "); got != "" {
+		t.Fatalf("expected single-line ⚠ to hold, got %q", got)
+	}
+	if got := g2.Feed("careful\nSecond line"); got != "⚠ Note: careful\nSecond line" {
+		t.Fatalf("expected release on second line of prose, got %q", got)
+	}
+}

@@ -25,7 +25,7 @@ jobs:
           cache: false
       - name: Format check
         run: |
-          unformatted="$(gofmt -l *.go scripts/*.go)"
+          unformatted="$(gofmt -l cmd internal scripts)"
           if [ -n "$unformatted" ]; then
             echo "Run 'make fmt'. Unformatted files:"
             echo "$unformatted"
@@ -50,7 +50,7 @@ jobs:
       - name: Unit tests
         run: CGO_ENABLED=1 go test -race -v ./...
       - name: Build dynamic plugin
-        run: CGO_ENABLED=1 go build -buildmode=c-shared -ldflags="-X main.pluginVersion=0.0.0-ci" -o "$RUNNER_TEMP/cliproxy-antigravity.lib" .
+        run: CGO_ENABLED=1 go build -buildmode=c-shared -ldflags="-X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=0.0.0-ci" -o "$RUNNER_TEMP/cliproxy-antigravity.lib" ./cmd/plugin
       - name: ABI smoke test
         run: EXPECTED_PLUGIN_VERSION=0.0.0-ci python3 scripts/abi_smoke.py "$RUNNER_TEMP/cliproxy-antigravity.lib"
 
@@ -95,4 +95,4 @@ jobs:
             export CC="${{ matrix.cc }}"
           fi
           CGO_ENABLED=1 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
-            go build -trimpath -buildmode=c-shared -o "$RUNNER_TEMP/plugin.lib" .
+            go build -trimpath -buildmode=c-shared -o "$RUNNER_TEMP/plugin.lib" ./cmd/plugin

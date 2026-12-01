@@ -1,0 +1,448 @@
+package plugin
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+const usageFixture = `{"conversation_id":"","status":"SUCCESS","response":"...","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 3.8 Flash, Gemini 4 Hydrogen (XHigh)","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit.","window":"weekly","remaining_fraction":0.925955057144165,"reset_time":"2099-11-21T06:20:27Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.9974474906921387,"reset_time":"2099-11-15T19:16:01Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0,"reset_time":"2099-11-19T02:31:24Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}`
+
+func fixtureLimits(t *testing.T) agy.Limits {
+	t.Helper()
+	limits, err := agy.ParseUsageOutput([]byte(usageFixture))
+	if err != nil {
+		t.Fatalf("ParseUsageOutput: %v", err)
+	}
+	return limits
+}
+
+func stubLimits(t *testing.T, limits agy.Limits, err error) *int {
+	t.Helper()
+	calls := 0
+	prev := agy.FetchLimitsFunc
+	agy.FetchLimitsFunc = func(config.Config) (agy.Limits, error) {
+		calls++
+		return limits, err
+	}
+	agy.InvalidateLimits()
+	t.Cleanup(func() {
+		agy.FetchLimitsFunc = prev
+		agy.InvalidateLimits()
+	})
+	return &calls
+}
+
+const fakeModelsAgy = `#!/bin/sh
+echo "$HOME" >> "$AGY_CALL_LOG"
+sleep 0.2
+case "$HOME" in
+*/acct-a) printf 'model-a\tModel A\nshared\tShared\n' ;;
+*/acct-b) printf 'model-b\tModel B\nshared\tShared\n' ;;
+*/acct-flaky) [ -f "$HOME/ok" ] && printf 'model-flaky\tModel Flaky\n' || exit 1 ;;
+*) printf 'model-process\tModel Process\n' ;;
+esac
+`
+
+type discoveryEnv struct {
+	authDir string
+	root    string
+	callLog string
+	cfg     config.Config
+}
+
+func newDiscoveryEnv(t *testing.T) discoveryEnv {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stub agy binary is a shell script")
+	}
+	useTempModelCache(t)
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "process-home"))
+	t.Setenv("USERPROFILE", filepath.Join(root, "process-home"))
+	authDir := filepath.Join(root, "auth")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(root, "agy")
+	if err := os.WriteFile(binary, []byte(fakeModelsAgy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	callLog := filepath.Join(root, "calls.log")
+	t.Setenv("AGY_CALL_LOG", callLog)
+	previousDir := agy.CurrentAuthDir()
+	agy.SetAuthDir(authDir)
+	agy.InvalidateModels()
+	t.Cleanup(func() {
+		agy.SetAuthDir(previousDir)
+		agy.InvalidateModels()
+	})
+	cfg := config.Default()
+	cfg.BinaryPath = binary
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(config.Default()) })
+	return discoveryEnv{authDir: authDir, root: root, callLog: callLog, cfg: cfg}
+}
+
+func (e discoveryEnv) account(t *testing.T, name string, signedIn bool) string {
+	t.Helper()
+	home := filepath.Join(e.root, name)
+	if err := os.MkdirAll(agy.StateDir(home), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if signedIn {
+		if err := os.WriteFile(filepath.Join(agy.StateDir(home), "antigravity-oauth-token"), []byte(`{"email":"x"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+func (e discoveryEnv) authFile(t *testing.T, file, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(e.authDir, file), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func modelIDs(models []pluginabi.ModelInfo) []string {
+	var ids []string
+	for _, m := range models {
+		if !strings.HasPrefix(m.ID, "agy/default") && !strings.HasPrefix(m.ID, "gemini-3.8") {
+			ids = append(ids, m.ID)
+		}
+	}
+	return ids
+}
+
+func (e discoveryEnv) discoveryCalls(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile(e.callLog)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(strings.Fields(string(data)))
+}
+
+func forAuth(t *testing.T, authID, home string) ([]string, error) {
+	t.Helper()
+	req, _ := json.Marshal(map[string]any{
+		"AuthID":       authID,
+		"AuthProvider": "agy",
+		"Metadata":     map[string]any{"type": "agy", "home": home},
+	})
+	raw, err := HandleMethod(pluginabi.MethodModelForAuth, req)
+	if err != nil {
+		return nil, err
+	}
+	var env struct {
+		Result struct {
+			Provider string
+			Models   []pluginabi.ModelInfo
+		}
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Result.Provider != config.ProviderID {
+		t.Fatalf("provider = %q", env.Result.Provider)
+	}
+	for _, m := range env.Result.Models {
+		if m.Name != m.ID {
+			t.Fatalf("model %q has Name=%q, want %q", m.ID, m.Name, m.ID)
+		}
+	}
+	return modelIDs(env.Result.Models), nil
+}
+
+func mustForAuth(t *testing.T, authID, home string) []string {
+	t.Helper()
+	ids, err := forAuth(t, authID, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func TestQuotaFetchUsesAccountHome(t *testing.T) {
+	home := t.TempDir()
+	var got string
+	prev := agy.FetchLimitsFunc
+	agy.FetchLimitsFunc = func(cfg config.Config) (agy.Limits, error) {
+		got = cfg.AccountHome
+		return fixtureLimits(t), nil
+	}
+	agy.InvalidateLimits()
+	t.Cleanup(func() {
+		agy.FetchLimitsFunc = prev
+		agy.InvalidateLimits()
+	})
+
+	req, _ := json.Marshal(map[string]any{"auth_index": "abc", "metadata": map[string]any{"type": "agy", "home": home}})
+	if _, err := HandleMethod(pluginabi.MethodQuotaFetch, req); err != nil {
+		t.Fatal(err)
+	}
+	if got != home {
+		t.Fatalf("quota fetch used home %q, want %q", got, home)
+	}
+}
+
+func TestModelForAuthReturnsEachAccountsOwnModels(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	a := env.account(t, "acct-a", true)
+	b := env.account(t, "acct-b", true)
+	env.authFile(t, "a.json", `{"type":"agy","home":"`+a+`"}`)
+	env.authFile(t, "b.json", `{"type":"agy","home":"`+b+`"}`)
+
+	if got, want := mustForAuth(t, "a", a), []string{"agy/model-a", "agy/shared"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("account a: %v, want %v", got, want)
+	}
+	if got, want := mustForAuth(t, "b", b), []string{"agy/model-b", "agy/shared"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("account b: %v, want %v", got, want)
+	}
+	if got, want := mustForAuth(t, "a", a), []string{"agy/model-a", "agy/shared"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("account a again after b: %v, want %v", got, want)
+	}
+}
+
+func TestModelForAuthFollowsAccountSwitchOfOneAuthID(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	a := env.account(t, "acct-a", true)
+	b := env.account(t, "acct-b", true)
+	env.authFile(t, "active.json", `{"type":"agy","home":"`+a+`"}`)
+	if got := mustForAuth(t, "active", a); !reflect.DeepEqual(got, []string{"agy/model-a", "agy/shared"}) {
+		t.Fatalf("before switch: %v", got)
+	}
+	env.authFile(t, "active.json", `{"type":"agy","home":"`+b+`"}`)
+	if got := mustForAuth(t, "active", b); !reflect.DeepEqual(got, []string{"agy/model-b", "agy/shared"}) {
+		t.Fatalf("after switch: %v", got)
+	}
+}
+
+func TestModelForAuthWithoutHomeUsesProcessHome(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	env.authFile(t, "legacy.json", `{"type":"agy"}`)
+	request := `{"AuthID":"legacy","AuthProvider":"agy","Metadata":{"type":"agy"}}`
+	raw, err := HandleMethod(pluginabi.MethodModelForAuth, []byte(request))
+	if err != nil || !strings.Contains(string(raw), "agy/model-process") {
+		t.Fatalf("unexpected answer %s, %v", raw, err)
+	}
+}
+
+func TestModelForAuthRejectsInvalidHome(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	if _, err := forAuth(t, "x", filepath.Join(env.root, "nowhere")); err == nil {
+		t.Fatal("a home that does not exist must fail")
+	}
+}
+
+func TestModelForAuthDiscoveryFailureIsRetryableAndNotCached(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	flaky := env.account(t, "acct-flaky", true)
+	env.authFile(t, "flaky.json", `{"type":"agy","home":"`+flaky+`"}`)
+	previous := agy.CatalogRetryAfter
+	agy.CatalogRetryAfter = 0
+	t.Cleanup(func() { agy.CatalogRetryAfter = previous })
+
+	_, err := forAuth(t, "flaky", flaky)
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || !pe.Retryable {
+		t.Fatalf("want a retryable plugin error, got %v", err)
+	}
+	if got := agy.CachedEnabledModels(env.cfg); !reflect.DeepEqual(modelIDs(got), []string(nil)) {
+		t.Fatalf("a failed discovery leaked into the cache: %v", modelIDs(got))
+	}
+
+	if err := os.WriteFile(filepath.Join(flaky, "ok"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustForAuth(t, "flaky", flaky); !reflect.DeepEqual(got, []string{"agy/model-flaky"}) {
+		t.Fatalf("after recovery: %v", got)
+	}
+}
+
+func TestFailedDiscoveryIsNotRetriedWithinTheBackoff(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	flaky := env.account(t, "acct-flaky", true)
+	env.authFile(t, "flaky.json", `{"type":"agy","home":"`+flaky+`"}`)
+	for i := 0; i < 3; i++ {
+		if _, err := forAuth(t, "flaky", flaky); err == nil {
+			t.Fatal("expected failure")
+		}
+	}
+	if calls := env.discoveryCalls(t); calls != 1 {
+		t.Fatalf("agy ran %d times for 3 failing calls inside the backoff", calls)
+	}
+}
+
+func TestModelStaticAndRegisterNeverRunDiscovery(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	a := env.account(t, "acct-a", true)
+	env.authFile(t, "a.json", `{"type":"agy","home":"`+a+`"}`)
+	for _, method := range []string{pluginabi.MethodModelStatic, pluginabi.MethodModelRegister} {
+		raw, err := HandleMethod(method, nil)
+		if err != nil || !strings.Contains(string(raw), "gemini-3.8-flash") {
+			t.Fatalf("%s: %s, %v", method, raw, err)
+		}
+	}
+	if calls := env.discoveryCalls(t); calls != 0 {
+		t.Fatalf("model.static/register started discovery %d times", calls)
+	}
+	mustForAuth(t, "a", a)
+	raw, _ := HandleMethod(pluginabi.MethodModelStatic, nil)
+	if !strings.Contains(string(raw), "agy/model-a") {
+		t.Fatalf("static does not serve the cached catalog: %s", raw)
+	}
+}
+
+func TestCountTokensNeverRunsDiscovery(t *testing.T) {
+	env := newDiscoveryEnv(t)
+	body := []byte(`{"AuthID":"a","Model":"agy/model-a","Payload":"` + base64.StdEncoding.EncodeToString([]byte(`{"messages":[{"role":"user","content":"hi"}]}`)) + `"}`)
+	if _, err := HandleMethod(pluginabi.MethodExecutorCountTokens, body); err != nil {
+		t.Fatal(err)
+	}
+	if calls := env.discoveryCalls(t); calls != 0 {
+		t.Fatalf("count_tokens started agy %d times", calls)
+	}
+}
+
+func TestRegistrationUsesPerAuthModels(t *testing.T) {
+	caps := PluginRegistration().Capabilities
+	if caps.ExecutorModelScope != "oauth" {
+		t.Fatalf("ExecutorModelScope = %q; the host only calls model.for_auth under oauth", caps.ExecutorModelScope)
+	}
+	if caps.ModelRouter {
+		t.Fatal("the host rejects self routes under oauth, so no model router may be declared")
+	}
+}
+
+func TestModelRouteAnswersNotHandled(t *testing.T) {
+	raw, err := HandleMethod(pluginabi.MethodModelRoute, []byte(`{"RequestedModel":"agy/x"}`))
+	if err != nil || strings.Contains(string(raw), `"Handled":true`) {
+		t.Fatalf("unexpected route answer %s, %v", raw, err)
+	}
+}
+
+func TestHandleManagementLimits(t *testing.T) {
+	stubLimits(t, fixtureLimits(t), nil)
+	resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body=%s", resp.StatusCode, resp.Body)
+	}
+	var report LimitsReport
+	if err := json.Unmarshal(resp.Body, &report); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if report.Provider != "agy" || len(report.Groups) != 2 || report.FetchedAt == "" {
+		t.Fatalf("unexpected report: %#v", report)
+	}
+
+	if resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/other"}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown route status = %d", resp.StatusCode)
+	}
+}
+
+func TestHandleManagementLimitsFetchError(t *testing.T) {
+	stubLimits(t, agy.Limits{}, errors.New("agy not logged in"))
+	resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/agy/limits"})
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(resp.Body), "agy not logged in") {
+		t.Fatalf("status = %d body=%s", resp.StatusCode, resp.Body)
+	}
+}
+
+func TestAccountsManagementRoutes(t *testing.T) {
+	authDir := t.TempDir()
+	agy.SetAuthDir(authDir)
+	t.Cleanup(func() { agy.SetAuthDir("") })
+	home := t.TempDir()
+	signInAccount(t, home, "a@example.com")
+	raw, _ := json.Marshal(map[string]any{"type": "agy", "email": "a@example.com", "home": home})
+	_ = os.WriteFile(filepath.Join(authDir, "antigravity-a@example.com.json"), raw, 0o600)
+	_ = os.WriteFile(filepath.Join(authDir, "codex-b.json"), []byte(`{"type":"codex"}`), 0o600)
+	stubLimits(t, fixtureLimits(t), nil)
+
+	resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/accounts"})
+	var report agy.AccountsReport
+	if err := json.Unmarshal(resp.Body, &report); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d err=%v body=%s", resp.StatusCode, err, resp.Body)
+	}
+	if len(report.Accounts) != 1 || !report.Accounts[0].SignedIn || len(report.Accounts[0].Groups) != 2 {
+		t.Fatalf("report = %#v", report)
+	}
+	if resp.Headers.Get("Cache-Control") != "no-store" {
+		t.Fatal("account details must not be stored by HTTP caches")
+	}
+
+	page := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/cliproxy-antigravity/accounts"})
+	if page.StatusCode != http.StatusOK || !strings.HasPrefix(page.Headers.Get("Content-Type"), "text/html") {
+		t.Fatalf("page status=%d headers=%v", page.StatusCode, page.Headers)
+	}
+	for _, private := range []string{"a@example.com", home, `type="password"`} {
+		if strings.Contains(string(page.Body), private) {
+			t.Fatalf("public page contained %q", private)
+		}
+	}
+	if resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/cliproxy-antigravity/agy/accounts"}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("resource prefix leaked account data: status %d", resp.StatusCode)
+	}
+}
+
+func TestRegistrationAdvertisesAuthProvider(t *testing.T) {
+	if !PluginRegistration().Capabilities.AuthProvider {
+		t.Fatal("plugin registration must advertise the auth_provider capability")
+	}
+}
+
+func accountsFromRoute(t *testing.T) []agy.AccountReport {
+	t.Helper()
+	resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/accounts"})
+	var report agy.AccountsReport
+	if err := json.Unmarshal(resp.Body, &report); err != nil {
+		t.Fatalf("decode accounts: %v (%s)", err, resp.Body)
+	}
+	return report.Accounts
+}
+
+func TestAccountsRouteUsesHostAuthDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	agy.SetAuthDir("")
+	t.Cleanup(func() { agy.SetAuthDir("") })
+	stubLimits(t, fixtureLimits(t), nil)
+
+	defaultDir := filepath.Join(home, ".cli-proxy-api")
+	_ = os.MkdirAll(defaultDir, 0o700)
+	_ = os.WriteFile(filepath.Join(defaultDir, "antigravity-a.json"), []byte(`{"type":"agy","email":"a@example.com"}`), 0o600)
+	reg, _ := json.Marshal(pluginabi.LifecycleRequest{ConfigYAML: []byte("enabled: true\n"), SchemaVersion: config.SchemaVersion})
+	if _, err := HandleMethod(pluginabi.MethodPluginRegister, reg); err != nil {
+		t.Fatal(err)
+	}
+	if got := accountsFromRoute(t); len(got) != 1 || got[0].Email != "a@example.com" {
+		t.Fatalf("after register, accounts = %#v", got)
+	}
+
+	hostDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(hostDir, "antigravity-b.json"), []byte(`{"type":"agy","email":"b@example.com"}`), 0o600)
+	parse, _ := json.Marshal(map[string]any{"FileName": "antigravity-b.json", "RawJSON": []byte(`{"type":"agy"}`), "Host": map[string]any{"AuthDir": hostDir}})
+	if _, err := HandleMethod(pluginabi.MethodAuthParse, parse); err != nil {
+		t.Fatal(err)
+	}
+	if got := accountsFromRoute(t); len(got) != 1 || got[0].Email != "b@example.com" {
+		t.Fatalf("after host reported its auth-dir, accounts = %#v", got)
+	}
+}

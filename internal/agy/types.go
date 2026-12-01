@@ -1,0 +1,99 @@
+package agy
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+)
+
+const (
+	ConversationHeader = "X-AGY-Conversation-ID"
+	// PromptBytesHeader carries the built prompt byte size on mode: print routes.
+	PromptBytesHeader = "X-AGY-Prompt-Bytes"
+	// PromptStagedHeader carries the staged prompt size on translated routes.
+	PromptStagedHeader = "X-AGY-Prompt-Staged"
+	HandoffHeader      = "X-AGY-Continue-On-Another-Account"
+	ACPAffinityHeader  = "X-AGY-ACP-Transcript"
+	SessionHomeAttr    = "agy_session_home"
+)
+
+type Usage struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+	TotalTokens     int `json:"total_tokens"`
+}
+
+type Result struct {
+	ConversationID  string  `json:"conversation_id"`
+	Status          string  `json:"status"`
+	Response        string  `json:"response"`
+	Thinking        string  `json:"thinking,omitempty"`
+	Error           string  `json:"error"`
+	DurationSeconds float64 `json:"duration_seconds"`
+	NumTurns        int     `json:"num_turns"`
+	Usage           Usage   `json:"usage"`
+}
+
+type StreamEvent struct {
+	Event          string `json:"event"`
+	Message        string `json:"message"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	StepUpdate     struct {
+		StepIndex int    `json:"step_index"`
+		StepType  string `json:"step_type"`
+		State     string `json:"state"`
+		TextDelta string `json:"text_delta"`
+	} `json:"step_update"`
+	Result *Result `json:"result"`
+
+	// Some older builds can emit a terminal result without an event wrapper.
+	Status   string `json:"status"`
+	Response string `json:"response"`
+	Error    string `json:"error"`
+	Usage    Usage  `json:"usage"`
+}
+
+type Options struct {
+	NativeModel     string
+	OutputFormat    string
+	ConversationID  string
+	ReasoningEffort string
+	HasTools        bool
+}
+
+type ConversationFields struct {
+	ConversationID string `json:"conversation_id,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+}
+
+func ReadConversationFields(body []byte) ConversationFields {
+	var ids ConversationFields
+	_ = json.Unmarshal(body, &ids)
+	return ids
+}
+
+func RequestConversationID(ids ConversationFields, headers http.Header, metadata map[string]any) string {
+	for _, value := range []string{
+		ids.ConversationID, ids.SessionID, headers.Get(ConversationHeader),
+		headers.Get("X-Conversation-ID"), headers.Get("Conversation-ID"),
+	} {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	for _, field := range []string{"conversation_id", "agy_conversation_id", "session_id"} {
+		if value, _ := metadata[field].(string); strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func NonEmpty(value, fallback string) string {
+	if strings.TrimSpace(value) != "" {
+		return strings.TrimSpace(value)
+	}
+	return fallback
+}

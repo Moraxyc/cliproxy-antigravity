@@ -1,0 +1,223 @@
+package openai
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+)
+
+// PromptStagingDir returns the staging root. Every turn gets its own directory
+// inside it, so one staged prompt can never be listed, replaced, or deleted via a
+// predictable name.
+func PromptStagingDir() string {
+	if StagingDirOverride != "" {
+		return StagingDirOverride
+	}
+	return filepath.Join(os.TempDir(), "cliproxy-prompts")
+}
+
+// StagingDirOverride lets tests isolate the staging root.
+var StagingDirOverride string
+
+// EnsurePrivateStagingDir creates the staging root and refuses to use one another
+// local user could control. MkdirAll keeps an existing directory's mode and owner,
+// so a shared /tmp entry created first by someone else would otherwise be accepted.
+func EnsurePrivateStagingDir() (string, error) {
+	dir := PromptStagingDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("staging path %s is not a directory", dir)
+	}
+	// Privacy is validated per platform: Unix has mode bits and an owner uid, while
+	// Windows reports 0777 for every writable directory and relies on ACLs.
+	if err := config.ValidateStagingDirPrivacy(dir, info); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func isStagedControlByte(b byte) bool {
+	if b == '\t' || b == '\n' || b == '\r' {
+		return false
+	}
+	return b < 0x20 || b == 0x7f
+}
+
+// SanitizeStagedPrompt escapes control bytes and replaces invalid UTF-8 sequences so agy's
+// text-file reader never rejects a staged prompt.txt as binary.
+func SanitizeStagedPrompt(s string) string {
+	needsSanitize := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if isStagedControlByte(b) {
+				needsSanitize = true
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			needsSanitize = true
+			break
+		}
+		i += size
+	}
+	if !needsSanitize {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if isStagedControlByte(c) {
+				fmt.Fprintf(&b, "\\x%02x", c)
+			} else {
+				b.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+// WritePromptFile stages an oversized prompt in its own private directory and
+// returns the file path. The caller removes the directory when the turn ends.
+func WritePromptFile(prompt string) (string, error) {
+	prompt = SanitizeStagedPrompt(prompt)
+	base, err := EnsurePrivateStagingDir()
+	if err != nil {
+		return "", err
+	}
+	// Sweep directories left behind by a crashed turn.
+	if entries, readErr := os.ReadDir(base); readErr == nil {
+		for _, entry := range entries {
+			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
+				_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+			}
+		}
+	}
+	dir, err := os.MkdirTemp(base, "turn-")
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "prompt.txt")
+	// O_EXCL: never follow or reuse a file someone else placed here.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if _, err := file.WriteString(prompt); err != nil {
+		_ = file.Close()
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return path, nil
+}
+
+// RemoveStagedPrompt deletes the staged turn directory that holds path.
+func RemoveStagedPrompt(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	dir := filepath.Dir(path)
+	// Only clean up directories this plugin created.
+	if filepath.Dir(dir) == PromptStagingDir() && strings.HasPrefix(filepath.Base(dir), "turn-") {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	_ = os.Remove(path)
+}
+
+// FileHandoffPrompt is the short inline prompt sent when the request is staged.
+func FileHandoffPrompt(path string, promptBytes int) string {
+	return FileHandoffPromptFor(path, promptBytes, true)
+}
+
+func FileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
+	return FileHandoffPromptForFormat(path, promptBytes, hasTools, config.ToolCallFormatTag)
+}
+
+func FileHandoffPromptForFormat(path string, promptBytes int, hasTools bool, toolFormat string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
+	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	if hasTools {
+		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
+		if toolFormat == config.ToolCallFormatJSON {
+			b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		} else {
+			b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <tool_call> blocks described there.\n")
+		}
+	} else {
+		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
+		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
+	}
+	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	return b.String()
+}
+
+func FileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool) string {
+	return FileHandoffPromptSystemSplitFor(path, promptBytes, hasTools, config.ToolCallFormatTag)
+}
+
+func FileHandoffPromptSystemSplitFor(path string, promptBytes int, hasTools bool, toolFormat string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) are stored in the file %s .\n", promptBytes, path)
+	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	if hasTools {
+		if toolFormat == config.ToolCallFormatJSON {
+			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		} else {
+			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the <tool_call> blocks described there.\n")
+		}
+	} else {
+		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
+	}
+	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	return b.String()
+}
+
+// isPathUnder reports whether path is base or below it, comparing cleaned paths.
+func isPathUnder(path, base string) bool {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absPath, absBase = filepath.Clean(absPath), filepath.Clean(absBase)
+	if absPath == absBase {
+		return true
+	}
+	return strings.HasPrefix(absPath, absBase+string(filepath.Separator))
+}

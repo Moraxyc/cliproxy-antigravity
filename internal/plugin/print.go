@@ -1,0 +1,397 @@
+package plugin
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
+)
+
+type AgyExecution struct {
+	cfg    config.Config
+	opts   agy.Options
+	prompt string
+	// fullPrompt retains the un-staged prompt when prompt was replaced by
+	// FileHandoffPrompt, so count_tokens measures the real conversation even on
+	// resumes and explicit handoffs.
+	fullPrompt  string
+	promptBytes int
+	session     ConversationRef
+	// stagedBytes is non-zero when the request was staged to a temp file.
+	stagedBytes int
+	// cleanup removes the staged file; it runs after agy exits, on cancel, and on
+	// the process-kill paths.
+	cleanup func()
+}
+
+func PrepareAgyExecution(req pluginabi.ExecutorRequest) (AgyExecution, error) {
+	return PrepareAgyExecutionWithOptions(req, true, true)
+}
+
+func PrepareAgyExecutionWithDiscovery(req pluginabi.ExecutorRequest, discover bool) (AgyExecution, error) {
+	return PrepareAgyExecutionWithOptions(req, discover, true)
+}
+
+func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, applyPromptLimit bool) (AgyExecution, error) {
+	cfg, err := config.WithAccount(config.Current(), req.AuthMetadata)
+	if err != nil {
+		return AgyExecution{}, err
+	}
+	// Print execution and count_tokens never need an ACP resident for model resolution.
+	cfg.Mode = config.ModePrint
+	opts := agy.ResolveExecutionOptionsWithDiscovery(req, cfg, discover)
+	session := ConversationRef{Home: config.SessionHome(cfg.AccountHome), Managed: req.AuthID != ""}
+	nativeID, handoff, err := ResolveConversation(opts.ConversationID, req.Headers, session)
+	if err != nil {
+		return AgyExecution{}, err
+	}
+	opts.ConversationID = nativeID
+	session.NativeID = nativeID
+	chatReq, err := openai.DecodeRequest(req.Payload)
+	if err != nil {
+		return AgyExecution{}, err
+	}
+	if handoff {
+		if err := openai.AddHandoffContext(&chatReq); err != nil {
+			return AgyExecution{}, err
+		}
+	}
+	toolFormat := config.EffectiveToolCallFormat(cfg)
+	prompt, err := openai.BuildChatPromptWithAttachmentsFor(chatReq, nativeID, cfg.Workdir, false, nil, toolFormat)
+	if err != nil {
+		return AgyExecution{}, err
+	}
+	run := AgyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
+	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
+		if cfg.MaxPromptAction == config.PromptActionError {
+			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			return AgyExecution{}, openai.PromptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+		}
+		staged, buildErr := openai.BuildChatPromptWithAttachmentsFor(chatReq, nativeID, cfg.Workdir, true, nil, toolFormat)
+		if buildErr != nil {
+			return AgyExecution{}, buildErr
+		}
+		staged = openai.SanitizeStagedPrompt(staged)
+		path, writeErr := openai.WritePromptFile(staged)
+		if writeErr != nil {
+			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
+		}
+		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+		run.prompt = openai.FileHandoffPromptForFormat(path, len(staged), len(chatReq.Tools) > 0, toolFormat)
+		run.stagedBytes = len(staged)
+		run.cleanup = func() { openai.RemoveStagedPrompt(path) }
+	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {
+		log.Printf("cliproxy-antigravity: warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+	}
+	return run, nil
+}
+
+func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse, error) {
+	cfg, err := config.WithAccount(config.Current(), req.AuthMetadata)
+	if err != nil {
+		return pluginabi.ExecutorResponse{}, err
+	}
+	opts, isACP := ResolveExecutionOptionsForRequest(req, cfg)
+	if isACP {
+		if err := acp.BeginWork(); err != nil {
+			return pluginabi.ExecutorResponse{}, err
+		}
+		defer acp.EndWork()
+		if err := agy.CheckModelLimits(cfg, opts.NativeModel); err != nil {
+			return pluginabi.ExecutorResponse{}, err
+		}
+		result, err := acp.ExecuteNonStream(req, cfg, opts)
+		if err != nil {
+			return pluginabi.ExecutorResponse{}, agy.HandleExecutionError(cfg, opts.NativeModel, err)
+		}
+		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
+		result.ConversationID = ""
+		payload, err := openai.MakeChatCompletionFor(req.Model, req.Payload, result)
+		if err != nil {
+			return pluginabi.ExecutorResponse{}, err
+		}
+		headers := http.Header{"Content-Type": []string{"application/json"}}
+		agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
+		return pluginabi.ExecutorResponse{
+			Payload: payload,
+			Headers: headers,
+			Metadata: map[string]any{
+				"agy_status": result.Status,
+				"agy_mode":   config.ModeACP,
+			},
+		}, nil
+	}
+
+	run, err := PrepareAgyExecution(req)
+	if err != nil {
+		return pluginabi.ExecutorResponse{}, err
+	}
+	cfg, opts = run.cfg, run.opts
+	if err := agy.CheckModelLimits(cfg, opts.NativeModel); err != nil {
+		if run.cleanup != nil {
+			run.cleanup()
+		}
+		return pluginabi.ExecutorResponse{}, err
+	}
+	result, _, err := agy.RunJSON(cfg, opts, run.prompt)
+	if run.cleanup != nil {
+		run.cleanup()
+	}
+	if err != nil {
+		return pluginabi.ExecutorResponse{}, agy.HandleExecutionError(cfg, opts.NativeModel, err)
+	}
+	run.session.NativeID = agy.NonEmpty(result.ConversationID, run.session.NativeID)
+	result.ConversationID = run.session.ClientID()
+
+	payload, err := openai.MakeChatCompletionFor(req.Model, req.Payload, result)
+	if err != nil {
+		var pe *pluginabi.Error
+		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+			return pluginabi.ExecutorResponse{}, openai.EmptyResponseErrorForStaged(run.stagedBytes)
+		}
+		return pluginabi.ExecutorResponse{}, err
+	}
+	headers := http.Header{"Content-Type": []string{"application/json"}}
+	if result.ConversationID != "" {
+		headers.Set(agy.ConversationHeader, result.ConversationID)
+	}
+	agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
+	if run.promptBytes > 0 {
+		headers.Set(agy.PromptBytesHeader, fmt.Sprintf("%d", run.promptBytes))
+	}
+	metadata := map[string]any{
+		"agy_conversation_id": result.ConversationID,
+		"agy_status":          result.Status,
+	}
+	if run.promptBytes > 0 {
+		metadata["agy_prompt_bytes"] = run.promptBytes
+	}
+	// Observable, not silent: clients can see that the turn was staged.
+	if run.stagedBytes > 0 {
+		headers.Set(agy.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
+		metadata["agy_prompt_staged_bytes"] = run.stagedBytes
+	}
+	return pluginabi.ExecutorResponse{
+		Payload:  payload,
+		Headers:  headers,
+		Metadata: metadata,
+	}, nil
+}
+
+func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
+	if run.cleanup != nil {
+		defer run.cleanup()
+	}
+	streamID := req.StreamID
+	cfg, opts := run.cfg, run.opts
+
+	ctx, cancel := context.WithTimeout(context.Background(), agy.CommandTimeout(cfg))
+	defer cancel()
+	cmd, err := agy.NewCommand(ctx, cfg, opts, run.prompt)
+	if err != nil {
+		openai.StreamClose(streamID, err)
+		return
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		openai.StreamClose(streamID, err)
+		return
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		openai.StreamClose(streamID, agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(err, stderr.String())))
+		return
+	}
+	proc.Active.Add(cmd)
+	defer proc.Active.Remove(cmd)
+
+	session := run.session
+	out := openai.NewChatStream(req, session.ClientID())
+	defer out.StopKeepalive()
+	updateConversationID := func(nativeID string) {
+		if nativeID = strings.TrimSpace(nativeID); nativeID != "" && nativeID != session.NativeID {
+			session.NativeID = nativeID
+			out.SetConversationID(session.ClientID())
+		}
+	}
+
+	emit := out.Emit
+	finishStream := out.Finish
+	keepaliveInterval := config.StreamKeepaliveInterval(cfg)
+
+	scanner := bufio.NewScanner(stdout)
+	// One NDJSON event carries a whole assistant turn, and a turn holding several
+	// large tool calls easily exceeds the 64KB default. 32MB keeps those events
+	// intact; bufio.Scanner drops lines beyond the limit instead of erroring.
+	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	var terminal *agy.Result
+	var streamError string
+	// With client tools, hold text back whenever it could start or enter a tool-call block.
+	filter := openai.NewToolStreamFilter(opts.HasTools)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var event agy.StreamEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			continue
+		}
+
+		switch event.Event {
+		case "init":
+			updateConversationID(event.ConversationID)
+			out.StartKeepalive(keepaliveInterval, func(error) {
+				proc.KillProcessTree(cmd)
+				cancel()
+			})
+		case "step_update":
+			if event.StepUpdate.StepType == "agent_response" && event.StepUpdate.TextDelta != "" {
+				if pending := filter.Feed(event.StepUpdate.TextDelta); pending != "" {
+					if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
+						out.CloseError(err)
+						proc.KillProcessTree(cmd)
+						_ = cmd.Wait()
+						return
+					}
+				}
+			}
+		case "result":
+			if event.Result != nil {
+				copyResult := *event.Result
+				terminal = &copyResult
+				updateConversationID(copyResult.ConversationID)
+			}
+		case "error":
+			streamError = strings.TrimSpace(event.Message)
+			if streamError == "" {
+				streamError = "Antigravity stream failed"
+			}
+		default:
+			if event.Status != "" {
+				terminal = &agy.Result{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
+				updateConversationID(event.ConversationID)
+			}
+		}
+	}
+
+	out.StopKeepalive()
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if kErr := out.KeepaliveFailure(); kErr != nil {
+		out.CloseError(kErr)
+		return
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		out.CloseError(agy.ClassifyError(ctx.Err(), stderr.String()))
+		return
+	}
+	if scanErr != nil {
+		out.CloseError(pluginabi.NewRetryableError("agy_stream_error", "reading agy stream: "+scanErr.Error(), http.StatusBadGateway))
+		return
+	}
+	if streamError != "" {
+		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(streamError), stderr.String())))
+		return
+	}
+	if terminal == nil {
+		if waitErr != nil {
+			out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+		} else {
+			out.CloseError(pluginabi.NewError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
+		}
+		return
+	}
+	if !strings.EqualFold(terminal.Status, "SUCCESS") {
+		msg := agy.NonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
+		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(msg), stderr.String())))
+		return
+	}
+	if waitErr != nil {
+		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+		return
+	}
+
+	fullResponse := terminal.Response
+	if fullResponse == "" {
+		fullResponse = filter.Text()
+	}
+
+	declared := openai.DeclaredToolNames(req.Payload)
+	toolCalls, isToolCall := openai.ExtractToolCallsWithSchemas(fullResponse, opts.HasTools, declared, openai.DeclaredToolSchemas(req.Payload))
+	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
+	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
+		// agy finished without text: it burned the turn on its own built-in tools.
+		// Failing here lets the client walk its fallback chain instead of retrying
+		// an identical empty completion.
+		if run.stagedBytes > 0 {
+			out.CloseError(openai.EmptyResponseErrorForStaged(run.stagedBytes))
+		} else {
+			out.CloseError(openai.EmptyResponseError())
+		}
+		return
+	}
+	if opts.HasTools && isToolCall {
+		if err := emit(map[string]any{
+			"tool_calls": toolCalls,
+		}, nil, nil); err != nil {
+			out.CloseError(err)
+			return
+		}
+
+		// The finish chunk and the usage chunk must stay separate: a usage chunk has empty choices.
+		finishReason := "tool_calls"
+		if err := emit(map[string]any{}, &finishReason, nil); err != nil {
+			out.CloseError(err)
+			return
+		}
+		if openai.StreamWantsUsage(req) {
+			if err := emit(map[string]any{}, nil, openai.OpenAIUsage(terminal.Usage)); err != nil {
+				out.CloseError(err)
+				return
+			}
+		}
+		finishStream()
+		return
+	}
+
+	// If it was buffered thinking it was a tool call but turned out not to be
+	if tail := filter.Tail(); tail != "" {
+		if err := emit(map[string]any{"content": tail}, nil, nil); err != nil {
+			out.CloseError(err)
+			return
+		}
+	} else if filter.Len() == 0 && terminal.Response != "" {
+		if err := emit(map[string]any{"content": terminal.Response}, nil, nil); err != nil {
+			out.CloseError(err)
+			return
+		}
+	}
+
+	finish := "stop"
+	if err := emit(map[string]any{}, &finish, nil); err != nil {
+		out.CloseError(err)
+		return
+	}
+	if openai.StreamWantsUsage(req) {
+		if err := emit(map[string]any{}, nil, openai.OpenAIUsage(terminal.Usage)); err != nil {
+			out.CloseError(err)
+			return
+		}
+	}
+	finishStream()
+}

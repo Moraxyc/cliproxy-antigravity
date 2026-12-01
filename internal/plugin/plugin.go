@@ -1,0 +1,432 @@
+package plugin
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
+)
+
+func SetConfig(cfg config.Config) {
+	old := config.Set(cfg)
+	if config.ACPSettingsChanged(old, cfg) {
+		if detached := acp.DetachGeneration(); len(detached) > 0 {
+			acp.CloseDetached(detached)
+		}
+	}
+	agy.InvalidateModels()
+	agy.InvalidateLimits()
+}
+
+func ReconcileAccounts() {
+	if enabled, ok := agy.ReconcileAccounts(); ok {
+		acp.RetireExcept(enabled)
+	}
+}
+
+// ResolveExecutionOptionsForRequest decides between ACP and print mode before model discovery
+// so requests with a conversation_id never start or wait on a resident ACP process.
+func ResolveExecutionOptionsForRequest(req pluginabi.ExecutorRequest, cfg config.Config) (agy.Options, bool) {
+	opts, requestedModel := agy.ParseExecutionOptions(req, cfg)
+	isACP := acp.UseACP(cfg, opts)
+	modelCfg := cfg
+	if !isACP {
+		modelCfg.Mode = config.ModePrint
+	}
+	opts.NativeModel = agy.ResolveNativeModelWithDiscovery(requestedModel, modelCfg, true)
+	return opts, isACP
+}
+
+func Shutdown() {
+	proc.Active.KillAll()
+	acp.CloseAll()
+}
+
+func HandleMethod(method string, request []byte) ([]byte, error) {
+	switch method {
+	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
+		var req pluginabi.LifecycleRequest
+		if len(request) > 0 {
+			if err := json.Unmarshal(request, &req); err != nil {
+				return nil, pluginabi.NewError("invalid_config", "could not decode plugin configuration: "+err.Error(), http.StatusBadRequest)
+			}
+		}
+		cfg, err := config.Parse(req.ConfigYAML)
+		if err != nil {
+			return nil, pluginabi.NewError("invalid_config", err.Error(), http.StatusBadRequest)
+		}
+		SetConfig(cfg)
+		// The host only sends the plugin's own config section, so this is a best guess until a
+		// request carrying the host's auth-dir arrives (see agy.RememberAuthDir).
+		if agy.CurrentAuthDir() == "" {
+			agy.SetAuthDir(agy.ResolveAuthDir(req.ConfigYAML))
+		}
+		agy.EnsureAuthFile(req.ConfigYAML, cfg)
+		return pluginabi.OKEnvelope(PluginRegistration())
+
+	case pluginabi.MethodModelRegister:
+		return pluginabi.OKEnvelope(pluginabi.ModelRegistrationResponse{
+			Provider: config.ProviderID,
+			Models:   agy.CachedEnabledModels(config.Current()),
+		})
+
+	case pluginabi.MethodModelStatic:
+		return pluginabi.OKEnvelope(pluginabi.ModelResponse{
+			Provider: config.ProviderID,
+			Models:   agy.CachedEnabledModels(config.Current()),
+		})
+
+	case pluginabi.MethodModelForAuth:
+		var req pluginabi.AuthModelRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode auth model request: "+err.Error(), http.StatusBadRequest)
+		}
+		agy.RememberAuthDir(req.Host.AuthDir)
+		cfg, err := config.WithAccount(config.Current(), req.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		models, _, ok := agy.LoadCatalog(cfg)
+		if !ok {
+			return nil, pluginabi.NewRetryableError("agy_model_discovery_failed", "agy listed no models for "+agy.NonEmpty(cfg.AccountHome, "the process home"), http.StatusServiceUnavailable)
+		}
+		ReconcileAccounts()
+		return pluginabi.OKEnvelope(pluginabi.ModelResponse{
+			Provider: config.ProviderID,
+			Models:   agy.CloneModels(models),
+		})
+
+	case pluginabi.MethodModelRoute:
+		return pluginabi.OKEnvelope(pluginabi.ModelRouteResponse{})
+
+	case pluginabi.MethodSchedulerPick:
+		var req pluginabi.SchedulerRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode scheduler request: "+err.Error(), http.StatusBadRequest)
+		}
+		pick, err := PickConversationAccount(req)
+		if err != nil {
+			return nil, err
+		}
+		return pluginabi.OKEnvelope(pick)
+
+	case pluginabi.MethodInterceptBefore:
+		var req struct{ Body []byte }
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode interceptor request: "+err.Error(), http.StatusBadRequest)
+		}
+		return pluginabi.OKEnvelope(struct {
+			Headers http.Header `json:",omitempty"`
+		}{ConversationRoutingHeaders(req.Body)})
+
+	case pluginabi.MethodInterceptAfter:
+		return pluginabi.OKEnvelope(struct{}{})
+
+	case pluginabi.MethodExecutorIdentifier:
+		return pluginabi.OKEnvelope(pluginabi.IdentifierResponse{Identifier: config.ProviderID})
+
+	case pluginabi.MethodExecutorExecute:
+		var req pluginabi.ExecutorRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+		}
+		resp, err := ExecuteNonStream(req)
+		if err != nil {
+			return nil, err
+		}
+		return pluginabi.OKEnvelope(resp)
+
+	case pluginabi.MethodExecutorExecuteStream:
+		var req pluginabi.ExecutorRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode streaming executor request: "+err.Error(), http.StatusBadRequest)
+		}
+		if strings.TrimSpace(req.StreamID) == "" {
+			return nil, pluginabi.NewError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", http.StatusInternalServerError)
+		}
+		cfg, err := config.WithAccount(config.Current(), req.AuthMetadata)
+		if err != nil {
+			return nil, err
+		}
+		opts, isACP := ResolveExecutionOptionsForRequest(req, cfg)
+		if isACP {
+			if err := agy.CheckModelLimits(cfg, opts.NativeModel); err != nil {
+				return nil, err
+			}
+			if err := acp.BeginWork(); err != nil {
+				return nil, err
+			}
+			pluginabi.SafeGo("executeStreamACP", func() {
+				defer acp.EndWork()
+				acp.ExecuteStream(req, cfg, opts)
+			})
+			headers := http.Header{"Content-Type": []string{"text/event-stream"}}
+			agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
+			return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
+		}
+		run, err := PrepareAgyExecution(req)
+		if err != nil {
+			return nil, err
+		}
+		if err := agy.CheckModelLimits(run.cfg, run.opts.NativeModel); err != nil {
+			if run.cleanup != nil {
+				run.cleanup()
+			}
+			return nil, err
+		}
+		run.opts.OutputFormat = "stream-json"
+		pluginabi.SafeGo("executeStream", func() { ExecuteStream(req, run) })
+		headers := http.Header{"Content-Type": []string{"text/event-stream"}}
+		if run.session.NativeID != "" {
+			if id := run.session.ClientID(); id != "" {
+				headers.Set(agy.ConversationHeader, id)
+			}
+		}
+		agy.MergeHeaders(headers, agy.LimitHeaders(run.cfg, run.opts.NativeModel))
+		if run.promptBytes > 0 {
+			headers.Set(agy.PromptBytesHeader, fmt.Sprintf("%d", run.promptBytes))
+		}
+		// Observable, not silent: the turn was staged to a file agy reads in full.
+		if run.stagedBytes > 0 {
+			headers.Set(agy.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
+		}
+		return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
+
+	case pluginabi.MethodExecutorCountTokens:
+		var req pluginabi.ExecutorRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode count-tokens request: "+err.Error(), http.StatusBadRequest)
+		}
+		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
+		// clients call this specifically to measure oversized conversations before compacting.
+		run, err := PrepareAgyExecutionWithOptions(req, false, false)
+		if err != nil {
+			return nil, err
+		}
+		if run.cleanup != nil {
+			defer run.cleanup()
+		}
+		// Token counting must reflect the conversation, not the short handoff that
+		// replaced an oversized prompt.
+		estimated := openai.EstimateTokens(PromptForTokenCount(req, run))
+		payload, _ := json.Marshal(map[string]int{"total_tokens": estimated})
+		return pluginabi.OKEnvelope(pluginabi.ExecutorResponse{
+			Payload: payload,
+			Headers: http.Header{"Content-Type": []string{"application/json"}},
+		})
+
+	case pluginabi.MethodExecutorHTTPRequest:
+		body, _ := json.Marshal(map[string]any{
+			"error": map[string]string{
+				"message": "raw executor HTTP bridging is not supported by cliproxy-antigravity",
+				"type":    "unsupported_operation",
+			},
+		})
+		return pluginabi.OKEnvelope(pluginabi.ExecutorHTTPResponse{
+			StatusCode: http.StatusNotImplemented,
+			Headers:    http.Header{"Content-Type": []string{"application/json"}},
+			Body:       body,
+		})
+
+	case pluginabi.MethodManagementRegister:
+		return pluginabi.OKEnvelope(pluginabi.ManagementRegistrationResponse{
+			Routes: []pluginabi.ManagementRoute{{
+				Method:      http.MethodGet,
+				Path:        LimitsManagementPath,
+				Description: "Antigravity usage limits (weekly and 5-hour quota per model group). Add ?refresh=1 to bypass the cache.",
+			}, {
+				Method:      http.MethodGet,
+				Path:        agy.AccountsManagementPath,
+				Description: "Antigravity accounts with their usage limits. Add ?refresh=1 to bypass the limits cache.",
+			}},
+			Resources: []pluginabi.ResourceRoute{{
+				Path:        agy.AccountsResourcePath,
+				Menu:        "Antigravity accounts",
+				Description: "Add, disable and remove Antigravity CLI accounts and see their usage limits.",
+			}},
+		})
+
+	case pluginabi.MethodManagementHandle:
+		var req pluginabi.ManagementRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode management request: "+err.Error(), http.StatusBadRequest)
+		}
+		return pluginabi.OKEnvelope(HandleManagement(req))
+
+	case pluginabi.MethodQuotaIdentifier:
+		return pluginabi.OKEnvelope(pluginabi.IdentifierResponse{Identifier: config.ProviderID})
+
+	case pluginabi.MethodQuotaDescribe:
+		return pluginabi.OKEnvelope(pluginabi.QuotaDescribeResponse{
+			SupportedProviders: []string{config.ProviderID, "antigravity"},
+			DisplayName:        "Antigravity CLI",
+		})
+
+	case pluginabi.MethodQuotaFetch:
+		var req pluginabi.QuotaFetchRequest
+		if len(request) > 0 {
+			if err := json.Unmarshal(request, &req); err != nil {
+				return nil, pluginabi.NewError("invalid_request", "could not decode quota fetch request: "+err.Error(), http.StatusBadRequest)
+			}
+		}
+		cfg, err := config.WithAccount(config.Current(), req.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		if !cfg.LimitsTracking {
+			return nil, pluginabi.NewError("limits_tracking_disabled", "limits tracking is disabled in the cliproxy-antigravity configuration", http.StatusServiceUnavailable)
+		}
+		limits, _, err := agy.CurrentLimits(cfg)
+		if limits == nil {
+			if err == nil {
+				err = errors.New("Antigravity usage limits are unavailable")
+			}
+			return nil, err
+		}
+		return pluginabi.OKEnvelope(agy.QuotaFetchFromLimits(limits))
+
+	case pluginabi.MethodAuthIdentifier:
+		return pluginabi.OKEnvelope(pluginabi.IdentifierResponse{Identifier: config.ProviderID})
+
+	case pluginabi.MethodAuthParse:
+		var req pluginabi.AuthParseRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode auth parse request: "+err.Error(), http.StatusBadRequest)
+		}
+		agy.RememberAuthDir(req.Host.AuthDir)
+		ReconcileAccounts()
+		return pluginabi.OKEnvelope(agy.ParseAuth(req))
+
+	case pluginabi.MethodAuthLoginStart:
+		var req pluginabi.AuthLoginStartRequest
+		if len(request) > 0 {
+			if err := json.Unmarshal(request, &req); err != nil {
+				return nil, pluginabi.NewError("invalid_request", "could not decode login start request: "+err.Error(), http.StatusBadRequest)
+			}
+		}
+		agy.RememberAuthDir(req.Host.AuthDir)
+		resp, err := agy.StartLogin(config.Current())
+		if err != nil {
+			return nil, pluginabi.NewError("agy_login_failed", err.Error(), http.StatusBadGateway)
+		}
+		return pluginabi.OKEnvelope(resp)
+
+	case pluginabi.MethodAuthLoginPoll:
+		var req pluginabi.AuthLoginPollRequest
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, pluginabi.NewError("invalid_request", "could not decode login poll request: "+err.Error(), http.StatusBadRequest)
+		}
+		agy.RememberAuthDir(req.Host.AuthDir)
+		return pluginabi.OKEnvelope(agy.PollLogin(req.State, agy.CurrentAuthDir()))
+
+	case pluginabi.MethodAuthRefresh:
+		var req pluginabi.AuthRefreshRequest
+		if len(request) > 0 {
+			if err := json.Unmarshal(request, &req); err != nil {
+				return nil, pluginabi.NewError("invalid_request", "could not decode auth refresh request: "+err.Error(), http.StatusBadRequest)
+			}
+		}
+		return pluginabi.OKEnvelope(agy.RefreshAuth(req))
+
+	case pluginabi.MethodQuotaReset:
+		return pluginabi.OKEnvelope(pluginabi.QuotaResetResponse{
+			Success: false,
+			Message: "Antigravity quota cannot be reset by the plugin; it refreshes on the schedule reported by agy",
+		})
+
+	case pluginabi.MethodPluginQuiesce:
+		// CLIProxyAPI is replacing this instance (hot reload): release the resident agy processes
+		// once in-flight turns finish, or they outlive the retired library.
+		acp.Drain(10 * time.Minute)
+		return pluginabi.OKEnvelope(struct{}{})
+
+	case pluginabi.MethodPluginShutdown:
+		proc.Active.KillAll()
+		acp.RetireAll()
+		return pluginabi.OKEnvelope(struct{}{})
+
+	default:
+		return nil, pluginabi.NewError("unknown_method", fmt.Sprintf("unknown plugin method %q", method), http.StatusNotFound)
+	}
+}
+
+func PluginRegistration() pluginabi.Registration {
+	defaults := config.Default()
+	return pluginabi.Registration{
+		SchemaVersion: config.SchemaVersion,
+		Metadata: pluginabi.Metadata{
+			Name:             "CLIProxy Antigravity",
+			Version:          config.Version,
+			Author:           "adeebahmad01 and contributors",
+			GitHubRepository: "https://github.com/adeebahmad01/cliproxy-antigravity",
+			ConfigFields: []pluginabi.ConfigField{
+				{Name: "binary_path", Type: "string", Default: defaults.BinaryPath, Description: "Path or command name for the official Antigravity CLI (default: agy)."},
+				{Name: "workdir", Type: "string", Default: defaults.Workdir, Description: "Working directory used when agy executes requests."},
+				{Name: "print_timeout", Type: "string", Default: defaults.PrintTimeout, Description: "Antigravity print timeout, using Go/CLI duration syntax (default: 30m)."},
+				{Name: "dangerously_skip_permissions", Type: "boolean", Default: defaults.DangerouslySkipPermissions, Description: "Pass --dangerously-skip-permissions to agy. Disabled by default."},
+				{Name: "sandbox", Type: "boolean", Default: defaults.Sandbox, Description: "Pass --sandbox to agy when supported by the installed CLI."},
+				{Name: "reasoning_effort", Type: "enum", Default: defaults.DefaultReasoningEffort, EnumValues: []string{"low", "medium", "high", "xhigh", "max"}, Description: "Default reasoning effort for agy sessions (low, medium, high, xhigh, max). Empty uses the per-model default."},
+				{Name: "limits_tracking", Type: "boolean", Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy /usage (default: true)."},
+				{Name: "limits_refresh_interval", Type: "string", Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
+				{Name: "enforce_limits", Type: "boolean", Default: defaults.EnforceLimits, Description: "Reject requests with HTTP 429 when the quota group of the model is exhausted, without launching agy (default: false)."},
+				{Name: "max_prompt_bytes", Type: "integer", Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
+				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{config.PromptActionStage, config.PromptActionError}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write the prompt to a file that agy reads in full: a private temp file in mode: print, <workdir>/cpa-stage/<account>/ in mode: acp; falls back to error when the file cannot be written) or error (reject with HTTP 413 request_scoped so the client can compact). Ignored when max_prompt_bytes is 0."},
+				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 15s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
+				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{config.ModePrint, config.ModeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
+				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
+				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
+			},
+		},
+		Capabilities: pluginabi.RegistrationCapability{
+			Scheduler:                 true,
+			SchedulerAcrossPriorities: true,
+			RequestInterceptor:        true,
+			ModelRegistrar:            true,
+			ModelProvider:             true,
+			ModelRouter:               false,
+			Executor:                  true,
+			ExecutorModelScope:        "oauth",
+			ExecutorInputFormats:      []string{"chat-completions"},
+			ExecutorOutputFormats:     []string{"chat-completions"},
+			ManagementAPI:             true,
+			QuotaProvider:             true,
+			AuthProvider:              true,
+		},
+	}
+}
+
+// PromptForTokenCount returns the full conversation prompt a request represents,
+// without staged handoff wrapping or native-resume history trimming.
+func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string {
+	if run.opts.ConversationID != "" {
+		if chatReq, err := openai.DecodeRequest(req.Payload); err == nil {
+			if full, err := openai.BuildChatPrompt(chatReq, "", run.cfg.Workdir); err == nil {
+				return full
+			}
+		}
+	}
+	if run.fullPrompt != "" {
+		return run.fullPrompt
+	}
+	if run.stagedBytes == 0 {
+		return run.prompt
+	}
+	chatReq, err := openai.DecodeRequest(req.Payload)
+	if err != nil {
+		return run.prompt
+	}
+	full, err := openai.BuildChatPrompt(chatReq, "", run.cfg.Workdir)
+	if err != nil {
+		return run.prompt
+	}
+	return full
+}

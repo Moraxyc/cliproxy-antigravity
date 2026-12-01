@@ -1,0 +1,413 @@
+package plugin
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+func stagedRequest(t *testing.T, bytes int) pluginabi.ExecutorRequest {
+	t.Helper()
+	blob := strings.Repeat("x", bytes)
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"` + blob + `"}]}`)
+	return pluginabi.ExecutorRequest{Model: "agy/default", Payload: payload}
+}
+
+func useTempStagingDir(t *testing.T) {
+	t.Helper()
+	previous := openai.StagingDirOverride
+	dir := filepath.Join(t.TempDir(), "cliproxy-prompts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	openai.StagingDirOverride = dir
+	t.Cleanup(func() { openai.StagingDirOverride = previous })
+}
+
+func stagedPathFromHandoff(t *testing.T, handoff string) string {
+	t.Helper()
+	start := strings.Index(handoff, openai.PromptStagingDir())
+	if start < 0 {
+		t.Fatalf("handoff does not reference the staging dir: %s", handoff)
+	}
+	rest := handoff[start:]
+	end := strings.IndexAny(rest, " \n")
+	if end < 0 {
+		end = len(rest)
+	}
+	return rest[:end]
+}
+
+func TestPrepareAgyExecutionStagesOnlyWhenConfigured(t *testing.T) {
+	useTempStagingDir(t)
+	SetConfig(config.Config{BinaryPath: "agy", MaxPromptBytes: 200000})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	run, err := PrepareAgyExecution(stagedRequest(t, 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.stagedBytes != 0 || run.cleanup != nil {
+		t.Fatalf("small request was staged: %d", run.stagedBytes)
+	}
+
+	run, err = PrepareAgyExecution(stagedRequest(t, 220000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.stagedBytes <= 200000 {
+		t.Fatalf("stagedBytes = %d, want the full prompt size", run.stagedBytes)
+	}
+	if len(run.prompt) > 4096 {
+		t.Fatalf("handoff prompt is %d bytes, expected the short wrapper", len(run.prompt))
+	}
+	path := stagedPathFromHandoff(t, run.prompt)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("staged file missing: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("staged file mode = %04o, want 0600", perm)
+	}
+	if run.stagedBytes != int(info.Size()) {
+		t.Fatalf("stagedBytes = %d, file size = %d", run.stagedBytes, info.Size())
+	}
+	run.cleanup()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("staged file not removed: %v", err)
+	}
+	if entries, _ := os.ReadDir(openai.PromptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty after cleanup: %v", entries)
+	}
+}
+
+func TestPrepareAgyExecutionStagesByDefaultAndRespectsZeroDisable(t *testing.T) {
+	useTempStagingDir(t)
+	SetConfig(config.Default())
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	run, err := PrepareAgyExecution(stagedRequest(t, 220000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.cleanup != nil {
+		defer run.cleanup()
+	}
+	if run.stagedBytes <= 200000 || run.promptBytes <= 200000 {
+		t.Fatalf("expected default config to stage oversized prompt, got staged=%d prompt=%d", run.stagedBytes, run.promptBytes)
+	}
+
+	disabled := config.Default()
+	disabled.MaxPromptBytes = 0
+	SetConfig(disabled)
+	runDisabled, err := PrepareAgyExecution(stagedRequest(t, 220000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runDisabled.stagedBytes != 0 || runDisabled.cleanup != nil {
+		t.Fatalf("max_prompt_bytes=0 still staged a request: %d", runDisabled.stagedBytes)
+	}
+}
+
+func TestStagedEmptyResponseIncludesRemediationAndPromptHeaders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	useTempStagingDir(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\ncat >/dev/null 2>&1\nprintf '{\"status\":\"SUCCESS\",\"response\":\"\"}\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	SetConfig(config.Config{BinaryPath: bin, MaxPromptBytes: 4096, MaxPromptAction: config.PromptActionStage})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	_, err := ExecuteNonStream(stagedRequest(t, 8000))
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe.Code != "empty_assistant_response" {
+		t.Fatalf("expected empty_assistant_response, got %#v", err)
+	}
+	if !strings.Contains(pe.Message, "staging") || !strings.Contains(pe.Message, "max_prompt_bytes: 0") {
+		t.Fatalf("expected staged remediation in error message, got %q", pe.Message)
+	}
+}
+
+func TestPromptForTokenCountUsesFullPromptWhenStaged(t *testing.T) {
+	SetConfig(config.Config{BinaryPath: "agy", MaxPromptBytes: 200000})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+	req := stagedRequest(t, 220000)
+	run, err := PrepareAgyExecution(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.cleanup != nil {
+		defer run.cleanup()
+	}
+	full := PromptForTokenCount(req, run)
+	if len(full) <= len(run.prompt) {
+		t.Fatalf("token count prompt = %d bytes, want the full conversation (%d)", len(full), len(run.prompt))
+	}
+	if openai.EstimateTokens(full) <= openai.EstimateTokens(run.prompt) {
+		t.Fatal("estimated tokens were computed from the handoff")
+	}
+}
+
+func TestStagedPromptRemovedOnFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	useTempStagingDir(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	marker := filepath.Join(dir, "invoked")
+	script := "#!/bin/sh\ncat >/dev/null 2>&1\ntouch " + marker + "\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	SetConfig(config.Config{BinaryPath: bin, MaxPromptBytes: 4096})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	req := stagedRequest(t, 8000)
+	prepared, err := PrepareAgyExecution(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.stagedBytes == 0 {
+		t.Fatal("request was not staged, so this test would not exercise cleanup")
+	}
+	prepared.cleanup()
+
+	if _, err := ExecuteNonStream(req); err == nil {
+		t.Fatal("expected the stubbed agy failure to surface")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("stub agy was not invoked: %v", err)
+	}
+	if entries, _ := os.ReadDir(openai.PromptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staged file leaked after a failed turn: %v", entries)
+	}
+}
+
+func TestMaxPromptActionErrorReturns413WithoutStaging(t *testing.T) {
+	useTempStagingDir(t)
+	SetConfig(config.Config{BinaryPath: "agy", MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionError})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	req := stagedRequest(t, 40000)
+	_, err := PrepareAgyExecution(req)
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusRequestEntityTooLarge || pe.Code != pluginabi.ErrorCodeRequestScoped || pe.Retryable {
+		t.Fatalf("expected non-retryable 413 %s, got %#v", pluginabi.ErrorCodeRequestScoped, err)
+	}
+	if entries, _ := os.ReadDir(openai.PromptStagingDir()); len(entries) != 0 {
+		t.Fatalf("error action wrote a staging file: %v", entries)
+	}
+
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := HandleMethod(pluginabi.MethodExecutorCountTokens, body)
+	if err != nil {
+		t.Fatalf("count_tokens failed under max_prompt_action=error: %v", err)
+	}
+	var env struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Payload []byte `json:"Payload"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("unexpected count_tokens envelope: %s (%v)", raw, err)
+	}
+	var tok struct {
+		TotalTokens int `json:"total_tokens"`
+	}
+	if err := json.Unmarshal(env.Result.Payload, &tok); err != nil {
+		t.Fatal(err)
+	}
+	if tok.TotalTokens < 5000 {
+		t.Fatalf("expected full-prompt token count >= 5000, got %d", tok.TotalTokens)
+	}
+}
+
+func TestPromptForTokenCountUsesFullPromptOnManagedResumeAndHandoff(t *testing.T) {
+	useTempStagingDir(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	SetConfig(config.Config{BinaryPath: "agy", MaxPromptBytes: 20000})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	origDir := t.TempDir()
+	handoffHome := t.TempDir()
+	convID := ConversationRef{NativeID: "native-123", Home: config.SessionHome(origDir), Managed: true}.ClientID()
+	if convID == "" {
+		t.Fatal("failed to mint conversation ID")
+	}
+
+	blob := strings.Repeat("b", 30000)
+	payload := []byte(`{"model":"agy/default","conversation_id":"` + convID + `","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"ok"},{"role":"user","content":"` + blob + `"}]}`)
+
+	resumeReq := pluginabi.ExecutorRequest{
+		Model:        "agy/default",
+		AuthID:       "auth-1",
+		AuthMetadata: map[string]any{"home": origDir},
+		Payload:      payload,
+	}
+
+	run, err := PrepareAgyExecution(resumeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.cleanup != nil {
+		defer run.cleanup()
+	}
+	if run.stagedBytes == 0 {
+		t.Fatal("expected resume request to be staged")
+	}
+	full := PromptForTokenCount(resumeReq, run)
+	if len(full) <= len(run.prompt) || !strings.Contains(full, blob) {
+		t.Fatalf("resume PromptForTokenCount returned %d bytes instead of full prompt", len(full))
+	}
+
+	earlyPayload := []byte(`{"model":"agy/default","conversation_id":"` + convID + `","messages":[{"role":"user","content":"` + blob + `"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}`)
+	earlyResumeReq := pluginabi.ExecutorRequest{
+		Model:        "agy/default",
+		AuthID:       "auth-1",
+		AuthMetadata: map[string]any{"home": origDir},
+		Payload:      earlyPayload,
+	}
+	earlyRun, err := PrepareAgyExecution(earlyResumeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if earlyRun.stagedBytes != 0 {
+		t.Fatalf("short follow-up on native resume should not stage, got %d", earlyRun.stagedBytes)
+	}
+	earlyCountPrompt := PromptForTokenCount(earlyResumeReq, earlyRun)
+	if !strings.Contains(earlyCountPrompt, blob) {
+		t.Fatalf("expected native-resume count_tokens prompt to include earlier history, got %d bytes", len(earlyCountPrompt))
+	}
+	earlyBody, err := json.Marshal(earlyResumeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlyRaw, err := HandleMethod(pluginabi.MethodExecutorCountTokens, earlyBody)
+	if err != nil {
+		t.Fatalf("count_tokens failed on native resume: %v", err)
+	}
+	var earlyEnv struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Payload []byte `json:"Payload"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(earlyRaw, &earlyEnv); err != nil || !earlyEnv.OK {
+		t.Fatalf("unexpected count_tokens envelope: %s (%v)", earlyRaw, err)
+	}
+	var earlyTok struct {
+		TotalTokens int `json:"total_tokens"`
+	}
+	if err := json.Unmarshal(earlyEnv.Result.Payload, &earlyTok); err != nil {
+		t.Fatal(err)
+	}
+	if earlyTok.TotalTokens < 7000 {
+		t.Fatalf("expected count_tokens on native resume with 30KB earlier history >= 7000, got %d", earlyTok.TotalTokens)
+	}
+
+	headers := http.Header{}
+	headers.Set(agy.HandoffHeader, "true")
+	handoffReq := pluginabi.ExecutorRequest{
+		Model:        "agy/default",
+		AuthID:       "auth-2",
+		AuthMetadata: map[string]any{"home": handoffHome},
+		Headers:      headers,
+		Payload:      payload,
+	}
+	handoffRun, err := PrepareAgyExecution(handoffReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handoffRun.cleanup != nil {
+		defer handoffRun.cleanup()
+	}
+	if handoffRun.stagedBytes == 0 {
+		t.Fatal("expected handoff request to be staged")
+	}
+	fullHandoff := PromptForTokenCount(handoffReq, handoffRun)
+	if len(fullHandoff) <= len(handoffRun.prompt) || !strings.Contains(fullHandoff, blob) {
+		t.Fatalf("handoff PromptForTokenCount returned %d bytes instead of full prompt", len(fullHandoff))
+	}
+}
+
+func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\ncat >/dev/null 2>&1\nprintf '{\"event\":\"init\",\"conversation_id\":\"c1\"}\n'\nsleep 30\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prevInterval := config.StreamKeepaliveOverride
+	prevEmit := openai.StreamEmitChunk
+	prevClose := openai.StreamClose
+	config.StreamKeepaliveOverride = 10 * time.Millisecond
+	t.Cleanup(func() {
+		config.StreamKeepaliveOverride = prevInterval
+		openai.StreamEmitChunk = prevEmit
+		openai.StreamClose = prevClose
+	})
+
+	emitErr := errors.New("client disconnected")
+	var closedErr error
+	var mu sync.Mutex
+	openai.StreamEmitChunk = func(_ string, _ []byte) error {
+		return emitErr
+	}
+	openai.StreamClose = func(_ string, err error) {
+		mu.Lock()
+		closedErr = err
+		mu.Unlock()
+	}
+
+	run := AgyExecution{
+		cfg:    config.Config{BinaryPath: bin, PrintTimeout: "30s"},
+		opts:   agy.Options{OutputFormat: "stream-json"},
+		prompt: "hi",
+	}
+	req := pluginabi.ExecutorRequest{StreamID: "s-keepalive-err", Model: "agy/default"}
+
+	done := make(chan struct{})
+	go func() {
+		ExecuteStream(req, run)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecuteStream hung after keepalive emission failed")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !errors.Is(closedErr, emitErr) {
+		t.Fatalf("expected stream to close with %v, got %v", emitErr, closedErr)
+	}
+}

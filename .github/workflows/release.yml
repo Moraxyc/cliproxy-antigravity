@@ -91,8 +91,8 @@ jobs:
 
           CGO_ENABLED=1 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -trimpath -buildmode=c-shared \
-            -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
-            -o "dist/${LIB_NAME}" .
+            -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${VERSION}" \
+            -o "dist/${LIB_NAME}" ./cmd/plugin
           rm -f dist/*.h
 
           # Verify the embedded version on native runners before packaging.

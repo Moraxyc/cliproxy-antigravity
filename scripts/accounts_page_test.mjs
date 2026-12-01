@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const html = readFileSync(new URL('../accounts_page.html', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../internal/agy/assets/accounts_page.html', import.meta.url), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const origin = 'http://localhost:8317';
 const host = new URL(origin).host;

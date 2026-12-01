@@ -1,0 +1,145 @@
+package acp
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+func TestWriteACPStagedPromptPerAccount(t *testing.T) {
+	cfg := config.Config{Workdir: t.TempDir(), AccountHome: "/run/agy/alice"}
+	path, err := WriteStagedPrompt(cfg, "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(cfg.Workdir, StageDirName, "alice"); filepath.Dir(filepath.Dir(path)) != want {
+		t.Fatalf("staged at %s, want under %s", path, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o640 {
+		t.Fatalf("staged file mode = %v, err %v", info, err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "hello" {
+		t.Fatalf("staged content = %q", got)
+	}
+	RemoveStagedPrompt(cfg, path)
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatalf("turn directory not removed: %v", err)
+	}
+}
+
+func TestACPSessionIndexPersistsAndIsTakenOnce(t *testing.T) {
+	dir := t.TempDir()
+	ResetSessionIndexForTest(dir)
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+	SaveSession("k", "sess-9")
+	ResetSessionIndexForTest(dir)
+	if got := TakeSavedSession("k"); got != "sess-9" {
+		t.Fatalf("after reload got %q", got)
+	}
+	ResetSessionIndexForTest(dir)
+	if got := TakeSavedSession("k"); got != "" {
+		t.Fatalf("taken session still saved: %q", got)
+	}
+}
+
+func TestACPStagedPromptSanitizesControlBytesAndMatchesSize(t *testing.T) {
+	cfg := config.Config{Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: config.PromptActionStage}
+	dirty := "prefix\x00\x02\x1b[31m" + string([]byte{0xff}) + "\n"
+	path, err := WriteStagedPrompt(cfg, dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer RemoveStagedPrompt(cfg, path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		t.Fatalf("ACP staged file contains NUL or invalid UTF-8: %q", raw)
+	}
+	want := "prefix\\x00\\x02\\x1b[31m\ufffd\n"
+	if string(raw) != want {
+		t.Fatalf("ACP staged content = %q, want %q", string(raw), want)
+	}
+
+	msgPayload, err := json.Marshal([]map[string]any{
+		{"role": "user", "content": strings.Repeat("a\x00", 350)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatReq, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-4-hydrogen","messages":` + string(msgPayload) + `}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, mediaPaths, stagedPath, err := BuildBlocks(chatReq, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.ReleaseRefs(mediaPaths)
+	defer RemoveStagedPrompt(cfg, stagedPath)
+	stagedRaw, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(stagedRaw, 0) >= 0 {
+		t.Fatalf("BuildBlocks staged file still contains NUL bytes")
+	}
+	handoffText := blocks[0]["text"].(string)
+	wantSizeTag := fmt.Sprintf("(%d bytes)", len(stagedRaw))
+	if !strings.Contains(handoffText, wantSizeTag) {
+		t.Fatalf("handoff prompt %q missing exact byte size %s", handoffText, wantSizeTag)
+	}
+
+	ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+	followCfg := config.Config{BinaryPath: "agy", Mode: config.ModeACP, Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: config.PromptActionStage}
+	opts := agy.Options{NativeModel: "gemini-4-hydrogen"}
+	prior := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"ok"`)},
+	}
+	SaveSession(ConvKey(ConvScope(followCfg, opts), nil, prior), "sess-follow")
+
+	followBlob := strings.Repeat("b\x00", 350)
+	followMsgs, err := json.Marshal([]map[string]any{
+		{"role": "user", "content": "hi"},
+		{"role": "assistant", "content": "ok"},
+		{"role": "user", "content": followBlob},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":` + string(followMsgs) + `}`)}, opts, followCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Release()
+	if len(plan.stagedPaths) != 1 {
+		t.Fatalf("expected 1 staged follow-up path, got %v", plan.stagedPaths)
+	}
+	followRaw, err := os.ReadFile(plan.stagedPaths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(followRaw, 0) >= 0 {
+		t.Fatalf("follow-up staged file still contains NUL bytes")
+	}
+	followText := plan.follow[0]["text"].(string)
+	wantFollowTag := fmt.Sprintf("(%d bytes)", len(followRaw))
+	if !strings.Contains(followText, wantFollowTag) {
+		t.Fatalf("follow-up handoff %q missing exact byte size %s", followText, wantFollowTag)
+	}
+}

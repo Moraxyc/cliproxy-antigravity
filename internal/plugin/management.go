@@ -1,0 +1,92 @@
+package plugin
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+const LimitsManagementPath = "/agy/limits"
+
+type LimitsReport struct {
+	Provider    string           `json:"provider"`
+	Tracking    bool             `json:"tracking"`
+	FetchedAt   string           `json:"fetched_at,omitempty"`
+	Description string           `json:"description,omitempty"`
+	Groups      []agy.LimitGroup `json:"groups"`
+	Error       string           `json:"error,omitempty"`
+}
+
+func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementResponse {
+	path := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(req.Path), "/v0/management"), "/")
+	// Resource pages are served without management auth: only the static page lives there.
+	if page, ok := strings.CutPrefix(path, "/v0/resource/plugins/"+config.PluginID); ok {
+		if page != agy.AccountsResourcePath {
+			return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "unknown cliproxy-antigravity resource"})
+		}
+		return agy.AccountsPageResponse()
+	}
+	if method := strings.ToUpper(strings.TrimSpace(req.Method)); method != "" && method != http.MethodGet {
+		return jsonManagementResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+	refresh := false
+	if v := firstQueryValue(req.Query, "refresh"); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		refresh = true
+	}
+
+	switch path {
+	case LimitsManagementPath:
+	case agy.AccountsManagementPath:
+		resp := jsonManagementResponse(http.StatusOK, agy.ListAccounts(config.Current(), agy.CurrentAuthDir(), refresh))
+		resp.Headers.Set("Cache-Control", "no-store")
+		return resp
+	default:
+		return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "unknown cliproxy-antigravity management route"})
+	}
+
+	cfg := config.Current()
+	report := LimitsReport{Provider: config.ProviderID, Tracking: cfg.LimitsTracking, Groups: []agy.LimitGroup{}}
+	if !cfg.LimitsTracking {
+		return jsonManagementResponse(http.StatusOK, report)
+	}
+	if refresh {
+		agy.MarkAccountLimitsStale(cfg)
+	}
+	limits, fetchedAt, err := agy.CurrentLimits(cfg)
+	if limits != nil {
+		report.Description = limits.Description
+		report.Groups = limits.Groups
+	}
+	if !fetchedAt.IsZero() {
+		report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+	}
+	status := http.StatusOK
+	if err != nil {
+		report.Error = err.Error()
+		if limits == nil {
+			status = http.StatusBadGateway
+		}
+	}
+	return jsonManagementResponse(status, report)
+}
+
+func firstQueryValue(query map[string][]string, key string) string {
+	if values := query[key]; len(values) > 0 {
+		return strings.TrimSpace(values[0])
+	}
+	return ""
+}
+
+func jsonManagementResponse(status int, body any) pluginabi.ManagementResponse {
+	raw, _ := json.Marshal(body)
+	return pluginabi.ManagementResponse{
+		StatusCode: status,
+		Headers:    http.Header{"Content-Type": []string{"application/json"}},
+		Body:       raw,
+	}
+}

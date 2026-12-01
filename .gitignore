@@ -3,6 +3,7 @@
 *.dylib
 *.dll
 *.h
+!cmd/plugin/abi.h
 *.a
 *.o
 *.exe
