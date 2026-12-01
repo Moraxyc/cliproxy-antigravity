@@ -153,21 +153,21 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 		}
 		if config.Current().IsACPFat() {
 			if tKey := strings.TrimSpace(req.Options.Headers.Get(agy.ACPAffinityHeader)); tKey != "" {
-			if homeHash := acp.LookupAffinity(tKey); homeHash != "" {
-				var best pluginabi.SchedulerResponse
-				var priority int
-				for _, candidate := range req.Candidates {
-					if candidate.ID == "" || !strings.EqualFold(candidate.Provider, config.ProviderID) {
-						continue
+				if homeHash := acp.LookupAffinity(tKey); homeHash != "" {
+					var best pluginabi.SchedulerResponse
+					var priority int
+					for _, candidate := range req.Candidates {
+						if candidate.ID == "" || !strings.EqualFold(candidate.Provider, config.ProviderID) {
+							continue
+						}
+						if candidate.Attributes[agy.SessionHomeAttr] != homeHash {
+							continue
+						}
+						if !best.Handled || candidate.Priority > priority || (candidate.Priority == priority && candidate.ID < best.AuthID) {
+							best = pluginabi.SchedulerResponse{Handled: true, AuthID: candidate.ID}
+							priority = candidate.Priority
+						}
 					}
-					if candidate.Attributes[agy.SessionHomeAttr] != homeHash {
-						continue
-					}
-					if !best.Handled || candidate.Priority > priority || (candidate.Priority == priority && candidate.ID < best.AuthID) {
-						best = pluginabi.SchedulerResponse{Handled: true, AuthID: candidate.ID}
-						priority = candidate.Priority
-					}
-				}
 					// Soft affinity: fall back to CLIProxyAPI strategy when the warm account is unavailable.
 					return best, nil
 				}

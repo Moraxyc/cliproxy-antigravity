@@ -331,10 +331,6 @@ func EstimateTokens(text string) int {
 	return (n + 3) / 4
 }
 
-func MakeChatCompletionFor(requestedModel string, payload []byte, result agy.Result) ([]byte, error) {
-	return MakeChatCompletionForFormat(requestedModel, payload, result, config.ToolCallFormatTag)
-}
-
 func MakeChatCompletionForFormat(requestedModel string, payload []byte, result agy.Result, toolFormat string) ([]byte, error) {
 	return MakeChatCompletionWithFormat(requestedModel, DeclaredToolNames(payload), DeclaredToolSchemas(payload), result, toolFormat)
 }

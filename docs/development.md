@@ -9,7 +9,7 @@
 - `internal/agy/` — `agy` CLI execution, model catalog discovery & cache, `/usage` limit tracking & runtime cooldowns, OAuth login, account reconciliation, and embedded `assets/accounts_page.html`.
 - `internal/media/` — Multimodal attachment staging, reference-counted `.cliproxy_media` cache, and remote URL SSRF validation.
 - `internal/openai/` — Chat Completions codec, prompt rendering & `print` staging, SSE stream filter, `<tool_call>` tag parser, and `tool_calls` JSON repair.
-- `internal/acp/` — Shared resident `agy acp` stdio pool (`client.go`), warning guard (`guard.go`), in-memory conversation cache (`conv_cache.go`), turn runner (`turn.go`), mode dispatcher (`dispatch.go`), plus independent `acp-thin` (`thin.go`) and `acp-fat` (`fat.go`, `sessions.go`, `stage.go`) orchestration.
+- `internal/acp/` — Shared resident `agy acp` pool (`pool.go`) and JSON-RPC transport (`client.go`), warning guard (`guard.go`), in-memory conversation cache (`conv_cache.go`), turn runner (`turn.go`), mode dispatcher (`dispatch.go`), plus independent `acp-thin` (`thin.go`) and `acp-fat` (`fat_plan.go`, `fat_exec.go`, `sessions.go`, `stage.go`) orchestration.
 - `internal/plugin/` — Method router (`HandleMethod`), conversation routing/scheduler (`conversations.go`), `print` execution (`print.go`), and management routes (`management.go`).
 - `flake.nix`, `dev/`, `nix/` — Nix builds, `treefmt` (`gofmt` + `nixfmt`), Zig CC portable builds, ABI smoke test, Windows `go vet`, and frontend test checks.
 - `scripts/` — `abi_smoke.py` and `accounts_page_test.mjs`.

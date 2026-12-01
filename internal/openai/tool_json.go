@@ -268,14 +268,6 @@ func payloadsAfterFence(text string, start int, fenceChar byte, fenceLen int, al
 	return out
 }
 
-func payloadAndTerminalAfterFence(text string, start int, fenceChar byte, fenceLen int, allowLeadingProse bool) (string, bool) {
-	cands := payloadsAfterFence(text, start, fenceChar, fenceLen, allowLeadingProse)
-	if len(cands) == 0 {
-		return "", false
-	}
-	return cands[0].payload, cands[0].terminal
-}
-
 func isClosingFenceLine(line string) bool {
 	if len(line) < 3 || (line[0] != '`' && line[0] != '~') {
 		return false

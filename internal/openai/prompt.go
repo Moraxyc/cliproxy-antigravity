@@ -357,10 +357,6 @@ func stageImage(dataURLOrPath string, workdir string) (string, error) {
 	return dataURLOrPath, nil
 }
 
-func MessageContentText(raw json.RawMessage, workdir string) (string, error) {
-	return MessageContent(raw, workdir, nil)
-}
-
 func MessageContent(raw json.RawMessage, workdir string, attachments *[]media.PromptBlock) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
