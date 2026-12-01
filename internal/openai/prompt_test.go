@@ -1,0 +1,342 @@
+package openai
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+)
+
+func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (string, error) {
+	t.Helper()
+	req, err := DecodeRequest(payload)
+	if err != nil {
+		return "", err
+	}
+	return BuildChatPromptWithAttachments(req, nativeID, workdir, false, nil, config.ToolCallFormatTag)
+}
+
+func TestBuildPromptPreservesConversationRoles(t *testing.T) {
+	payload := []byte(`{
+      "model":"agy/default",
+      "messages":[
+        {"role":"system","content":"Be concise."},
+        {"role":"user","content":"Hello"},
+        {"role":"assistant","content":"Hi"},
+        {"role":"user","content":[{"type":"text","text":"Explain Go."}]}
+      ]
+    }`)
+	prompt, err := testChatPrompt(t, payload, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"role=system", "Be concise.", "role=user", "Explain Go."} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestBuildPromptResumedConversation(t *testing.T) {
+	payload := []byte(`{
+      "model":"agy/default",
+      "conversation_id":"conv-abc",
+      "messages":[
+        {"role":"user","content":"First turn"},
+        {"role":"assistant","content":"First answer"},
+        {"role":"user","content":"Second turn"}
+      ]
+    }`)
+	prompt, err := testChatPrompt(t, payload, "conv-abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompt, "First turn") {
+		t.Fatalf("resumed prompt should not duplicate prior user message:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "First answer") {
+		t.Fatalf("resumed prompt should not duplicate prior assistant message:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Second turn") {
+		t.Fatalf("resumed prompt missing latest user turn:\n%s", prompt)
+	}
+}
+
+func TestBuildPromptStagesBase64Image(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "cliproxy-img-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	fakePNG := "ZmFrZS1wbmctY29udGVudC1kYXRh"
+	payload := []byte(`{
+      "model":"agy/default",
+      "messages":[
+        {
+          "role":"user",
+          "content":[
+            {"type":"text","text":"Look at this image"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,` + fakePNG + `"}}
+          ]
+        }
+      ]
+    }`)
+
+	prompt, err := testChatPrompt(t, payload, "", tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "[Attached image:") || !strings.Contains(prompt, ".png") {
+		t.Fatalf("expected staged image tag in prompt, got:\n%s", prompt)
+	}
+}
+
+func TestBuildPromptInjectsClientToolsInstruction(t *testing.T) {
+	payload := []byte(`{
+      "model":"agy/default",
+      "messages":[{"role":"user","content":"What is the weather?"}],
+      "tools":[
+        {
+          "type":"function",
+          "function":{"name":"get_weather","description":"Get current weather"}
+        }
+      ]
+    }`)
+
+	prompt, err := testChatPrompt(t, payload, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+		t.Fatalf("expected tool calling instructions in prompt:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "get_weather") {
+		t.Fatalf("expected tool schema in prompt:\n%s", prompt)
+	}
+}
+
+func TestBuildPromptPutsToolInstructionBeforeMessages(t *testing.T) {
+	payload := []byte(`{
+      "model":"agy/default",
+      "messages":[{"role":"user","content":"Hello"}],
+      "tools":[{"type":"function","function":{"name":"bash","description":"Run commands"}}]
+    }`)
+
+	prompt, err := testChatPrompt(t, payload, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolIdx := strings.Index(prompt, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]")
+	msgIdx := strings.Index(prompt, "--- message 1")
+	if toolIdx < 0 || msgIdx < 0 {
+		t.Fatalf("prompt is missing the tool instruction or the first message:\n%s", prompt[:200])
+	}
+	if toolIdx > msgIdx {
+		t.Fatalf("tool instruction must precede the conversation so tail truncation cannot drop it")
+	}
+}
+
+func TestToolInstructionPinsExactNames(t *testing.T) {
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hi"}],
+      "tools":[{"type":"function","function":{"name":"subagent","description":"delegate"}},
+               {"type":"function","function":{"name":"bash","description":"run"}}]}`)
+	prompt, err := testChatPrompt(t, payload, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "never a paraphrase") || !strings.Contains(prompt, "subagent, bash") {
+		t.Fatalf("tool instruction does not pin exact names:\n%s", prompt[:400])
+	}
+}
+
+func useTempStagingDir(t *testing.T) {
+	t.Helper()
+	previous := StagingDirOverride
+	dir := filepath.Join(t.TempDir(), "cliproxy-prompts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	StagingDirOverride = dir
+	t.Cleanup(func() { StagingDirOverride = previous })
+}
+
+func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
+	payload := []byte(`{
+		"model": "agy/default",
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": null, "tool_calls": [
+				{
+					"id": "call_1",
+					"type": "function",
+					"function": {
+						"name": "bash",
+						"arguments": "{\"cmd\":\"ls\"}"
+					}
+				}
+			]}
+		],
+		"tools": [
+			{
+				"type": "function",
+				"function": {
+					"name": "bash",
+					"description": "run command",
+					"parameters": {
+						"type": "object",
+						"properties": {
+							"cmd": {"type": "string"}
+						}
+					}
+				}
+			}
+		]
+	}`)
+	req, err := DecodeRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := BuildChatPromptWithAttachments(req, "", "", false, nil, config.ToolCallFormatTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompt, "\n\t") || strings.Contains(prompt, "\n\t\t") {
+		t.Fatalf("expected tools/tool_calls JSON to be compacted, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, `"id":"call_1"`) {
+		t.Fatalf("expected compacted tool schema and tool call in prompt:\n%s", prompt)
+	}
+}
+
+func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
+	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false, config.ToolCallFormatTag)
+	if strings.Contains(withoutTools, "tool_call") {
+		t.Fatalf("did not expect tool_call instructions when hasTools=false: %s", withoutTools)
+	}
+	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatTag)
+	if !strings.Contains(withTools, "<tool_call>") {
+		t.Fatalf("expected <tool_call> instructions when hasTools=true: %s", withTools)
+	}
+	withJSONTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatJSON)
+	if !strings.Contains(withJSONTools, "tool_calls") {
+		t.Fatalf("expected tool_calls instructions in json mode: %s", withJSONTools)
+	}
+}
+
+func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hi"}],
+      "tools":[{"type":"function","function":{"name":"bash","description":"run"}}]}`)
+	req, err := DecodeRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := BuildChatPromptWithAttachments(req, "", "", true, nil, config.ToolCallFormatTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(staged, BridgeReadPolicyStaged) {
+		t.Fatal("staged prompt does not use the staged read policy")
+	}
+	if strings.Contains(staged, BridgeReadPolicy) {
+		t.Fatal("staged prompt still carries the no-read policy")
+	}
+	toolIdx := strings.Index(staged, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]")
+	msgIdx := strings.Index(staged, "--- message 1")
+	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
+		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
+	}
+	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), 1234, true, config.ToolCallFormatTag)
+	if !strings.Contains(handoff, "Do not read any other file") {
+		t.Fatal("handoff does not forbid reading other files")
+	}
+}
+
+func TestEnsurePrivateStagingDirRejectsLoosePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports 0777 for every writable directory")
+	}
+	previous := StagingDirOverride
+	base := t.TempDir()
+	dir := filepath.Join(base, "cliproxy-prompts")
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	StagingDirOverride = dir
+	t.Cleanup(func() { StagingDirOverride = previous })
+
+	if _, err := EnsurePrivateStagingDir(); err == nil {
+		t.Fatal("expected a 0777 staging directory to be rejected")
+	}
+	if _, err := WritePromptFile("payload"); err == nil {
+		t.Fatal("expected staging into a world-writable directory to fail")
+	}
+}
+
+func TestWritePromptFileIsolatesEachTurn(t *testing.T) {
+	useTempStagingDir(t)
+	first, err := WritePromptFile("same payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := WritePromptFile("same payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(first) == filepath.Dir(second) {
+		t.Fatalf("two turns share a staging directory: %s", filepath.Dir(first))
+	}
+	if !strings.HasPrefix(filepath.Base(filepath.Dir(first)), "turn-") {
+		t.Fatalf("staging directory is not per-turn: %s", filepath.Dir(first))
+	}
+	RemoveStagedPrompt(first)
+	RemoveStagedPrompt(second)
+	if entries, _ := os.ReadDir(PromptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty: %v", entries)
+	}
+}
+
+func TestSanitizeStagedPromptAndWritePromptFile(t *testing.T) {
+	clean := "line1\tcol2\r\n中文🚀"
+	if got := SanitizeStagedPrompt(clean); got != clean {
+		t.Fatalf("clean text changed: got %q, want %q", got, clean)
+	}
+
+	dirty := "rodata:\x00\x01\x1b[31mred\x7f" + string([]byte{0xff, 0xfe}) + "\nend"
+	got := SanitizeStagedPrompt(dirty)
+	want := "rodata:\\x00\\x01\\x1b[31mred\\x7f\ufffd\ufffd\nend"
+	if got != want {
+		t.Fatalf("SanitizeStagedPrompt = %q, want %q", got, want)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("sanitized prompt is not valid UTF-8: %q", got)
+	}
+	if SanitizeStagedPrompt(got) != got {
+		t.Fatalf("SanitizeStagedPrompt is not idempotent")
+	}
+
+	useTempStagingDir(t)
+	path, err := WritePromptFile(dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	RemoveStagedPrompt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		t.Fatalf("staged prompt file contains NUL or invalid UTF-8: %q", raw)
+	}
+	if string(raw) != want {
+		t.Fatalf("staged file content = %q, want %q", string(raw), want)
+	}
+}
