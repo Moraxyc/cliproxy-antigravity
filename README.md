@@ -28,8 +28,8 @@ Google Antigravity
 > **About this fork:** This repository (`Moraxyc/cliproxy-antigravity`) is a maintained fork of [`adeebahmad01/cliproxy-antigravity`](https://github.com/adeebahmad01/cliproxy-antigravity) and is **regularly synced with upstream**.
 >
 > **Added in this fork:**
-> - **ACP mode enhancements**: `systemPrompt.append` split (`system_prompt_append`), configurable system-prompt sanitization (`sensitive_words`, `sensitive_words_replace`, `sensitive_patterns_replace`), persistent `session/resume` across restarts (`acp-sessions.json`), soft transcript affinity routing (`acp-affinity.json` + `X-AGY-ACP-Transcript`), per-account workdir staging (`cpa-stage/`), `reasoning_content` streaming from `agent_thought_chunk`, and Magic Context tag stripping during transcript fingerprinting.
-> - **Tool-calling & stream reliability**: Zero-escape `<tool_call>` XML tag protocol as the default (`tool_call_format: tag | json`), fenced `tool_calls` JSON repair/normalization, streaming fence buffering, and a 20-tool forwarding cap.
+> - **Split ACP profiles (`acp-thin` vs `acp-fat`)**: `mode: acp` (alias `acp-thin`) stays aligned with upstream (`agy acp` in-memory session reuse, inline prompts, JSON tool calls, no disk state, plus the inline `⚠` quota guard). Opt into `mode: acp-fat` for fork extensions: `systemPrompt.append` split (`system_prompt_append`), system-prompt sanitization (`sensitive_*`), persistent `session/resume` (`acp-sessions.json`), soft transcript affinity (`acp-affinity.json` + `X-AGY-ACP-Transcript`), per-account staging (`cpa-stage/`), `reasoning_content` from `agent_thought_chunk`, and Magic Context tag stripping.
+> - **Tool-calling & stream reliability**: Zero-escape `<tool_call>` XML tag protocol (default in `print` and `acp-fat`; `acp-thin` locks `json`), fenced `tool_calls` JSON repair/normalization, streaming fence buffering, and a 20-tool cap in `print` / `acp-fat`.
 > - **Quota & model metadata**: `X-Antigravity-Quota-{5h,1d,7d}-{Remaining-Fraction,Reset}` response headers, `Retry-After` extraction and runtime group cooldowns (including ACP inline `⚠` warning banners), and populated `ContextLength` / `MaxCompletionTokens` limits for `gemini-*`, `claude-*`, and `gpt-oss-*`.
 > - **Modular layout & Nix toolchain**: `cmd/plugin/` + `internal/` Go package layout, Nix Flake (`nix build`, `nix flake check`, Zig CC portable cross-builds), and Nix-based CI/Release workflows.
 
@@ -79,7 +79,7 @@ plugins:
       enabled: true
       binary_path: "agy"
       workdir: "/absolute/path/to/your/workspace"
-      mode: "print" # or "acp" for resident sessions & prompt caching
+      mode: "print" # print | acp (acp-thin) | acp-fat
       reasoning_effort: "high" # optional: low | medium | high | xhigh | max
       limits_tracking: true
 ```
@@ -105,7 +105,7 @@ Requests can arrive via `/v1/chat/completions`, `/v1/messages`, or `/v1/response
 ## Documentation
 
 - [Configuration Reference](docs/configuration.md) — all `config.yaml` options, nested `antigravity:` sanitization rules, model aliases, and reasoning effort
-- [Execution Modes & Features](docs/modes-and-features.md) — `print` vs `acp`, oversized prompt staging, conversation resumption/handoff, client-side `tools[]`, and multimodal attachments
+- [Execution Modes & Features](docs/modes-and-features.md) — `print` vs `acp` (`acp-thin`) vs `acp-fat`, oversized prompt staging, conversation resumption/handoff, client-side `tools[]`, and multimodal attachments
 - [Accounts & Quotas](docs/accounts-and-quotas.md) — multi-account setup, routing, management API, quota headers, and runtime cooldowns
 - [Developer Guide](docs/development.md) — codebase layout, Nix & Go build/test commands, CI/Release workflows, and syncing with upstream
 - [Security Policy](SECURITY.md) — process group isolation, binary allowlist, and filesystem guardrails

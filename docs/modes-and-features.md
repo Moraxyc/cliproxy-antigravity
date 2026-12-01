@@ -1,19 +1,24 @@
 # Execution Modes & Features
 
-## `print` Mode vs `acp` Mode
+## Execution Modes: `print` vs `acp` (`acp-thin`) vs `acp-fat`
 
-| Aspect | `mode: print` (default) | `mode: acp` |
-| --- | --- | --- |
-| Process model | Spawns `agy --output-format json|stream-json` per request | Resident `agy acp` stdio process per enabled account home |
-| Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | JSON-RPC `session/new` / `session/resume` / `session/prompt` |
-| Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | Automatic transcript-fingerprinted session reuse (30m idle TTL, max 256 in-memory) + disk resume (`acp-sessions.json`) |
-| Oversized staging | Private temp file (`0700` dir / `0600` file) | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` |
-| Multimodal blocks | Images (`image_url`) | Images + `input_audio`, `video_url`/`input_video`, `file`/`input_file` |
-| Thinking output | From `agy` response when present | `agent_thought_chunk` streamed as `reasoning_content` (excluded from tool parsing & fingerprints) |
+| Aspect | `mode: print` (default) | `mode: acp` / `mode: acp-thin` (upstream-aligned) | `mode: acp-fat` (fork extensions) |
+| --- | --- | --- | --- |
+| Process model | Spawns `agy --output-format json|stream-json` per request | Resident `agy acp` stdio process per enabled account home | Same shared resident `agy acp` pool |
+| Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | Inline JSON-RPC `session/new` + `session/prompt` | `session/new` (with `_meta.antigravity.systemPrompt.append`) / `session/resume` / `session/prompt` |
+| Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | In-memory transcript-fingerprinted cache (30m idle TTL, max 256) | In-memory cache + disk index (`acp-sessions.json`, 7d TTL / 2048 cap) + soft affinity (`acp-affinity.json`) |
+| Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Inline with warning under `stage`; HTTP `413` under `error` | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`) or HTTP `413` (`error`) |
+| Client tools | Default `tag` (`json` configurable), 20-tool cap | Locked to `json` (```` ```tool_calls ````), no tool cap | Default `tag` (`json` configurable), 20-tool cap |
+| Multimodal blocks | Images (`image_url`) | Images + `input_audio`, `video_url`/`input_video`, `file`/`input_file` | Same as `acp-thin` |
+| Thinking output | From `agy` response when present | Off (`agent_thought_chunk` ignored) | `agent_thought_chunk` forwarded as `reasoning_content` |
+| Inline `⚠` quota guard | N/A | Enabled (`StreamGuard` + `ClassifyWarningReply`) | Enabled |
+| System prompt sanitization | Off | Off | `sensitive_*` applied to `systemPrompt.append` |
 
-Requests carrying a `conversation_id` stay on `print` mode even when `mode: acp` is configured.
+- `mode: acp` is an alias for `mode: acp-thin`. Existing fork configs that rely on `cpa-stage`, `acp-sessions.json`, `acp-affinity.json`, `system_prompt_append`, `sensitive_*`, `reasoning_content`, or `<tool_call>` tags should set `mode: acp-fat`.
+- Requests carrying a `conversation_id` always run on `print` mode.
+- Hot-reloading between `acp-thin` and `acp-fat` keeps the resident `agy acp` process running while clearing in-memory cached sessions (`CloseAllConvs`) so the two profiles never share a session.
 
-### ACP Session Persistence & Soft Account Affinity
+### ACP Session Persistence & Soft Account Affinity (`acp-fat`)
 
 - **Session resume (`acp-sessions.json`)**: Stored under `<user_cache_dir>/cliproxy-antigravity/acp-sessions.json` (7-day TTL, max 2048 entries). After idle eviction or proxy restart, follow-up turns attempt `session/resume` with the saved session ID and fall back to full replay only if `agy` rejects the resume.
 - **Soft account affinity (`acp-affinity.json`)**: When `intercept.before` inspects an ACP follow-up transcript, it emits `X-AGY-ACP-Transcript` if a warm account home is recorded. The scheduler prefers that account to preserve Antigravity's prompt cache, and softly falls back to CLIProxyAPI's normal routing strategy if that account is cooled down or unavailable.
@@ -27,7 +32,8 @@ Requests carrying a `conversation_id` stay on `print` mode even when `mode: acp`
 - **`max_prompt_action: stage`** (default):
   - Control bytes and invalid UTF-8 are sanitized before writing.
   - In `print` mode, the full prompt is written to a private temp file (validated `0700` owned by the current user on Unix; under `%LOCALAPPDATA%` or user profile on Windows).
-  - In `acp` mode, the full prompt (or oversized follow-up) is written under `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` so `agy` can read it inside its session workdir without a permission prompt. Stale `turn-*` directories older than 1 hour are swept automatically.
+  - In `acp-fat` mode, the full prompt (or oversized follow-up) is written under `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` so `agy` can read it inside its session workdir without a permission prompt. Stale `turn-*` directories older than 1 hour are swept automatically.
+  - In `acp` / `acp-thin` mode, oversized prompts are not staged to disk under `stage` (a warning is logged; use `mode: acp-fat` for staging or `max_prompt_action: error` for HTTP `413`).
   - `agy` receives a short handoff prompt instructing it to read only that single file in full.
   - Responses carry `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` headers (on `print` mode) and `agy_prompt_bytes` / `agy_prompt_staged_bytes` metadata.
 - **`max_prompt_action: error`**: rejects oversized turns with non-retryable HTTP `413` (`request_scoped`) in both `print` and `acp` modes so clients compact before retrying.
@@ -55,7 +61,7 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 ## Client-Side Tool Calling
 
-When OpenAI `tools[]` are provided (up to the first 20 tools are forwarded to keep schemas bounded), the plugin injects the client tool contract at the top of the prompt and translates tool invocations into OpenAI `tool_calls` with `finish_reason: "tool_calls"`:
+When OpenAI `tools[]` are provided (`print` and `acp-fat` forward up to the first 20 tools to keep schemas bounded; `acp-thin` forwards all tools), the plugin injects the client tool contract at the top of the prompt and translates tool invocations into OpenAI `tool_calls` with `finish_reason: "tool_calls"`:
 
 - **`tool_call_format: tag`** (default): instructs `agy` to emit `<tool_call name="..."><arg name="...">raw value</arg></tool_call>` blocks without JSON escaping inside argument values.
 - **`tool_call_format: json`**: instructs `agy` to emit fenced ```` ```tool_calls ```` JSON arrays, backed by a repair/normalization parser for common malformed JSON and variant fences.

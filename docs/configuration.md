@@ -23,12 +23,12 @@ plugins:
       max_prompt_bytes: 150000       # 0 disables; otherwise >= 16384
       max_prompt_action: "stage"     # stage | error
       stream_keepalive_interval: "15s" # minimum 15s, or 0s to disable
-      mode: "print"                  # print | acp
+      mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
       conv_debug_file: ""
       accounts_dir: "~/.agy-accounts"
-      system_prompt_append: true     # ACP mode: split leading system/developer + tools into _meta
-      tool_call_format: "tag"        # tag | json
-      # Optional system-prompt sanitization (also accepted under nested `antigravity:`):
+      system_prompt_append: true     # acp-fat only: split leading system/developer + tools into _meta
+      tool_call_format: "tag"        # tag | json (acp / acp-thin locks json)
+      # Optional system-prompt sanitization for acp-fat (also accepted under nested `antigravity:`):
       # sensitive_words:
       #   - "system-conventions"
       # sensitive_words_replace:
@@ -52,22 +52,23 @@ plugins:
 | `limits_refresh_interval` | `1m` | Cache TTL for `agy /usage` results (minimum `10s`). Also refreshed after quota errors. |
 | `enforce_limits` | `false` | Rejects requests with retryable HTTP `429` (`agy_quota_exhausted`) when the model's quota group is known exhausted, without spawning `agy`. Off by default because paid plans may fall back to AI credits. |
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
-| `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a staged file for `agy` to read; falls back to error if staging fails) or `error` (non-retryable HTTP `413` `request_scoped`). |
+| `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a staged file in `print` and `acp-fat`, falling back to `413` on write failure; in `acp` / `acp-thin` stays inline with a warning) or `error` (non-retryable HTTP `413` `request_scoped` in all modes). |
 | `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `15s`; `0s` disables). |
-| `mode` | `print` | Execution mode: `print` (one `agy -p` per request) or `acp` (resident `agy acp` process per enabled account home). Requests with `conversation_id` always use `print`. |
+| `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse and JSON tool calls), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, thinking stream, and `tag` tool calls). Requests with `conversation_id` always use `print`. |
 | `conv_debug_file` | empty | Optional JSONL file path logging ACP session lookup/store fingerprints (contains message excerpts; enable only for short debugging). |
 | `accounts_dir` | empty | Directory holding one `agy` home per account. Panel-added accounts go here (`~/.agy-accounts` when empty). |
-| `system_prompt_append` | `true` | In `mode: acp`, passes bridge preamble, client tool instructions, and leading `system`/`developer` messages via `_meta.antigravity.systemPrompt.append` when supported by `agy`. Set `false` to fold everything inline. |
-| `tool_call_format` | `tag` | Client-side tool-call wire protocol instructed to `agy`: `tag` (zero-escape `<tool_call><arg>` XML blocks) or `json` (fenced ```` ```tool_calls ```` JSON array). |
-| `sensitive_words` | empty | List of literal terms obfuscated in `systemPrompt.append` using Unicode combining grapheme joiner (`U+034F`) per subword. |
-| `sensitive_words_replace` | empty | Case-insensitive longest-first literal `string -> string` replacements applied to `systemPrompt.append`. |
-| `sensitive_patterns_replace` | empty | Ordered list of `{pattern, replacement}` RE2 regex replacements applied to `systemPrompt.append` before literal rules. |
+| `system_prompt_append` | `true` | In `mode: acp-fat`, passes bridge preamble, client tool instructions, and leading `system`/`developer` messages via `_meta.antigravity.systemPrompt.append` when supported by `agy`. Set `false` to fold everything inline. Ignored in `acp` / `acp-thin`. |
+| `tool_call_format` | `tag` (`json` in `acp-thin`) | Client-side tool-call wire protocol instructed to `agy`: `tag` (zero-escape `<tool_call><arg>` XML blocks) or `json` (fenced ```` ```tool_calls ```` JSON array). Locked to `json` in `acp` / `acp-thin`. |
+| `sensitive_words` | empty | In `mode: acp-fat`, literal terms obfuscated in `systemPrompt.append` using Unicode combining grapheme joiner (`U+034F`) per subword. Ignored in `acp` / `acp-thin`. |
+| `sensitive_words_replace` | empty | In `mode: acp-fat`, case-insensitive longest-first literal `string -> string` replacements applied to `systemPrompt.append`. Ignored in `acp` / `acp-thin`. |
+| `sensitive_patterns_replace` | empty | In `mode: acp-fat`, ordered list of `{pattern, replacement}` RE2 regex replacements applied to `systemPrompt.append` before literal rules. Ignored in `acp` / `acp-thin`. |
 
 Keys `system_prompt_append`, `tool_call_format`, `sensitive_words`, `sensitive_words_replace`, and `sensitive_patterns_replace` are accepted either at the top level of the plugin config or nested under an `antigravity:` mapping.
 
-### System Prompt Sanitization Notes
+### System Prompt Sanitization & Profile Notes
 
-When `system_prompt_append: true` (the default) is active in `mode: acp`, `sensitive_words`, `sensitive_words_replace`, and `sensitive_patterns_replace` transform only the split `systemPrompt.append` payload sent via `session/new`. User messages in `session/prompt` are left untouched. Rules are hashed into the ACP conversation scope (`ConvScope`), so changing any sanitization rule starts a fresh ACP session.
+- When `system_prompt_append: true` (the default) is active in `mode: acp-fat`, `sensitive_words`, `sensitive_words_replace`, and `sensitive_patterns_replace` transform only the split `systemPrompt.append` payload sent via `session/new`. User messages in `session/prompt` are left untouched. Rules are hashed into the `acp-fat` conversation scope (`ConvScope`), so changing any sanitization rule starts a fresh session.
+- Under `mode: acp` or `mode: acp-thin`, setting `acp-fat`-only options (`system_prompt_append`, `tool_call_format: tag`, `sensitive_*`) is accepted for easy profile switching, logged as a warning, and ignored at runtime.
 
 ## Models, Routing & Reasoning Effort
 
