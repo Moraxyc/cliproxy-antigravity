@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -220,6 +221,132 @@ func stageACPPrompt(cfg pluginConfig, opts agyOptions, prompt string, msgCount, 
 	return "", promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, msgCount, toolCount)
 }
 
+const acpWarningGuardMaxBytes = 1024
+
+// acpStreamGuard holds the start of an ACP turn only while it could be agy's
+// "⚠ <error>" step banner so quota/auth failures close the stream with an error
+// before emitting any SSE chunk.
+type acpStreamGuard struct {
+	buf     strings.Builder
+	decided bool
+}
+
+func (g *acpStreamGuard) feed(delta string) string {
+	if delta == "" {
+		return ""
+	}
+	if g.decided {
+		return delta
+	}
+	g.buf.WriteString(delta)
+	full := g.buf.String()
+	trimmed := strings.TrimLeftFunc(full, unicode.IsSpace)
+	if trimmed == "" {
+		if len(full) > acpWarningGuardMaxBytes {
+			g.decided = true
+			return full
+		}
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "⚠") {
+		if len(trimmed) < len("⚠") && strings.HasPrefix("⚠", trimmed) {
+			return ""
+		}
+		g.decided = true
+		return full
+	}
+	if len(full) > acpWarningGuardMaxBytes {
+		g.decided = true
+		return full
+	}
+	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 && strings.TrimSpace(trimmed[nl+1:]) != "" {
+		g.decided = true
+		return full
+	}
+	return ""
+}
+
+func (g *acpStreamGuard) flush() string {
+	if g.decided {
+		return ""
+	}
+	g.decided = true
+	return g.buf.String()
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if trimmed := strings.TrimSpace(lines[i]); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func classifyACPBanner(banner string, strict bool) error {
+	if banner == "" {
+		return nil
+	}
+	lower := strings.ToLower(banner)
+	if strings.Contains(lower, "agent execution terminated due to error") {
+		return pRetryableError("agy_execution_error", banner, http.StatusBadGateway)
+	}
+	if strings.Contains(lower, "individual quota reached") ||
+		strings.Contains(lower, "exhausted your capacity") ||
+		strings.Contains(lower, "credits balance is too low") ||
+		strings.Contains(lower, "authentication expired") ||
+		strings.Contains(lower, " log back in") ||
+		strings.Contains(lower, "resource_exhausted") {
+		return classifyAgyError(errors.New(banner), "")
+	}
+	if strict {
+		return nil
+	}
+	if isQuotaExhaustionMessage(banner) ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "not authenticated") ||
+		strings.Contains(lower, "unauthenticated") ||
+		strings.Contains(lower, "permission denied") {
+		return classifyAgyError(errors.New(banner), "")
+	}
+	if extractRetryAfterSeconds(banner, time.Now()) > 0 &&
+		(strings.Contains(lower, "exhausted") || strings.Contains(lower, "reached") || strings.Contains(lower, "limit") || strings.Contains(lower, "unavailable") || strings.Contains(lower, "try again")) {
+		return classifyAgyError(errors.New(banner), "")
+	}
+	return nil
+}
+
+// classifyACPWarningReply detects agy acp's inline "⚠ <error>" step banners that
+// arrive as normal agent_message_chunk text followed by stopReason="end_turn".
+func classifyACPWarningReply(text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "⚠") {
+		banner := strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+		if banner == "" {
+			return nil
+		}
+		if strings.ContainsAny(banner, "\r\n") {
+			if len(banner) > acpWarningGuardMaxBytes {
+				return nil
+			}
+			return classifyACPBanner(banner, true)
+		}
+		return classifyACPBanner(banner, false)
+	}
+	lastLine := lastNonEmptyLine(trimmed)
+	if strings.HasPrefix(lastLine, "⚠") {
+		banner := strings.TrimSpace(strings.TrimPrefix(lastLine, "⚠"))
+		return classifyACPBanner(banner, true)
+	}
+	return nil
+}
+
 func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, error) {
 	plan, err := planACP(req, opts, cfg)
 	if err != nil {
@@ -230,6 +357,12 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err != nil {
 		return agyResult{}, err
+	}
+	if acpErr := classifyACPWarningReply(result.Response); acpErr != nil {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
+		return agyResult{}, acpErr
 	}
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
@@ -251,10 +384,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	out := newChatStream(req, "")
 	defer out.stopKeepalive()
 	keepaliveInterval := streamKeepaliveInterval(cfg)
+	guard := &acpStreamGuard{}
 	filter := newToolStreamFilter(opts.HasTools)
 	onDelta := func(delta string) error {
-		if pending := filter.feed(delta); pending != "" {
-			return out.emit(map[string]any{"content": pending}, nil, nil)
+		if ready := guard.feed(delta); ready != "" {
+			if pending := filter.feed(ready); pending != "" {
+				return out.emit(map[string]any{"content": pending}, nil, nil)
+			}
 		}
 		return nil
 	}
@@ -286,20 +422,45 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	fullResponse := nonEmpty(result.Response, filter.text())
+	fullResponse := result.Response
+	if fullResponse == "" {
+		if filter.len() > 0 {
+			fullResponse = filter.text()
+		} else {
+			fullResponse = guard.buf.String()
+		}
+	}
+	if acpErr := classifyACPWarningReply(fullResponse); acpErr != nil {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
+		out.closeError(handleExecutionError(cfg, opts.NativeModel, acpErr))
+		return
+	}
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
 	toolCalls = normalizeToolCalls(toolCalls, declared)
 	isToolCall = isToolCall && opts.HasTools
+	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
+		out.closeError(emptyResponseError())
+		return
+	}
+	if rem := guard.flush(); rem != "" {
+		if pending := filter.feed(rem); pending != "" && !isToolCall {
+			if err := out.emit(map[string]any{"content": pending}, nil, nil); err != nil {
+				out.closeError(err)
+				return
+			}
+		}
+	}
 	var retainedContent string
 	if isToolCall {
 		retainedContent = filter.emittedText()
 	}
 	plan.retainConvWithContent(conv, fullResponse, retainedContent, toolCalls, isToolCall)
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		out.closeError(emptyResponseError())
-		return
-	}
 	if isToolCall {
 		if err := out.emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {
 			out.closeError(err)

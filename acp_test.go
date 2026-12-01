@@ -834,3 +834,188 @@ func TestACPStageWithoutWorkdirReturns413(t *testing.T) {
 		t.Fatalf("expected 413 when an oversized ACP prompt cannot be staged, got %v", err)
 	}
 }
+
+func TestACPWarningBannerQuotaCooldownStreamAndNonStream(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	useTempModelCache(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-quota","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh","name":"Gemini 4 Hydrogen (XHigh)"}]}}}\n' "$id"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-quota","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-quota","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ Individual quota reached. upgrade your subscription to increase your limits. Resets in 1h31m59s.\\n"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":0}}}\n' "$id"
+      ;;
+    session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetACPSessionIndexForTest(t.TempDir())
+	resetACPQuiesceForTest()
+	cfg := defaultConfig()
+	cfg.BinaryPath = bin
+	cfg.Mode = modeACP
+	cfg.Workdir = dir
+	cfg.EnforceLimits = true
+	setConfig(cfg)
+	t.Cleanup(func() {
+		closeAllACP()
+		dropAllConvs()
+		resetACPQuiesceForTest()
+		setConfig(defaultConfig())
+	})
+
+	stubLimits(t, agyLimits{
+		Groups: []agyLimitGroup{
+			{
+				Name:        "Gemini Models",
+				Description: "Models within this group: Gemini 3.8 Flash, Gemini 4 Hydrogen (XHigh)",
+				Buckets:     []agyLimitBucket{{ID: "gemini-5h", Window: "5h", RemainingFraction: float64Ptr(0.5)}},
+			},
+			{
+				Name:        "Claude + GPT models",
+				Description: "Models within this group: Claude Sonnet 4.6",
+				Buckets:     []agyLimitBucket{{ID: "3p-5h", Window: "5h", RemainingFraction: float64Ptr(0.9)}},
+			},
+		},
+	}, nil)
+
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "quota-acp@example.com")
+	authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+	// 1. Streaming mode must not emit any SSE chunk before closing with 429 + RetryAfterSeconds.
+	prevEmit := chatStreamEmitChunk
+	prevClose := chatStreamClose
+	t.Cleanup(func() {
+		chatStreamEmitChunk = prevEmit
+		chatStreamClose = prevClose
+	})
+	var emitted [][]byte
+	var closedErr error
+	done := make(chan struct{})
+	chatStreamEmitChunk = func(_ string, payload []byte) error {
+		emitted = append(emitted, append([]byte(nil), payload...))
+		return nil
+	}
+	chatStreamClose = func(_ string, err error) {
+		closedErr = err
+		close(done)
+	}
+
+	streamReq := rpcExecutorRequest{
+		StreamID:     "stream-acp-quota",
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: authMeta,
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	streamCfg, err := withAccount(cfg, authMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamOpts, _ := resolveExecutionOptionsForRequest(streamReq, streamCfg)
+	executeStreamACP(streamReq, streamCfg, streamOpts)
+	<-done
+	if len(emitted) != 0 {
+		t.Fatalf("expected zero chunks emitted on ACP quota banner, got %d (%q)", len(emitted), emitted)
+	}
+	pe := asPluginError(closedErr)
+	if pe.HTTPStatus != http.StatusTooManyRequests || pe.Code != "agy_rate_limit" || !pe.Retryable || pe.RetryAfterSeconds != 5519 {
+		t.Fatalf("unexpected ACP stream error: %#v", pe)
+	}
+
+	// Runtime exhaustion must block sibling models in the same quota group immediately,
+	// while leaving models in unrelated quota groups available.
+	blocked := asPluginError(checkModelLimits(streamCfg, "gemini-3.8-flash"))
+	if blocked.HTTPStatus != http.StatusTooManyRequests || blocked.Code != "agy_quota_exhausted" || blocked.RetryAfterSeconds <= 5400 {
+		t.Fatalf("expected sibling model cooldown after ACP warning, got %#v", blocked)
+	}
+	if err := checkModelLimits(streamCfg, "claude-sonnet-4-6"); err != nil {
+		t.Fatalf("unrelated quota group must not be blocked, got %v", err)
+	}
+
+	// 2. Non-streaming mode also returns 429 and does not retain the failed turn.
+	_, err = executeNonStream(rpcExecutorRequest{
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: authMeta,
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[{"role":"user","content":"hi"}]}`),
+	})
+	peNonStream := asPluginError(err)
+	if peNonStream.HTTPStatus != http.StatusTooManyRequests || peNonStream.RetryAfterSeconds != 5519 {
+		t.Fatalf("unexpected non-stream ACP error: %#v", peNonStream)
+	}
+	if takeSavedACPSession(convKey(convScope(streamCfg, agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}), nil, []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}})) != "" {
+		t.Fatal("failed ACP turn must not be retained in session index")
+	}
+}
+
+func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
+	// Genuine assistant prose starting with ⚠ passes through without false positives.
+	if err := classifyACPWarningReply("⚠ Caution: check disk space before upgrading."); err != nil {
+		t.Fatalf("normal prose misclassified as error: %v", err)
+	}
+	if err := classifyACPWarningReply("⚠ Quota overview:\n1. Check /usage."); err != nil {
+		t.Fatalf("multi-line prose misclassified as error: %v", err)
+	}
+
+	// Auth expired + mid-turn quota exhaustion banners classified cleanly.
+	authErr := asPluginError(classifyACPWarningReply("\n⚠ Authentication expired. log back in.\n"))
+	if authErr.HTTPStatus != http.StatusUnauthorized || authErr.Code != "agy_authentication_error" {
+		t.Fatalf("unexpected auth warning classification: %#v", authErr)
+	}
+	midTurn := asPluginError(classifyACPWarningReply("Partial response.\n\n⚠ Individual quota reached. Resets in 10m.\n"))
+	if midTurn.HTTPStatus != http.StatusTooManyRequests || midTurn.RetryAfterSeconds != 600 {
+		t.Fatalf("unexpected mid-turn warning classification: %#v", midTurn)
+	}
+	twoLine := asPluginError(classifyACPWarningReply("⚠ Individual quota reached.\nResets in 10m.\n"))
+	if twoLine.HTTPStatus != http.StatusTooManyRequests || twoLine.RetryAfterSeconds != 600 {
+		t.Fatalf("unexpected two-line warning classification: %#v", twoLine)
+	}
+
+	// Guard releases non-warning text immediately + releases multi-line ⚠ prose after line 2.
+	g1 := &acpStreamGuard{}
+	if got := g1.feed("\n"); got != "" {
+		t.Fatalf("expected leading whitespace to hold, got %q", got)
+	}
+	if got := g1.feed("Hello"); got != "\nHello" {
+		t.Fatalf("expected release on non-warning text, got %q", got)
+	}
+	if got := g1.feed("!"); got != "!" {
+		t.Fatalf("expected pass-through after decision, got %q", got)
+	}
+
+	g2 := &acpStreamGuard{}
+	if got := g2.feed("⚠ Note: "); got != "" {
+		t.Fatalf("expected single-line ⚠ to hold, got %q", got)
+	}
+	if got := g2.feed("careful\nSecond line"); got != "⚠ Note: careful\nSecond line" {
+		t.Fatalf("expected release on second line of prose, got %q", got)
+	}
+}
