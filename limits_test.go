@@ -129,8 +129,32 @@ func TestLimitHeaders(t *testing.T) {
 	if h.Get("X-AGY-Limit-Weekly-Reset") != "2099-11-21T06:20:27Z" {
 		t.Fatalf("unexpected reset header: %#v", h)
 	}
-	if got := limitHeaders(cfg, "claude-sonnet-4-6").Get("X-AGY-Limit-5h-Remaining"); got != "disabled" {
+	if h.Get("X-Antigravity-Quota-7d-Remaining-Fraction") != "0.925955057144165" || h.Get("X-Antigravity-Quota-7d-Reset") != "4098925227" {
+		t.Fatalf("unexpected 7d quota headers: %#v", h)
+	}
+	if h.Get("X-Antigravity-Quota-5h-Remaining-Fraction") != "0.9974474906921387" || h.Get("X-Antigravity-Quota-5h-Reset") != "4098453361" {
+		t.Fatalf("unexpected 5h quota headers: %#v", h)
+	}
+
+	claude := limitHeaders(cfg, "claude-sonnet-4-6")
+	if got := claude.Get("X-AGY-Limit-5h-Remaining"); got != "disabled" {
 		t.Fatalf("disabled bucket header = %q", got)
+	}
+	if got := claude.Get("X-Antigravity-Quota-5h-Remaining-Fraction"); got != "" {
+		t.Fatalf("disabled bucket must not emit quota fraction, got %q", got)
+	}
+	if claude.Get("X-Antigravity-Quota-7d-Remaining-Fraction") != "0" || claude.Get("X-Antigravity-Quota-7d-Reset") != "4098738684" {
+		t.Fatalf("unexpected claude 7d quota headers: %#v", claude)
+	}
+
+	if got := antigravityQuotaWindowLabel("", "Five Hour Limit Remaining"); got != "5h" {
+		t.Fatalf("displayName 5h = %q", got)
+	}
+	if got := antigravityQuotaWindowLabel("daily", ""); got != "1d" {
+		t.Fatalf("daily = %q", got)
+	}
+	if got := antigravityQuotaWindowLabel("monthly", "Monthly"); got != "" {
+		t.Fatalf("unsupported window = %q", got)
 	}
 
 	cfg.LimitsTracking = false

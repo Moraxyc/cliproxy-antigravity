@@ -300,6 +300,7 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 }
 
 // limitHeaders describes the quota group of a model as response headers.
+// It also emits X-Antigravity-Quota-* headers expected by downstream clients.
 func limitHeaders(cfg pluginConfig, nativeModel string) http.Header {
 	if !cfg.LimitsTracking {
 		return nil
@@ -325,8 +326,40 @@ func limitHeaders(cfg pluginConfig, nativeModel string) http.Header {
 		if reset, ok := b.resetAt(); ok {
 			h.Set(prefix+"-Reset", reset.UTC().Format(time.RFC3339))
 		}
+		if !b.Disabled {
+			if label := antigravityQuotaWindowLabel(b.Window, b.Name); label != "" {
+				quotaPrefix := "X-Antigravity-Quota-" + label + "-"
+				if b.RemainingFraction != nil {
+					h.Set(quotaPrefix+"Remaining-Fraction", strconv.FormatFloat(*b.RemainingFraction, 'f', -1, 64))
+				}
+				if reset, ok := b.resetAt(); ok {
+					h.Set(quotaPrefix+"Reset", strconv.FormatInt(reset.Unix(), 10))
+				}
+			}
+		}
 	}
 	return h
+}
+
+func antigravityQuotaWindowLabel(window, displayName string) string {
+	switch strings.ToLower(strings.TrimSpace(window)) {
+	case "5h", "five-hour", "five_hour":
+		return "5h"
+	case "1d", "daily", "day":
+		return "1d"
+	case "7d", "weekly", "week":
+		return "7d"
+	}
+	name := strings.ToLower(displayName)
+	switch {
+	case strings.Contains(name, "five hour"), strings.Contains(name, "5 hour"), strings.Contains(name, "5-hour"):
+		return "5h"
+	case strings.Contains(name, "daily"):
+		return "1d"
+	case strings.Contains(name, "weekly"):
+		return "7d"
+	}
+	return ""
 }
 
 func formatPercent(fraction float64) string {
