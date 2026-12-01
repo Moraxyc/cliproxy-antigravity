@@ -214,3 +214,20 @@ func TestBuildChatPromptSplitForToolCallFormat(t *testing.T) {
 		t.Fatalf("json system prompt unexpected: err=%v\n%s", err, sysJSON)
 	}
 }
+
+func TestToolCallFormatJSONIgnoresTagBlocks(t *testing.T) {
+	declared, schemas, _ := testCodemodeAndSearchSchemas()
+	sample := "<tool_call name=\"codemode\">\n<arg name=\"code\">return 1;</arg>\n</tool_call>"
+	if calls, ok := ExtractToolCallsForFormat(sample, true, declared, schemas, config.ToolCallFormatJSON); ok || len(calls) > 0 {
+		t.Fatalf("json format must not parse <tool_call> tags, got %+v", calls)
+	}
+	f := NewToolStreamFilterForFormat(true, config.ToolCallFormatJSON)
+	var streamed strings.Builder
+	for i := 0; i < len(sample); i++ {
+		streamed.WriteString(f.Feed(sample[i : i+1]))
+	}
+	streamed.WriteString(f.Tail())
+	if streamed.String() != sample {
+		t.Fatalf("json stream filter altered literal <tool_call> text: got %q, want %q", streamed.String(), sample)
+	}
+}

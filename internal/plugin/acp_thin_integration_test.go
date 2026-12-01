@@ -1,0 +1,382 @@
+package plugin
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+const fakeACPAgyThinMatrix = `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+echo "$$" >> "$ACP_PID_LOG"
+session_n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    session/new)
+      session_n=$((session_n + 1))
+      printf '%s\n' "$line" >> "$ACP_NEW_LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]}],"models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh","name":"Gemini 4 Hydrogen (XHigh)"}]}}}\n' "$id" "$session_n"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/resume)
+      printf '%s\n' "$line" >> "$ACP_RESUME_LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"HIDDEN_THOUGHT"}}}}\n' "$sid"
+      if [ -f "$ACP_EMIT_TAG_TEXT" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<tool_call name=\\"tool_01\\"><arg name=\\"x\\">1</arg></tool_call>"}}}}\n' "$sid"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply (%s)"}}}}\n' "$sid" "$sid"
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":6,"thoughtTokens":3}}}\n' "$id"
+      ;;
+    session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+
+func setupFakeACPThinMatrix(t *testing.T, mode string) (config.Config, string, string, string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte(fakeACPAgyThinMatrix), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidLog := filepath.Join(dir, "pids.log")
+	newLog := filepath.Join(dir, "new.log")
+	promptLog := filepath.Join(dir, "prompt.log")
+	resumeLog := filepath.Join(dir, "resume.log")
+	t.Setenv("ACP_PID_LOG", pidLog)
+	t.Setenv("ACP_NEW_LOG", newLog)
+	t.Setenv("ACP_PROMPT_LOG", promptLog)
+	t.Setenv("ACP_RESUME_LOG", resumeLog)
+	t.Setenv("ACP_EMIT_TAG_TEXT", filepath.Join(dir, "emit_tag.flag"))
+
+	useTempModelCache(t)
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.Mode = mode
+	cfg.Workdir = dir
+	acp.ResetSessionIndexForTest(t.TempDir())
+	acp.ResetQuiesceForTest()
+	SetConfig(cfg)
+	t.Cleanup(func() {
+		acp.CloseAll()
+		acp.DropAllConvs()
+		acp.ResetQuiesceForTest()
+		SetConfig(config.Default())
+	})
+	return cfg, pidLog, newLog, promptLog, resumeLog
+}
+
+func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
+	for _, mode := range []string{config.ModeACP, config.ModeACPThin} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, _, newLog, promptLog, resumeLog := setupFakeACPThinMatrix(t, mode)
+			// Configure fat-only options to prove acp-thin ignores all of them.
+			cfg.DisableSystemPromptAppend = false
+			cfg.ToolCallFormat = config.ToolCallFormatTag
+			cfg.SensitiveWords = []string{"SECRET_MARKER"}
+			cfg.MaxPromptBytes = 1000
+			cfg.MaxPromptAction = config.PromptActionStage
+			SetConfig(cfg)
+
+			acctHome := t.TempDir()
+			signInAccount(t, acctHome, "thin@example.com")
+			authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
+
+			tools := make([]any, 25)
+			for i := range tools {
+				tools[i] = map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name": fmt.Sprintf("tool_%02d", i+1),
+						"parameters": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"x": map[string]any{"type": "string"}},
+						},
+					},
+				}
+			}
+			payload1, _ := json.Marshal(map[string]any{
+				"model": "agy/gemini-4-hydrogen",
+				"tools": tools,
+				"messages": []any{
+					map[string]any{"role": "system", "content": "SECRET_MARKER " + strings.Repeat("s", 1200)},
+					map[string]any{"role": "user", "content": "hello thin"},
+				},
+			})
+
+			// 1. Non-stream: checks agy_mode, no systemPrompt.append, no sanitization, no staging, no 20-tool cap, no reasoning_content.
+			resp, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+				Model:        "agy/gemini-4-hydrogen",
+				AuthMetadata: authMeta,
+				Payload:      payload1,
+			})
+			if err != nil {
+				t.Fatalf("non-stream failed: %v", err)
+			}
+			if resp.Metadata["agy_mode"] != config.ModeACPThin {
+				t.Fatalf("agy_mode = %v, want %q", resp.Metadata["agy_mode"], config.ModeACPThin)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(resp.Payload, &body); err != nil {
+				t.Fatal(err)
+			}
+			msg := body["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+			if _, hasThought := msg["reasoning_content"]; hasThought {
+				t.Fatalf("acp-thin must not emit reasoning_content: %s", resp.Payload)
+			}
+			reply1, _ := msg["content"].(string)
+
+			newRaw, _ := os.ReadFile(newLog)
+			if strings.Contains(string(newRaw), "systemPrompt") {
+				t.Fatalf("acp-thin must not send _meta.antigravity.systemPrompt.append: %s", string(newRaw))
+			}
+			promptRaw, _ := os.ReadFile(promptLog)
+			for _, want := range []string{"SECRET_MARKER", "tool_25", "```tool_calls"} {
+				if !strings.Contains(string(promptRaw), want) {
+					t.Fatalf("acp-thin prompt missing %q", want)
+				}
+			}
+			if strings.Contains(string(promptRaw), "READ THIS FIRST") || strings.Contains(string(promptRaw), "<tool_call name=") {
+				t.Fatalf("acp-thin prompt unexpectedly staged or used tag protocol")
+			}
+			if acp.HasAffinity() {
+				t.Fatal("acp-thin must not record affinity")
+			}
+
+			// 2. Restart simulation: acp-thin must NOT call session/resume (no disk session index).
+			acp.CloseAll()
+			acp.DropAllConvs()
+			acp.ReloadSessionIndexForTest()
+			payload2, _ := json.Marshal(map[string]any{
+				"model": "agy/gemini-4-hydrogen",
+				"tools": tools,
+				"messages": []any{
+					map[string]any{"role": "system", "content": "SECRET_MARKER " + strings.Repeat("s", 1200)},
+					map[string]any{"role": "user", "content": "hello thin"},
+					map[string]any{"role": "assistant", "content": reply1},
+					map[string]any{"role": "user", "content": "after restart"},
+				},
+			})
+			if hdrs := ConversationRoutingHeaders(payload2); len(hdrs) != 0 {
+				t.Fatalf("acp-thin must not emit affinity routing headers, got %v", hdrs)
+			}
+			if _, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+				Model:        "agy/gemini-4-hydrogen",
+				AuthMetadata: authMeta,
+				Payload:      payload2,
+			}); err != nil {
+				t.Fatalf("turn 2 failed: %v", err)
+			}
+			if resumeRaw, _ := os.ReadFile(resumeLog); len(strings.TrimSpace(string(resumeRaw))) != 0 {
+				t.Fatalf("acp-thin must not call session/resume, got: %s", string(resumeRaw))
+			}
+
+			// 3. Literal <tool_call> text in acp-thin must NOT trigger tool_calls (non-stream & stream) and stream must not emit reasoning_content.
+			if err := os.WriteFile(filepath.Join(cfg.Workdir, "emit_tag.flag"), []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			respTag, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+				Model:        "agy/gemini-4-hydrogen",
+				AuthMetadata: authMeta,
+				Payload:      payload1,
+			})
+			if err != nil {
+				t.Fatalf("non-stream tag text failed: %v", err)
+			}
+			var bodyTag map[string]any
+			_ = json.Unmarshal(respTag.Payload, &bodyTag)
+			choiceTag := bodyTag["choices"].([]any)[0].(map[string]any)
+			if choiceTag["finish_reason"] != "stop" {
+				t.Fatalf("acp-thin parsed <tool_call> as tool call in non-stream: %s", respTag.Payload)
+			}
+
+			var chunks []string
+			var closeErr error
+			origEmit, origClose := openai.StreamEmitChunk, openai.StreamClose
+			openai.StreamEmitChunk = func(_ string, data []byte) error {
+				chunks = append(chunks, string(data))
+				return nil
+			}
+			openai.StreamClose = func(_ string, err error) { closeErr = err }
+			t.Cleanup(func() {
+				openai.StreamEmitChunk = origEmit
+				openai.StreamClose = origClose
+			})
+
+			streamReq := pluginabi.ExecutorRequest{
+				StreamID:     "thin-s1",
+				Model:        "agy/gemini-4-hydrogen",
+				AuthMetadata: authMeta,
+				Metadata:     map[string]any{"request_path": "/v1/chat/completions"},
+				Payload:      payload1,
+			}
+			opts, _ := ResolveExecutionOptionsForRequest(streamReq, cfg)
+			acp.ExecuteStream(streamReq, cfg, opts)
+			if closeErr != nil {
+				t.Fatalf("stream failed: %v", closeErr)
+			}
+			var streamed strings.Builder
+			for _, raw := range chunks {
+				var c map[string]any
+				if json.Unmarshal([]byte(raw), &c) != nil {
+					continue
+				}
+				choices, _ := c["choices"].([]any)
+				if len(choices) == 0 {
+					continue
+				}
+				choice := choices[0].(map[string]any)
+				delta, _ := choice["delta"].(map[string]any)
+				if _, hasThought := delta["reasoning_content"]; hasThought {
+					t.Fatalf("acp-thin stream emitted reasoning_content: %s", raw)
+				}
+				if _, hasTC := delta["tool_calls"]; hasTC {
+					t.Fatalf("acp-thin stream parsed <tool_call> as tool_calls: %s", raw)
+				}
+				if text, _ := delta["content"].(string); text != "" {
+					streamed.WriteString(text)
+				}
+			}
+			if !strings.Contains(streamed.String(), "<tool_call name=") {
+				t.Fatalf("acp-thin stream dropped literal <tool_call> text, got %q", streamed.String())
+			}
+		})
+	}
+}
+
+func TestACPHotReloadThinFatKeepsResidentAndIsolatesSessions(t *testing.T) {
+	cfg, pidLog, newLog, _, _ := setupFakeACPThinMatrix(t, config.ModeACPFat)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "reload@example.com")
+	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
+
+	// Turn 1 under acp-fat.
+	resp1, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: authMeta,
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("fat turn 1 failed: %v", err)
+	}
+	if resp1.Metadata["agy_mode"] != config.ModeACPFat {
+		t.Fatalf("turn 1 agy_mode = %v, want %q", resp1.Metadata["agy_mode"], config.ModeACPFat)
+	}
+	var b1 map[string]any
+	_ = json.Unmarshal(resp1.Payload, &b1)
+	reply1 := b1["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"].(string)
+
+	// Hot-reload to acp-thin: resident PID must be reused, but fat session must NOT be reused.
+	thinCfg := cfg
+	thinCfg.Mode = config.ModeACPThin
+	SetConfig(thinCfg)
+
+	resp2, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: authMeta,
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[` +
+			`{"role":"system","content":"SYS"},` +
+			`{"role":"user","content":"hi"},` +
+			`{"role":"assistant","content":"` + reply1 + `"},` +
+			`{"role":"user","content":"follow up"}` +
+			`]}`),
+	})
+	if err != nil {
+		t.Fatalf("thin turn 2 failed: %v", err)
+	}
+	if resp2.Metadata["agy_mode"] != config.ModeACPThin {
+		t.Fatalf("turn 2 agy_mode = %v, want %q", resp2.Metadata["agy_mode"], config.ModeACPThin)
+	}
+	var b2 map[string]any
+	_ = json.Unmarshal(resp2.Payload, &b2)
+	reply2 := b2["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"].(string)
+	if reply2 == reply1 {
+		t.Fatalf("thin turn 2 reused fat session %q instead of opening a fresh thin session", reply1)
+	}
+
+	pidsRaw, _ := os.ReadFile(pidLog)
+	if pids := strings.Fields(string(pidsRaw)); len(pids) != 1 {
+		t.Fatalf("expected 1 resident process across acp-fat -> acp-thin reload, got %d (%v)", len(pids), pids)
+	}
+	newLines := strings.Split(strings.TrimSpace(string(mustReadFile(t, newLog))), "\n")
+	lastNew := newLines[len(newLines)-1]
+	if strings.Contains(lastNew, "systemPrompt") {
+		t.Fatalf("thin session/new after reload unexpectedly included systemPrompt: %s", lastNew)
+	}
+}
+
+func TestPrintModeToolFormatAndCapUnchanged(t *testing.T) {
+	tools := make([]any, 25)
+	for i := range tools {
+		tools[i] = map[string]any{"type": "function", "function": map[string]any{"name": fmt.Sprintf("tool_%02d", i+1)}}
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "agy/default",
+		"tools":    tools,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	req := pluginabi.ExecutorRequest{Model: "agy/default", Payload: payload}
+
+	SetConfig(config.Default())
+	t.Cleanup(func() { SetConfig(config.Default()) })
+	runTag, err := PrepareAgyExecutionWithOptions(req, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(runTag.prompt, "<tool_call name=") || strings.Contains(runTag.prompt, "tool_21") {
+		t.Fatalf("print default should keep tag protocol and 20-tool cap")
+	}
+
+	jsonCfg := config.Default()
+	jsonCfg.ToolCallFormat = config.ToolCallFormatJSON
+	SetConfig(jsonCfg)
+	runJSON, err := PrepareAgyExecutionWithOptions(req, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(runJSON.prompt, "```tool_calls") || strings.Contains(runJSON.prompt, "<tool_call name=") {
+		t.Fatalf("print explicit json format should emit JSON tool instructions")
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
