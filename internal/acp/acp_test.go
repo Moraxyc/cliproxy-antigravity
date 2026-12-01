@@ -107,7 +107,7 @@ func setupFakeACP(t *testing.T) (config.Config, string, string, string) {
 
 	cfg := config.Default()
 	cfg.BinaryPath = bin
-	cfg.Mode = config.ModeACP
+	cfg.Mode = config.ModeACPFat
 	cfg.Workdir = dir
 	ResetSessionIndexForTest(t.TempDir())
 	ResetQuiesceForTest()
@@ -403,7 +403,7 @@ func TestACPWriteCancellationAndTempShutdown(t *testing.T) {
 }
 
 func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
-	config.Set(config.Config{BinaryPath: "agy", Mode: config.ModeACP, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionError})
+	config.Set(config.Config{BinaryPath: "agy", Mode: config.ModeACPFat, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionError})
 	t.Cleanup(func() {
 		DropAllConvs()
 		config.Set(config.Default())
@@ -466,7 +466,7 @@ func TestConvKeyIgnoresMagicContextTags(t *testing.T) {
 }
 
 func TestACPStageWithoutWorkdirReturns413(t *testing.T) {
-	cfg := config.Config{BinaryPath: "agy", Mode: config.ModeACP, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionStage}
+	cfg := config.Config{BinaryPath: "agy", Mode: config.ModeACPFat, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionStage}
 	req := pluginabi.ExecutorRequest{
 		Model:   "agy/gemini-4-hydrogen",
 		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + strings.Repeat("x", 30000) + `"}]}`),

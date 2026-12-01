@@ -1,0 +1,190 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+var (
+	ErrClientGone   = errors.New("client stream closed")
+	ErrResumeFailed = errors.New("agy acp could not resume saved session")
+)
+
+// acpModelChoice maps the plugin's model and effort to an ACP model ID, preferring the effort
+// variant (e.g. gemini-4-hydrogen-xhigh) and falling back to the bare model.
+func acpModelChoice(opts agy.Options, models acpModelSet) string {
+	native := strings.TrimSpace(opts.NativeModel)
+	if native == "" {
+		return ""
+	}
+	effort := strings.TrimSpace(opts.ReasoningEffort)
+	if effort != "" && agy.ExtractEffortSuffix(native) == "" {
+		candidates := []string{native + "-" + effort}
+		switch effort {
+		case "xhigh":
+			candidates = append(candidates, native+"-x-high", native+"-extra-high")
+		case "medium":
+			candidates = append(candidates, native+"-med")
+		}
+		for _, candidate := range candidates {
+			if models.has(candidate) {
+				return candidate
+			}
+		}
+	}
+	return native
+}
+
+func acpUsageToAgy(raw json.RawMessage) agy.Usage {
+	var u struct {
+		InputTokens      int `json:"inputTokens"`
+		OutputTokens     int `json:"outputTokens"`
+		CachedReadTokens int `json:"cachedReadTokens"`
+		ThoughtTokens    int `json:"thoughtTokens"`
+		TotalTokens      int `json:"totalTokens"`
+	}
+	_ = json.Unmarshal(raw, &u)
+	// ACP inputTokens excludes cache reads; OpenAI prompt_tokens counts them (cached_tokens is a subset).
+	input := u.InputTokens + u.CachedReadTokens
+	return agy.Usage{
+		InputTokens:     input,
+		OutputTokens:    u.OutputTokens,
+		ThinkingTokens:  u.ThoughtTokens,
+		CacheReadTokens: u.CachedReadTokens,
+		TotalTokens:     input + u.OutputTokens,
+	}
+}
+
+func sessionGone(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "session") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "no such"))
+}
+
+func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts agy.Options, models acpModelSet, canChoose bool) (error, bool) {
+	model := acpModelChoice(opts, models)
+	if !canChoose || model == "" {
+		return nil, false
+	}
+	if _, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model}); err != nil {
+		c.closeSession(sessionID)
+		var rpcErr *acpRPCError
+		if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) {
+			return pluginabi.NewError(pluginabi.ErrorCodeModelNotFound, "Antigravity model not available: "+model+" ("+rpcErr.Message+")", http.StatusNotFound), false
+		}
+		return c.wrapErr(err), !c.alive()
+	}
+	return nil, false
+}
+
+// runTurn sends one prompt on an open session and streams its reply (and optionally thought chunks).
+func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []media.PromptBlock, onDelta, onThought func(string) error, captureThought bool) (agy.Result, error, bool) {
+	done := make(chan acpPromptOutcome, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- acpPromptOutcome{err: fmt.Errorf("acp prompt panic: %v", r)}
+			}
+		}()
+		raw, err := c.call(ctx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks})
+		done <- acpPromptOutcome{raw: raw, err: err}
+	}()
+
+	var text strings.Builder
+	var thinking strings.Builder
+	cancelTurn := func() {
+		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+	}
+	handle := func(items []acpUpdate) error {
+		for _, u := range items {
+			if u.Text == "" {
+				continue
+			}
+			switch u.Kind {
+			case "agent_thought_chunk":
+				if !captureThought {
+					continue
+				}
+				thinking.WriteString(u.Text)
+				if onThought != nil {
+					if err := onThought(u.Text); err != nil {
+						return err
+					}
+				}
+			case "agent_message_chunk":
+				text.WriteString(u.Text)
+				if onDelta != nil {
+					if err := onDelta(u.Text); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	for {
+		select {
+		case <-sink.notify:
+			if err := handle(sink.drain()); err != nil {
+				cancelTurn()
+				waitPrompt(done)
+				return agy.Result{}, ErrClientGone, false
+			}
+		case out := <-done:
+			if err := handle(sink.drain()); err != nil {
+				return agy.Result{}, ErrClientGone, false
+			}
+			if out.err != nil {
+				if ctx.Err() != nil {
+					cancelTurn()
+					return agy.Result{}, agy.ClassifyError(context.DeadlineExceeded, ""), false
+				}
+				return agy.Result{}, c.wrapErr(out.err), !c.alive()
+			}
+			var res struct {
+				StopReason string          `json:"stopReason"`
+				Usage      json.RawMessage `json:"usage"`
+			}
+			_ = json.Unmarshal(out.raw, &res)
+			if res.StopReason == "cancelled" {
+				return agy.Result{}, pluginabi.NewRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
+			}
+			if res.StopReason == "refusal" {
+				return agy.Result{}, pluginabi.NewError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+			}
+			return agy.Result{
+				ConversationID: sessionID,
+				Status:         "SUCCESS",
+				Response:       text.String(),
+				Thinking:       thinking.String(),
+				Usage:          acpUsageToAgy(res.Usage),
+			}, nil, false
+		case <-ctx.Done():
+			cancelTurn()
+			waitPrompt(done)
+			return agy.Result{}, agy.ClassifyError(context.DeadlineExceeded, ""), false
+		}
+	}
+}
+
+type acpPromptOutcome struct {
+	raw json.RawMessage
+	err error
+}
+
+// waitPrompt lets a cancelled turn settle so the session can be closed cleanly.
+func waitPrompt(done <-chan acpPromptOutcome) {
+	select {
+	case <-done:
+	case <-time.After(acpCancelGrace):
+	}
+}

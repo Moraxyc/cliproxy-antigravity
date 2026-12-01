@@ -242,6 +242,7 @@ func TestReconcileAccountsRetiresDisabledAndLastAccount(t *testing.T) {
 
 func TestACPOversizedPromptsAreStaged(t *testing.T) {
 	cfg, _, _, promptLog := setupFakeACP(t)
+	cfg.Mode = config.ModeACPFat
 	cfg.MaxPromptBytes = 4000
 	SetConfig(cfg)
 	acctHome := t.TempDir()
@@ -267,7 +268,9 @@ func TestACPOversizedPromptsAreStaged(t *testing.T) {
 }
 
 func TestACPResumesSavedSessionAfterRestart(t *testing.T) {
-	_, pidLog, _, promptLog := setupFakeACP(t)
+	cfg, pidLog, _, promptLog := setupFakeACP(t)
+	cfg.Mode = config.ModeACPFat
+	SetConfig(cfg)
 	acctHome := t.TempDir()
 	signInAccount(t, acctHome, "resume@example.com")
 	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
@@ -289,7 +292,9 @@ func TestACPResumesSavedSessionAfterRestart(t *testing.T) {
 }
 
 func TestACPFailedResumeReplaysInFull(t *testing.T) {
-	_, pidLog, _, promptLog := setupFakeACP(t)
+	cfg, pidLog, _, promptLog := setupFakeACP(t)
+	cfg.Mode = config.ModeACPFat
+	SetConfig(cfg)
 	acctHome := t.TempDir()
 	signInAccount(t, acctHome, "replay@example.com")
 	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
@@ -297,7 +302,7 @@ func TestACPFailedResumeReplaysInFull(t *testing.T) {
 	reply := acpTestTurn(t, authMeta, `[{"role":"user","content":"hello"}]`)
 	acp.CloseAll()
 	acp.DropAllConvs()
-	cfg := config.Current()
+	cfg = config.Current()
 	cfg.AccountHome = acctHome
 	key := acp.ConvKey(
 		acp.ConvScope(cfg, agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high"}),

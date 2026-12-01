@@ -105,7 +105,7 @@ func TestACPStagedPromptSanitizesControlBytesAndMatchesSize(t *testing.T) {
 
 	ResetSessionIndexForTest(t.TempDir())
 	t.Cleanup(func() { ResetSessionIndexForTest("") })
-	followCfg := config.Config{BinaryPath: "agy", Mode: config.ModeACP, Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: config.PromptActionStage}
+	followCfg := config.Config{BinaryPath: "agy", Mode: config.ModeACPFat, Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: config.PromptActionStage}
 	opts := agy.Options{NativeModel: "gemini-4-hydrogen"}
 	prior := []openai.Message{
 		{Role: "user", Content: json.RawMessage(`"hi"`)},
