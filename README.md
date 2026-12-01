@@ -31,7 +31,7 @@ Google Antigravity
 
 ## Status
 
-**v0.1** features:
+**v0.7.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
 - `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`)
@@ -63,7 +63,7 @@ Requests are served through an enabled `agy` auth file in CLIProxyAPI's `auth-di
 - Precompiled binary release assets are provided for all tier-1 supported operating systems:
   - **Linux**: `linux_amd64.zip`, `linux_arm64.zip` (`.so`)
   - **macOS / Darwin**: `darwin_arm64.zip`, `darwin_amd64.zip` (`.dylib`)
-  - **Windows**: `windows_amd64.zip` (`.dll`)
+  - **Windows**: `windows_amd64.zip`, `windows_arm64.zip` (`.dll`)
 
 See [SECURITY.md](SECURITY.md) for full details on process lifecycle management, process group isolation, and execution sandboxing.
 
@@ -85,25 +85,28 @@ Place `cliproxy-antigravity.so` (Linux) or `cliproxy-antigravity.dylib` (macOS) 
 
 ### Build from Source
 
+#### Nix
+
+Use `packages.<system>.cliproxy-antigravity` or `overlays.default` (`pkgs.cliproxy-antigravity`), or build locally:
+
+```bash
+nix build
+```
+
+The shared library is installed at `result/lib/cliproxyapi/plugins/<os>/<arch>/cliproxy-antigravity.<ext>`.
+
 #### Linux
 
 ```bash
 CGO_ENABLED=1 go test ./...
-CGO_ENABLED=1 go build -buildmode=c-shared -o cliproxy-antigravity.so .
+CGO_ENABLED=1 go build -buildmode=c-shared -o cliproxy-antigravity.so ./cmd/plugin
 ```
 
 #### macOS
 
 ```bash
 CGO_ENABLED=1 go test ./...
-CGO_ENABLED=1 go build -buildmode=c-shared -o cliproxy-antigravity.dylib .
-```
-
-You can also run:
-
-```bash
-make test
-make build
+CGO_ENABLED=1 go build -buildmode=c-shared -o cliproxy-antigravity.dylib ./cmd/plugin
 ```
 
 ### Configuration
@@ -420,13 +423,23 @@ Google's public Antigravity CLI documentation describes headless mode as the pro
 
 ## Development
 
+With Nix (runs formatting check, `go vet`, unit tests with `-race`, ABI smoke test, frontend accounts-page tests, and portable cross-builds):
+
 ```bash
-gofmt -w *.go scripts/*.go
-CGO_ENABLED=1 go test -v ./...
-make smoke
+nix flake check
+nix fmt
 ```
 
-No third-party Go dependencies are required for the plugin itself.
+Without Nix:
+
+```bash
+gofmt -w cmd internal scripts
+CGO_ENABLED=1 go vet ./...
+CGO_ENABLED=1 go test -race -v ./...
+CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/cliproxy-antigravity.so ./cmd/plugin
+python3 scripts/abi_smoke.py /tmp/cliproxy-antigravity.so
+node --test scripts/accounts_page_test.mjs
+```
 
 ## Contributing
 

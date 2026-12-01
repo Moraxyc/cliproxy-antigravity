@@ -19,13 +19,22 @@ Requirements:
 - a working C toolchain for `c-shared` builds
 - Python 3 for the ABI smoke test
 
-Run:
+Run with Nix:
 
 ```bash
-gofmt -w *.go
-go test ./...
-CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/cliproxy-antigravity.so .
+nix flake check
+nix fmt
+```
+
+Or directly with Go, Python 3, and Node.js:
+
+```bash
+gofmt -w cmd internal scripts
+CGO_ENABLED=1 go vet ./...
+CGO_ENABLED=1 go test -race ./...
+CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/cliproxy-antigravity.so ./cmd/plugin
 python3 scripts/abi_smoke.py /tmp/cliproxy-antigravity.so
+node --test scripts/accounts_page_test.mjs
 ```
 
 Tests must not require a real Antigravity account. Keep unit and ABI tests deterministic and offline.
