@@ -179,7 +179,14 @@ func (p *acpPlan) release() {
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
-	return cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	scope := cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	if cfg.DisableSystemPromptAppend {
+		scope += "\x00sys=inline"
+	}
+	if sk := cfg.sensitiveConfigKey(); sk != "" {
+		scope += "\x00sens=" + sk
+	}
+	return scope
 }
 
 func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPlan, error) {
@@ -198,6 +205,9 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	preferSplit := func() bool {
+		if cfg.DisableSystemPromptAppend {
+			return false
+		}
 		if c := livePooledACP(cfg); c != nil {
 			return c.supportsSystemPromptAppend
 		}

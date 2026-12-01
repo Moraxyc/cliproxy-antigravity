@@ -16,7 +16,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("HOME", home)
 	os.Setenv("USERPROFILE", home)
 	if runtime.GOOS != "windows" {
-		os.Setenv("PATH", home+":/usr/bin:/bin")
+		os.Setenv("PATH", home+":"+os.Getenv("PATH"))
 	}
 	binarySearchDirectories = func() []string { return nil }
 	if found := resolveBinaryPath("agy"); isExecutableFile(found) {

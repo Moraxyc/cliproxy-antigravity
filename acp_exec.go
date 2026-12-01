@@ -197,6 +197,9 @@ func buildACPBlocksFor(chatReq chatCompletionRequest, opts agyOptions, cfg plugi
 	var prompt string
 	if splitSystem {
 		systemPrompt, prompt, err = buildChatPromptSplit(chatReq, cfg.Workdir, &attachments)
+		if err == nil && systemPrompt != "" {
+			systemPrompt = cfg.sanitizeSystemPrompt(systemPrompt)
+		}
 	} else {
 		prompt, err = buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
 	}

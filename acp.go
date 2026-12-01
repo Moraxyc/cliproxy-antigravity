@@ -1021,7 +1021,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *ac
 			}
 		} else {
 			var systemPrompt string
-			if blocks, systemPrompt, err = plan.ensureFullFor(c.supportsSystemPromptAppend); err != nil {
+			if blocks, systemPrompt, err = plan.ensureFullFor(!cfg.DisableSystemPromptAppend && c.supportsSystemPromptAppend); err != nil {
 				return agyResult{}, nil, err, false
 			}
 			if info, err = c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir), systemPrompt); err != nil {
