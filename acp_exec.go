@@ -195,13 +195,14 @@ func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginCo
 func buildACPBlocksFor(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig, splitSystem bool) (blocks []acpPromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
 	var attachments []acpPromptBlock
 	var prompt string
+	toolFormat := effectiveToolCallFormat(cfg)
 	if splitSystem {
-		systemPrompt, prompt, err = buildChatPromptSplit(chatReq, cfg.Workdir, &attachments)
+		systemPrompt, prompt, err = buildChatPromptSplitFor(chatReq, cfg.Workdir, &attachments, toolFormat)
 		if err == nil && systemPrompt != "" {
 			systemPrompt = cfg.sanitizeSystemPrompt(systemPrompt)
 		}
 	} else {
-		prompt, err = buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+		prompt, err = buildChatPromptWithAttachmentsFor(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, toolFormat)
 	}
 	if err != nil {
 		return nil, "", nil, "", err
@@ -218,9 +219,9 @@ func buildACPBlocksFor(chatReq chatCompletionRequest, opts agyOptions, cfg plugi
 			return nil, "", nil, "", err
 		}
 		if splitSystem {
-			text = fileHandoffPromptSystemSplit(stagedPath, len(staged), len(chatReq.Tools) > 0)
+			text = fileHandoffPromptSystemSplitFor(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		} else {
-			text = fileHandoffPromptFor(stagedPath, len(staged), len(chatReq.Tools) > 0)
+			text = fileHandoffPromptForFormat(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		}
 	}
 	blocks = []acpPromptBlock{{"type": "text", "text": text}}
@@ -386,7 +387,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 		return agyResult{}, acpErr
 	}
 	declared := declaredToolNames(req.Payload)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
+	toolCalls, isToolCall := extractToolCallsWithSchemas(result.Response, len(declared) > 0, declared, declaredToolSchemas(req.Payload))
 	toolCalls = normalizeToolCalls(toolCalls, declared)
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
 	return result, nil
@@ -463,7 +464,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 	declared := declaredToolNames(req.Payload)
-	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
+	toolCalls, isToolCall := extractToolCallsWithSchemas(fullResponse, opts.HasTools, declared, declaredToolSchemas(req.Payload))
 	toolCalls = normalizeToolCalls(toolCalls, declared)
 	isToolCall = isToolCall && opts.HasTools
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {

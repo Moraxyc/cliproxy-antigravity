@@ -687,12 +687,16 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
 	withoutTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false)
-	if strings.Contains(withoutTools, "tool_calls") {
-		t.Fatalf("did not expect tool_calls instructions when hasTools=false: %s", withoutTools)
+	if strings.Contains(withoutTools, "tool_call") {
+		t.Fatalf("did not expect tool_call instructions when hasTools=false: %s", withoutTools)
 	}
 	withTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true)
-	if !strings.Contains(withTools, "tool_calls") {
-		t.Fatalf("expected tool_calls instructions when hasTools=true: %s", withTools)
+	if !strings.Contains(withTools, "<tool_call>") {
+		t.Fatalf("expected <tool_call> instructions when hasTools=true: %s", withTools)
+	}
+	withJSONTools := fileHandoffPromptForFormat("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, toolCallFormatJSON)
+	if !strings.Contains(withJSONTools, "tool_calls") {
+		t.Fatalf("expected tool_calls instructions in json mode: %s", withJSONTools)
 	}
 }
 

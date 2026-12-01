@@ -1426,7 +1426,8 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 	}
-	prompt, err := buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	toolFormat := effectiveToolCallFormat(cfg)
+	prompt, err := buildChatPromptWithAttachmentsFor(chatReq, nativeID, cfg.Workdir, false, nil, toolFormat)
 	if err != nil {
 		return agyExecution{}, err
 	}
@@ -1436,7 +1437,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
 			return agyExecution{}, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := buildChatPromptFor(chatReq, nativeID, cfg.Workdir, true)
+		staged, buildErr := buildChatPromptWithAttachmentsFor(chatReq, nativeID, cfg.Workdir, true, nil, toolFormat)
 		if buildErr != nil {
 			return agyExecution{}, buildErr
 		}
@@ -1446,7 +1447,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = fileHandoffPromptFor(path, len(staged), len(chatReq.Tools) > 0)
+		run.prompt = fileHandoffPromptForFormat(path, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		run.stagedBytes = len(staged)
 		run.cleanup = func() { removeStagedPrompt(path) }
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {
@@ -1475,7 +1476,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+		payload, err := makeChatCompletionFor(req.Model, req.Payload, result)
 		if err != nil {
 			return executorResponse{}, err
 		}
@@ -1512,7 +1513,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
 
-	payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+	payload, err := makeChatCompletionFor(req.Model, req.Payload, result)
 	if err != nil {
 		var pe *pluginError
 		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -1690,8 +1691,9 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		fullResponse = filter.text()
 	}
 
-	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
-	toolCalls = normalizeToolCalls(toolCalls, declaredToolNames(req.Payload))
+	declared := declaredToolNames(req.Payload)
+	toolCalls, isToolCall := extractToolCallsWithSchemas(fullResponse, opts.HasTools, declared, declaredToolSchemas(req.Payload))
+	toolCalls = normalizeToolCalls(toolCalls, declared)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
@@ -1798,6 +1800,9 @@ func toolCallPrefixState(text string) toolPrefixState {
 	if trimmed[0] == '[' || trimmed[0] == '{' {
 		return toolPrefixMatch
 	}
+	if trimmed[0] == '<' {
+		return tagToolPrefixState(trimmed)
+	}
 	if trimmed[0] != '`' && trimmed[0] != '~' {
 		return toolPrefixNone
 	}
@@ -1815,7 +1820,13 @@ func toolCallPrefixState(text string) toolPrefixState {
 	rest := trimmed[n:]
 	nl := strings.IndexByte(rest, '\n')
 	if nl < 0 {
-		return fenceTagPrefixState(rest)
+		if st := fenceTagPrefixState(rest); st != toolPrefixNone {
+			return st
+		}
+		if xmlFenceTagPrefixState(rest) != toolPrefixNone {
+			return toolPrefixPending
+		}
+		return toolPrefixNone
 	}
 	header := rest[:nl]
 	if strings.TrimSpace(header) == "" {
@@ -1826,10 +1837,20 @@ func toolCallPrefixState(text string) toolPrefixState {
 		if inner[0] == '[' || inner[0] == '{' {
 			return toolPrefixMatch
 		}
+		if inner[0] == '<' {
+			return tagToolPrefixState(inner)
+		}
 		if inner[0] == '`' || inner[0] == '~' {
 			return toolCallPrefixState(inner)
 		}
 		return toolPrefixNone
+	}
+	if xmlFenceTagPrefixState(header) == toolPrefixMatch {
+		inner := strings.TrimLeftFunc(rest[nl+1:], unicode.IsSpace)
+		if inner == "" {
+			return toolPrefixPending
+		}
+		return tagToolPrefixState(inner)
 	}
 	return fenceTagPrefixState(header)
 }
@@ -2060,6 +2081,16 @@ func (f *toolStreamFilter) scanSafeEnd(full string, pos int) int {
 		}
 		if p == len(full) {
 			return pos
+		}
+		if full[p] == '<' {
+			switch tagToolPrefixState(full[p:]) {
+			case toolPrefixPending:
+				return pos
+			case toolPrefixMatch:
+				f.suppressRest = true
+				return pos
+			case toolPrefixNone:
+			}
 		}
 		if full[p] != '`' && full[p] != '~' {
 			if nl < 0 {

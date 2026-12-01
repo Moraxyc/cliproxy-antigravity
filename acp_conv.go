@@ -186,6 +186,7 @@ func convScope(cfg pluginConfig, opts agyOptions) string {
 	if sk := cfg.sensitiveConfigKey(); sk != "" {
 		scope += "\x00sens=" + sk
 	}
+	scope += "\x00tools=" + effectiveToolCallFormat(cfg)
 	return scope
 }
 
@@ -238,13 +239,14 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		var attachments []acpPromptBlock
 		following := chatReq.Messages[last+1:]
 		hasTools := len(chatReq.Tools) > 0
-		text, err := buildFollowUpPrompt(following, hasTools, cfg.Workdir, &attachments)
+		toolFormat := effectiveToolCallFormat(cfg)
+		text, err := buildFollowUpPromptFor(following, hasTools, cfg.Workdir, &attachments, toolFormat)
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
 			staged := sanitizeStagedPrompt(text)
 			var path string
 			if path, err = stageACPPrompt(cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
-				text = followUpHandoffPrompt(path, len(staged), hasTools)
+				text = followUpHandoffPromptFor(path, len(staged), hasTools, toolFormat)
 			} else {
 				releaseMediaRefs(mediaPathsFromBlocks(attachments))
 			}
@@ -324,6 +326,10 @@ func startsWithSlash(text string) bool {
 }
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {
+	return buildFollowUpPromptFor(messages, hasTools, workdir, attachments, toolCallFormatTag)
+}
+
+func buildFollowUpPromptFor(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock, toolFormat string) (string, error) {
 	if !hasTools && len(messages) == 1 && canonRole(messages[0].Role) == "user" {
 		content, err := messageContent(messages[0].Content, workdir, attachments)
 		if err != nil {
@@ -353,7 +359,11 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 		}
 	}
 	if hasTools {
-		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block (no preamble, status line, or outer wrapper fence) as instructed earlier.]\n")
+		if toolFormat == toolCallFormatJSON {
+			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block (no preamble, status line, or outer wrapper fence) as instructed earlier.]\n")
+		} else {
+			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with <tool_call name=\"...\"><arg name=\"...\">...</arg></tool_call> blocks (no markdown fence, preamble, or status line) as instructed earlier.]\n")
+		}
 	}
 	return b.String(), nil
 }

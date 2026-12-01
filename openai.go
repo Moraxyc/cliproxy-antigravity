@@ -123,6 +123,10 @@ func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, stage
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock) (string, error) {
+	return buildChatPromptWithAttachmentsFor(req, convID, workdir, staged, attachments, toolCallFormatTag)
+}
+
+func buildChatPromptWithAttachmentsFor(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, toolFormat string) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -167,7 +171,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		if len(tools) > 20 {
 			tools = tools[:20]
 		}
-		writeToolInstruction(&b, tools)
+		writeToolInstructionFor(&b, tools, toolFormat)
 	}
 
 	for i, msg := range messages {
@@ -231,6 +235,10 @@ func messageHasAttachments(raw json.RawMessage) bool {
 // system/developer messages into systemPrompt (for ACP _meta.antigravity.systemPrompt.append)
 // while keeping the conversation transcript and attachments in userPrompt.
 func buildChatPromptSplit(req chatCompletionRequest, workdir string, attachments *[]acpPromptBlock) (string, string, error) {
+	return buildChatPromptSplitFor(req, workdir, attachments, toolCallFormatTag)
+}
+
+func buildChatPromptSplitFor(req chatCompletionRequest, workdir string, attachments *[]acpPromptBlock, toolFormat string) (string, string, error) {
 	splitIdx := 0
 	for splitIdx < len(req.Messages) {
 		msg := req.Messages[splitIdx]
@@ -259,7 +267,7 @@ func buildChatPromptSplit(req chatCompletionRequest, workdir string, attachments
 		if len(tools) > 20 {
 			tools = tools[:20]
 		}
-		writeToolInstruction(&sysB, tools)
+		writeToolInstructionFor(&sysB, tools, toolFormat)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := messageContent(msg.Content, workdir, nil)
@@ -334,6 +342,14 @@ func buildChatPromptSplit(req chatCompletionRequest, workdir string, attachments
 
 // writeToolInstruction renders the client-side tool calling contract.
 func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
+	writeToolInstructionFor(b, tools, toolCallFormatTag)
+}
+
+func writeToolInstructionFor(b *strings.Builder, tools []json.RawMessage, format string) {
+	if format != toolCallFormatJSON {
+		writeTagToolInstruction(b, tools)
+		return
+	}
 	b.WriteString("[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]\n")
 	b.WriteString("The client application has provided the following tools:\n")
 	for _, tool := range tools {
@@ -502,12 +518,20 @@ func fileHandoffPrompt(path string, promptBytes int) string {
 }
 
 func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
+	return fileHandoffPromptForFormat(path, promptBytes, hasTools, toolCallFormatTag)
+}
+
+func fileHandoffPromptForFormat(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
-		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		if toolFormat == toolCallFormatJSON {
+			b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		} else {
+			b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <tool_call> blocks described there.\n")
+		}
 	} else {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
@@ -517,11 +541,19 @@ func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
 }
 
 func fileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool) string {
+	return fileHandoffPromptSystemSplitFor(path, promptBytes, hasTools, toolCallFormatTag)
+}
+
+func fileHandoffPromptSystemSplitFor(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) are stored in the file %s .\n", promptBytes, path)
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
 	if hasTools {
-		b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		if toolFormat == toolCallFormatJSON {
+			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		} else {
+			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the <tool_call> blocks described there.\n")
+		}
 	} else {
 		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}
@@ -1540,6 +1572,10 @@ func parseToolCallCandidates(block string, requireArgs bool) []toolCallCandidate
 }
 
 func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) {
+	return extractToolCallsWithSchemas(response, allowBare, nil, nil)
+}
+
+func extractJSONToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) {
 	trimmed := strings.TrimSpace(response)
 
 	// Candidates are tried in order. A bare payload leads when tools were declared
@@ -1679,9 +1715,17 @@ func estimateTokens(text string) int {
 	return (n + 3) / 4
 }
 
+func makeChatCompletionFor(requestedModel string, payload []byte, result agyResult) ([]byte, error) {
+	return makeChatCompletionWithSchemas(requestedModel, declaredToolNames(payload), declaredToolSchemas(payload), result)
+}
+
 func makeChatCompletion(requestedModel string, declared []string, result agyResult) ([]byte, error) {
+	return makeChatCompletionWithSchemas(requestedModel, declared, nil, result)
+}
+
+func makeChatCompletionWithSchemas(requestedModel string, declared []string, schemas toolSchemaMap, result agyResult) ([]byte, error) {
 	model := displayModel(requestedModel)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
+	toolCalls, isToolCall := extractToolCallsWithSchemas(result.Response, len(declared) > 0, declared, schemas)
 	toolCalls = normalizeToolCalls(toolCalls, declared)
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()

@@ -35,6 +35,7 @@ type pluginConfig struct {
 	Mode                      string
 	ConvDebugFile             string
 	DisableSystemPromptAppend bool
+	ToolCallFormat            string
 	SensitiveWords            []string
 	SensitiveWordsReplace     map[string]string
 	SensitivePatternsReplace  []sensitivePatternRule
@@ -53,6 +54,7 @@ func defaultConfig() pluginConfig {
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
 		Mode:                    modePrint,
+		ToolCallFormat:          toolCallFormatTag,
 	}
 }
 
@@ -512,6 +514,13 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 					}
 					cfg.DisableSystemPromptAppend = !parsed
 				}
+				if subKey == "tool_call_format" && subV.Kind == yaml.ScalarNode && !yamlNodeIsNullOrEmpty(subV) {
+					fmtVal := strings.ToLower(strings.TrimSpace(subV.Value))
+					if fmtVal != toolCallFormatTag && fmtVal != toolCallFormatJSON {
+						return pluginConfig{}, fmt.Errorf("line %d: tool_call_format must be tag or json", subV.Line)
+					}
+					cfg.ToolCallFormat = fmtVal
+				}
 			}
 			continue
 		}
@@ -623,6 +632,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: system_prompt_append must be true or false", lineNo)
 			}
 			cfg.DisableSystemPromptAppend = !parsed
+		case "tool_call_format":
+			fmtVal := strings.ToLower(value)
+			if fmtVal != toolCallFormatTag && fmtVal != toolCallFormatJSON {
+				return pluginConfig{}, fmt.Errorf("line %d: tool_call_format must be tag or json", lineNo)
+			}
+			cfg.ToolCallFormat = fmtVal
 		}
 	}
 

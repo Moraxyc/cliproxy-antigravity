@@ -86,12 +86,20 @@ func removeACPStagedPrompt(cfg pluginConfig, path string) {
 // followUpHandoffPrompt is sent on a continued session, whose opening prompt may have forbidden
 // file access, so it lifts that rule for exactly this file.
 func followUpHandoffPrompt(path string, promptBytes int, hasTools bool) string {
+	return followUpHandoffPromptFor(path, promptBytes, hasTools, toolCallFormatTag)
+}
+
+func followUpHandoffPromptFor(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", promptBytes, path)
 	b.WriteString("For this turn only, you may read exactly that one file, overriding the earlier rule against reading files. Read it in full with your file-reading tool, using offset/limit until you have consumed every line. Do not read any other file.\n")
 	b.WriteString("This file continues this conversation: treat its messages as if they had been sent inline, then answer the latest user request.\n")
 	if hasTools {
-		b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.\n")
+		if toolFormat == toolCallFormatJSON {
+			b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.\n")
+		} else {
+			b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with <tool_call> blocks as instructed earlier.\n")
+		}
 	}
 	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
 	return b.String()
