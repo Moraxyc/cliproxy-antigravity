@@ -257,6 +257,15 @@ func TestToolCallPrefixState(t *testing.T) {
 		"\n[{":              toolPrefixMatch,
 		"Hello":             toolPrefixNone,
 		"```python\nprint)": toolPrefixNone,
+		"```\n":             toolPrefixPending,
+		"```\n[{":           toolPrefixMatch,
+		"```\nhello":        toolPrefixNone,
+		"```tool_call\n[":   toolPrefixMatch,
+		"````tool_calls\n[": toolPrefixMatch,
+		"```JSON\n[":        toolPrefixMatch,
+		"``` json\n[":       toolPrefixMatch,
+		"~~~tool_calls\n[":  toolPrefixMatch,
+		"```\r":             toolPrefixPending,
 	}
 	for text, want := range tests {
 		if got := toolCallPrefixState(text); got != want {

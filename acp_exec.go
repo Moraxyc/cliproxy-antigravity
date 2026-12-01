@@ -251,27 +251,12 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	out := newChatStream(req, "")
 	defer out.stopKeepalive()
 	keepaliveInterval := streamKeepaliveInterval(cfg)
-	var streamed strings.Builder
-	emittedLen := 0
-	isToolCallStream := false
-	toolDecisionPending := opts.HasTools
+	filter := newToolStreamFilter(opts.HasTools)
 	onDelta := func(delta string) error {
-		streamed.WriteString(delta)
-		if toolDecisionPending {
-			switch toolCallPrefixState(streamed.String()) {
-			case toolPrefixMatch:
-				isToolCallStream = true
-				toolDecisionPending = false
-			case toolPrefixNone:
-				toolDecisionPending = false
-			}
+		if pending := filter.feed(delta); pending != "" {
+			return out.emit(map[string]any{"content": pending}, nil, nil)
 		}
-		if isToolCallStream || toolDecisionPending {
-			return nil
-		}
-		pending := streamed.String()[emittedLen:]
-		emittedLen = streamed.Len()
-		return out.emit(map[string]any{"content": pending}, nil, nil)
+		return nil
 	}
 
 	acpCtx, acpCancel := context.WithCancel(context.Background())
@@ -301,12 +286,16 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	fullResponse := nonEmpty(result.Response, streamed.String())
+	fullResponse := nonEmpty(result.Response, filter.text())
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
 	toolCalls = normalizeToolCalls(toolCalls, declared)
 	isToolCall = isToolCall && opts.HasTools
-	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
+	var retainedContent string
+	if isToolCall {
+		retainedContent = filter.emittedText()
+	}
+	plan.retainConvWithContent(conv, fullResponse, retainedContent, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		out.closeError(emptyResponseError())
 		return
@@ -331,8 +320,8 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	if streamed.Len() > emittedLen {
-		if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
+	if tail := filter.tail(); tail != "" {
+		if err := out.emit(map[string]any{"content": tail}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}

@@ -1285,3 +1285,81 @@ func TestExtractToolCallsFencedVariants(t *testing.T) {
 		t.Fatalf("bare odd unescaped quote not recovered: ok=%v calls=%+v", ok, bareCalls)
 	}
 }
+
+func feedCharByChar(f *toolStreamFilter, s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		out.WriteString(f.feed(s[i : i+1]))
+	}
+	return out.String()
+}
+
+func TestToolStreamFilter(t *testing.T) {
+	// 1. Leading bare ``` tool call: zero content leaked during stream.
+	f1 := newToolStreamFilter(true)
+	s1 := "```\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
+	if emitted := feedCharByChar(f1, s1); emitted != "" {
+		t.Fatalf("leading bare tool call leaked content: %q", emitted)
+	}
+	if f1.text() != s1 {
+		t.Fatalf("text mismatch: %q", f1.text())
+	}
+
+	// 2. Leading bare ``` non-JSON code block: streams out + flushes tail.
+	f2 := newToolStreamFilter(true)
+	s2 := "```\nhello world\n```"
+	emitted2 := feedCharByChar(f2, s2) + f2.tail()
+	if emitted2 != s2 {
+		t.Fatalf("non-JSON bare block got %q, want %q", emitted2, s2)
+	}
+
+	// 3. Prose followed by ```tool_calls: prose streams, fence suppressed.
+	f3 := newToolStreamFilter(true)
+	s3 := "⏵ Reading\n```tool_calls\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
+	emitted3 := feedCharByChar(f3, s3)
+	if emitted3 != "⏵ Reading\n" {
+		t.Fatalf("expected only leading prose emitted, got %q", emitted3)
+	}
+	if f3.emittedText() != "⏵ Reading\n" {
+		t.Fatalf("emittedText = %q", f3.emittedText())
+	}
+
+	// 4. Prose + ```json example with trailing prose: all emitted as content.
+	f4 := newToolStreamFilter(true)
+	s4 := "Here is example:\n```json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```\n\nThat is all."
+	emitted4 := feedCharByChar(f4, s4) + f4.tail()
+	if emitted4 != s4 {
+		t.Fatalf("example ```json block got %q, want %q", emitted4, s4)
+	}
+
+	// 5. Prose + terminal ```json tool call: prose streams, fence suppressed.
+	f5 := newToolStreamFilter(true)
+	s5 := "Let me check:\n```json\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```\n"
+	emitted5 := feedCharByChar(f5, s5)
+	if emitted5 != "Let me check:\n" {
+		t.Fatalf("expected only leading prose emitted, got %q", emitted5)
+	}
+
+	// 6. Code block before ```tool_calls: code block emitted, tool_calls suppressed.
+	f6 := newToolStreamFilter(true)
+	s6 := "Note:\n```go\nfmt.Println(1)\n```\n```tool_calls\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
+	emitted6 := feedCharByChar(f6, s6)
+	want6 := "Note:\n```go\nfmt.Println(1)\n```\n"
+	if emitted6 != want6 {
+		t.Fatalf("got %q, want %q", emitted6, want6)
+	}
+
+	// 7. Prose + outer bare fence wrapping ```json tool call: prose streams, fences suppressed.
+	f7 := newToolStreamFilter(true)
+	s7 := "⏵ Checking\n```\n```json\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```\n```"
+	if emitted7 := feedCharByChar(f7, s7); emitted7 != "⏵ Checking\n" {
+		t.Fatalf("expected only leading prose emitted, got %q", emitted7)
+	}
+
+	// 8. Prose + ```json tool call containing invalid \' escape and trailing comma: fence suppressed.
+	f8 := newToolStreamFilter(true)
+	s8 := "⏵ Checking\n```json\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \\'hi\\'\",},}]\n```"
+	if emitted8 := feedCharByChar(f8, s8); emitted8 != "⏵ Checking\n" {
+		t.Fatalf("expected only leading prose emitted, got %q", emitted8)
+	}
+}

@@ -223,6 +223,10 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
 func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAIToolCall, isToolCall bool) {
+	p.retainConvWithContent(conv, reply, "", toolCalls, isToolCall)
+}
+
+func (p *acpPlan) retainConvWithContent(conv *acpConv, reply, emittedContent string, toolCalls []openAIToolCall, isToolCall bool) {
 	if conv == nil {
 		return
 	}
@@ -232,7 +236,11 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	}
 	assistant := chatMessage{Role: "assistant"}
 	if isToolCall {
-		assistant.Content = json.RawMessage("null")
+		if emittedContent != "" {
+			assistant.Content, _ = json.Marshal(emittedContent)
+		} else {
+			assistant.Content = json.RawMessage("null")
+		}
 		assistant.ToolCalls, _ = json.Marshal(toolCalls)
 	} else {
 		assistant.Content, _ = json.Marshal(reply)
@@ -288,7 +296,7 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 		}
 	}
 	if hasTools {
-		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block (no preamble, status line, or outer wrapper fence) as instructed earlier.]\n")
 	}
 	return b.String(), nil
 }
