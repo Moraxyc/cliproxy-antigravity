@@ -1,3 +1,8 @@
+.direnv/
+/.cache/
+/result
+/result-*
+
 # Go build outputs
 *.so
 *.dylib
