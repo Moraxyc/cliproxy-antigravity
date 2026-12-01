@@ -185,6 +185,8 @@ type modelInfo struct {
 	Name                       string   `json:"Name"`
 	Description                string   `json:"Description"`
 	SupportedGenerationMethods []string `json:"SupportedGenerationMethods"`
+	ContextLength              int      `json:"ContextLength,omitempty"`
+	MaxCompletionTokens        int      `json:"MaxCompletionTokens,omitempty"`
 	UserDefined                bool     `json:"UserDefined"`
 }
 

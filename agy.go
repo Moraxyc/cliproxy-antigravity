@@ -569,6 +569,9 @@ func cloneModels(in []modelInfo) []modelInfo {
 	copy(out, in)
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
+		if out[i].ContextLength == 0 {
+			out[i].ContextLength, out[i].MaxCompletionTokens = modelLimits(out[i].ID)
+		}
 	}
 	return out
 }
@@ -2039,4 +2042,19 @@ func closePluginStream(streamID string, err error) {
 		req.ErrorDetail = pe.envelopeError()
 	}
 	_, _ = callHost(methodHostStreamClose, req)
+}
+
+// modelLimits mirrors the antigravity entries of CLIProxyAPI's static registry. Without them the
+// host's Codex-format /v1/models falls back to a 272000-token template window for every agy model.
+func modelLimits(id string) (contextLength, maxCompletionTokens int) {
+	base := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(id), "agy/"), "antigravity/"))
+	switch {
+	case strings.HasPrefix(base, "gemini-"):
+		return 1048576, 65536
+	case strings.HasPrefix(base, "claude-"):
+		return 1000000, 128000
+	case strings.HasPrefix(base, "gpt-oss-"):
+		return 114000, 32768
+	}
+	return 0, 0
 }

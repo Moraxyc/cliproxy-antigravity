@@ -737,3 +737,13 @@ func mustCachePath(t *testing.T) string {
 	}
 	return path
 }
+
+func TestCloneModelsFillsKnownLimits(t *testing.T) {
+	out := cloneModels([]modelInfo{{ID: "agy/gemini-4-neon-high"}, {ID: "agy/claude-opus-5-5"}, {ID: "agy/default"}, {ID: "agy/gemini-4-neon", ContextLength: 5}})
+	if out[0].ContextLength != 1048576 || out[0].MaxCompletionTokens != 65536 {
+		t.Fatalf("gemini limits = %d/%d", out[0].ContextLength, out[0].MaxCompletionTokens)
+	}
+	if out[1].ContextLength != 1000000 || out[2].ContextLength != 0 || out[3].ContextLength != 5 {
+		t.Fatalf("unexpected limits: %+v", out)
+	}
+}
