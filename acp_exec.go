@@ -185,19 +185,39 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 	}
 }
 
-func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) ([]acpPromptBlock, []string, error) {
+// buildACPBlocks renders the full replay prompt. stagedPath is set when the prompt went to a file.
+func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) (blocks []acpPromptBlock, mediaPaths []string, stagedPath string, err error) {
 	var attachments []acpPromptBlock
 	prompt, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(prompt) > cfg.MaxPromptBytes {
-		releaseMediaRefs(mediaPathsFromBlocks(attachments))
-		log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		return nil, nil, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+	text := prompt
+	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
+		stagedPath, err = stageACPPrompt(cfg, opts, strings.Replace(prompt, bridgeReadPolicy, bridgeReadPolicyStaged, 1), len(chatReq.Messages), len(chatReq.Tools))
+		if err != nil {
+			releaseMediaRefs(mediaPathsFromBlocks(attachments))
+			return nil, nil, "", err
+		}
+		text = fileHandoffPromptFor(stagedPath, len(prompt), len(chatReq.Tools) > 0)
 	}
-	blocks := []acpPromptBlock{{"type": "text", "text": prompt}}
-	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), nil
+	blocks = []acpPromptBlock{{"type": "text", "text": text}}
+	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), stagedPath, nil
+}
+
+// stageACPPrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
+// when max_prompt_action is error or the file cannot be written.
+func stageACPPrompt(cfg pluginConfig, opts agyOptions, prompt string, msgCount, toolCount int) (string, error) {
+	if cfg.MaxPromptAction != promptActionError {
+		path, err := writeACPStagedPrompt(cfg, prompt)
+		if err == nil {
+			log.Printf("cliproxy-antigravity: staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel)
+			return path, nil
+		}
+		log.Printf("cliproxy-antigravity: cannot stage oversized acp prompt: %v", err)
+	}
+	log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel)
+	return "", promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, msgCount, toolCount)
 }
 
 func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, error) {
@@ -205,7 +225,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	if err != nil {
 		return agyResult{}, err
 	}
-	defer plan.releaseMedia()
+	defer plan.release()
 
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err != nil {
@@ -226,7 +246,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		closePluginStream(streamID, err)
 		return
 	}
-	defer plan.releaseMedia()
+	defer plan.release()
 
 	out := newChatStream(req, "")
 	defer out.stopKeepalive()

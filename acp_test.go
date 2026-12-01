@@ -812,3 +812,16 @@ func TestConvKeyIgnoresMagicContextTags(t *testing.T) {
 		t.Fatal("dropped placeholder must not match the original reply")
 	}
 }
+
+func TestACPStageWithoutWorkdirReturns413(t *testing.T) {
+	cfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage}
+	req := rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + strings.Repeat("x", 30000) + `"}]}`),
+	}
+	_, err := planACP(req, agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
+	var pe *pluginError
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 when an oversized ACP prompt cannot be staged, got %v", err)
+	}
+}

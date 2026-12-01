@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"regexp"
 	"sort"
@@ -106,27 +105,31 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full      []acpPromptBlock
-	hasFull   bool
-	follow    []acpPromptBlock
-	reuse     *acpConv
-	scope     string
-	tools     []json.RawMessage
-	messages  []chatMessage
-	chatReq   chatCompletionRequest
-	opts      agyOptions
-	cfg       pluginConfig
-	debug     string
-	mediaRefs []string
+	full        []acpPromptBlock
+	hasFull     bool
+	follow      []acpPromptBlock
+	reuse       *acpConv
+	stagedPaths []string
+	scope       string
+	tools       []json.RawMessage
+	messages    []chatMessage
+	chatReq     chatCompletionRequest
+	opts        agyOptions
+	cfg         pluginConfig
+	debug       string
+	mediaRefs   []string
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
-	full, paths, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
+	full, paths, staged, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
 	if err != nil {
 		return nil, err
+	}
+	if staged != "" {
+		p.stagedPaths = append(p.stagedPaths, staged)
 	}
 	p.full = full
 	p.hasFull = true
@@ -134,11 +137,16 @@ func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	return p.full, nil
 }
 
-func (p *acpPlan) releaseMedia() {
+// release frees the request's media references and staged prompt files once the turn is over.
+func (p *acpPlan) release() {
 	if len(p.mediaRefs) > 0 {
 		releaseMediaRefs(p.mediaRefs)
 		p.mediaRefs = nil
 	}
+	for _, path := range p.stagedPaths {
+		removeACPStagedPrompt(p.cfg, path)
+	}
+	p.stagedPaths = nil
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
@@ -173,11 +181,17 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
 		var attachments []acpPromptBlock
-		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		if err == nil && cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(text) > cfg.MaxPromptBytes {
-			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-			err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+		following := chatReq.Messages[last+1:]
+		hasTools := len(chatReq.Tools) > 0
+		text, err := buildFollowUpPrompt(following, hasTools, cfg.Workdir, &attachments)
+		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
+			var path string
+			if path, err = stageACPPrompt(cfg, opts, text, len(following), len(chatReq.Tools)); err == nil {
+				plan.stagedPaths = append(plan.stagedPaths, path)
+				text = followUpHandoffPrompt(path, len(text), hasTools)
+			} else {
+				releaseMediaRefs(mediaPathsFromBlocks(attachments))
+			}
 		}
 		if err == nil {
 			plan.reuse = conv
