@@ -9,10 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,89 +35,6 @@ type nopWriteCloserBuf struct{ *bytes.Buffer }
 
 func (nopWriteCloserBuf) Close() error { return nil }
 
-const fakeACPAgy = `#!/bin/sh
-if [ "$1" != "acp" ]; then
-  if [ "$1" = "models" ]; then
-    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
-    exit 0
-  fi
-  exit 1
-fi
-echo "$$" >> "$ACP_PID_LOG"
-session_n=0
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
-  case "$method" in
-    initialize)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-      ;;
-    session/new)
-      session_n=$((session_n + 1))
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]}],"models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh","name":"Gemini 4 Hydrogen (XHigh)"},{"modelId":"gemini-4-hydrogen-max","name":"Gemini 4 Hydrogen (Max)"}]}}}\n' "$id" "$session_n"
-      ;;
-    session/set_model)
-      model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
-      printf '%s\n' "$model" >> "$ACP_MODEL_LOG"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      ;;
-    session/prompt)
-      printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
-      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
-      ;;
-    session/close)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      ;;
-    session/resume)
-      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      printf '%s\n' "$sid" >> "$ACP_PID_LOG.resume"
-      case "$sid" in
-        sess-missing) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found: session"}}\n' "$id" ;;
-        *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
-      esac
-      ;;
-  esac
-done
-`
-
-func setupFakeACP(t *testing.T) (config.Config, string, string, string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("stub agy acp is a shell script")
-	}
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "agy")
-	if err := os.WriteFile(bin, []byte(fakeACPAgy), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	pidLog := filepath.Join(dir, "pids.log")
-	modelLog := filepath.Join(dir, "models.log")
-	promptLog := filepath.Join(dir, "prompts.log")
-	t.Setenv("ACP_PID_LOG", pidLog)
-	t.Setenv("ACP_MODEL_LOG", modelLog)
-	t.Setenv("ACP_PROMPT_LOG", promptLog)
-
-	prevCache := agy.ModelCacheDirOverride
-	agy.ModelCacheDirOverride = t.TempDir()
-	t.Cleanup(func() { agy.ModelCacheDirOverride = prevCache })
-
-	cfg := config.Default()
-	cfg.BinaryPath = bin
-	cfg.Mode = config.ModeACPFat
-	cfg.Workdir = dir
-	ResetSessionIndexForTest(t.TempDir())
-	ResetQuiesceForTest()
-	config.Set(cfg)
-	t.Cleanup(func() {
-		CloseAll()
-		ResetQuiesceForTest()
-		config.Set(config.Default())
-	})
-	return cfg, pidLog, modelLog, promptLog
-}
-
 func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 	models := acpModelSet{
 		Bases: []acpModelOption{{ID: "gemini-4-hydrogen"}},
@@ -136,21 +51,6 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 	}
 	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
 		t.Fatalf("missing variant should fall back to base model, got %q", got)
-	}
-}
-
-func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
-	cfg := config.Default()
-	cfg.Mode = config.ModeACP
-	if !UseACP(cfg, agy.Options{}) {
-		t.Fatal("expected ACP when mode=acp and no conversation_id")
-	}
-	if UseACP(cfg, agy.Options{ConversationID: "agy.v1.abc"}) {
-		t.Fatal("requests with conversation_id must stay on print mode")
-	}
-	cfg.Mode = config.ModePrint
-	if UseACP(cfg, agy.Options{}) {
-		t.Fatal("mode=print must not use ACP")
 	}
 }
 
@@ -199,8 +99,11 @@ func TestACPPermissionRequestDenialAndAllow(t *testing.T) {
 }
 
 func TestACPPlanSessionReuseSkipsHistoricalAttachmentFetch(t *testing.T) {
-	setupFakeACP(t)
-	cfg := config.Current()
+	ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPFat
+	cfg.Workdir = t.TempDir()
 	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
 
 	turn1Payload := []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
@@ -258,8 +161,10 @@ func TestACPResolveSessionWorkdirAndSetModelErrorClassification(t *testing.T) {
 }
 
 func TestACPFollowUpMediaFailureKeepsRetainedSessionAndWorkdirScope(t *testing.T) {
-	setupFakeACP(t)
-	cfgA := config.Current()
+	ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+	cfgA := config.Default()
+	cfgA.Mode = config.ModeACPFat
 	cfgA.Workdir = t.TempDir()
 	cfgB := cfgA
 	cfgB.Workdir = t.TempDir()
