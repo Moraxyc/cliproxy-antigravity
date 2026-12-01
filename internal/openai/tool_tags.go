@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 )
 
 const (
@@ -616,7 +618,11 @@ func buildToolCalls(candidates []toolCallCandidate) ([]ToolCall, bool) {
 }
 
 func ExtractToolCallsWithSchemas(response string, allowBare bool, declared []string, schemas ToolSchemaMap) ([]ToolCall, bool) {
-	if allowBare {
+	return ExtractToolCallsForFormat(response, allowBare, declared, schemas, config.ToolCallFormatTag)
+}
+
+func ExtractToolCallsForFormat(response string, allowBare bool, declared []string, schemas ToolSchemaMap, toolFormat string) ([]ToolCall, bool) {
+	if toolFormat != config.ToolCallFormatJSON && allowBare {
 		if cands := parseTagToolCalls(response, declared, schemas); len(cands) > 0 {
 			return buildToolCalls(cands)
 		}

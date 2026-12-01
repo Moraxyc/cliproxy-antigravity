@@ -537,7 +537,7 @@ func setupFakeACPPhase2(t *testing.T) (config.Config, string, string, string) {
 	useTempModelCache(t)
 	cfg := config.Default()
 	cfg.BinaryPath = bin
-	cfg.Mode = config.ModeACP
+	cfg.Mode = config.ModeACPFat
 	cfg.Workdir = dir
 	acp.ResetSessionIndexForTest(t.TempDir())
 	acp.ResetQuiesceForTest()

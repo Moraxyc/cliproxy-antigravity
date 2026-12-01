@@ -27,6 +27,8 @@ var Version = "0.7.1"
 
 const (
 	ModeACP                = "acp"
+	ModeACPThin            = "acp-thin"
+	ModeACPFat             = "acp-fat"
 	ModePrint              = "print"
 	PromptActionStage      = "stage"
 	PromptActionError      = "error"
@@ -80,10 +82,40 @@ func Default() Config {
 	}
 }
 
+// EffectiveMode normalizes configured execution modes; "acp" aliases "acp-thin".
+func (c Config) EffectiveMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
+	case ModeACP, ModeACPThin:
+		return ModeACPThin
+	case ModeACPFat:
+		return ModeACPFat
+	default:
+		return ModePrint
+	}
+}
+
+func (c Config) IsACP() bool {
+	m := c.EffectiveMode()
+	return m == ModeACPThin || m == ModeACPFat
+}
+
+func (c Config) IsACPThin() bool {
+	return c.EffectiveMode() == ModeACPThin
+}
+
+func (c Config) IsACPFat() bool {
+	return c.EffectiveMode() == ModeACPFat
+}
+
 // ACPSettingsChanged reports a change that running resident agy processes cannot pick up.
 func ACPSettingsChanged(a, b Config) bool {
-	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
+	return a.IsACP() != b.IsACP() || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
 		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions
+}
+
+// ACPProfileChanged reports switching between acp-thin and acp-fat while keeping the resident process.
+func ACPProfileChanged(a, b Config) bool {
+	return a.IsACP() && b.IsACP() && a.EffectiveMode() != b.EffectiveMode()
 }
 
 var configState = struct {
@@ -177,6 +209,9 @@ func StreamKeepaliveInterval(cfg Config) time.Duration {
 }
 
 func EffectiveToolCallFormat(cfg Config) string {
+	if cfg.IsACPThin() {
+		return ToolCallFormatJSON
+	}
 	if strings.EqualFold(strings.TrimSpace(cfg.ToolCallFormat), ToolCallFormatJSON) {
 		return ToolCallFormatJSON
 	}

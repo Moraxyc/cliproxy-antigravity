@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -296,5 +298,73 @@ func TestParsePluginConfigLimitsAndModeAndAccountsDir(t *testing.T) {
 	}
 	if _, err := Parse([]byte("tool_call_format: yaml\n")); err == nil {
 		t.Fatal("expected error for invalid tool_call_format")
+	}
+}
+
+func TestACPModesThinAndFat(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantMode string
+		wantEff  string
+		isACP    bool
+		isThin   bool
+		isFat    bool
+		wantFmt  string
+	}{
+		{"", ModePrint, ModePrint, false, false, false, ToolCallFormatTag},
+		{"mode: print\n", ModePrint, ModePrint, false, false, false, ToolCallFormatTag},
+		{"mode: acp\n", ModeACP, ModeACPThin, true, true, false, ToolCallFormatJSON},
+		{"mode: acp-thin\n", ModeACPThin, ModeACPThin, true, true, false, ToolCallFormatJSON},
+		{"mode: acp-fat\n", ModeACPFat, ModeACPFat, true, false, true, ToolCallFormatTag},
+		{"mode: acp-fat\ntool_call_format: json\n", ModeACPFat, ModeACPFat, true, false, true, ToolCallFormatJSON},
+		{"mode: acp-thin\ntool_call_format: tag\n", ModeACPThin, ModeACPThin, true, true, false, ToolCallFormatJSON},
+		{"mode: acp\ntool_call_format: tag\n", ModeACP, ModeACPThin, true, true, false, ToolCallFormatJSON},
+	}
+	for _, tc := range cases {
+		cfg, err := Parse([]byte(tc.raw))
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.raw, err)
+		}
+		if cfg.Mode != tc.wantMode || cfg.EffectiveMode() != tc.wantEff || cfg.IsACP() != tc.isACP || cfg.IsACPThin() != tc.isThin || cfg.IsACPFat() != tc.isFat {
+			t.Fatalf("Parse(%q) mode flags mismatch: %+v", tc.raw, cfg)
+		}
+		if got := EffectiveToolCallFormat(cfg); got != tc.wantFmt {
+			t.Fatalf("EffectiveToolCallFormat(%q) = %q, want %q", tc.raw, got, tc.wantFmt)
+		}
+	}
+
+	thin := Default()
+	thin.Mode = ModeACPThin
+	fat := Default()
+	fat.Mode = ModeACPFat
+	alias := Default()
+	alias.Mode = ModeACP
+	printCfg := Default()
+	if ACPSettingsChanged(thin, fat) {
+		t.Fatal("switching acp-thin <-> acp-fat should keep resident process")
+	}
+	if !ACPProfileChanged(thin, fat) {
+		t.Fatal("expected ACPProfileChanged(thin, fat) = true")
+	}
+	if ACPProfileChanged(thin, alias) {
+		t.Fatal("acp and acp-thin are the same effective profile")
+	}
+	if !ACPSettingsChanged(printCfg, thin) || ACPProfileChanged(printCfg, thin) {
+		t.Fatal("switching print <-> acp-thin should report ACPSettingsChanged only")
+	}
+
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevOut)
+	_, err := Parse([]byte("mode: acp-thin\nsystem_prompt_append: true\ntool_call_format: tag\nsensitive_words:\n  - secret\n"))
+	if err != nil {
+		t.Fatalf("thin with fat-only options should parse with warning: %v", err)
+	}
+	logged := logBuf.String()
+	for _, want := range []string{"ignores acp-fat-only settings", "system_prompt_append", "tool_call_format=tag", "sensitive_*"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("warning log missing %q:\n%s", want, logged)
+		}
 	}
 }

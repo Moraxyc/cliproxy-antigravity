@@ -26,7 +26,7 @@ const acpDiscoverTimeout = 20 * time.Second
 // UseACP reports whether a request runs on the resident agy. Requests carrying a
 // conversation_id stay on print mode so conversation routing handles native resumes and handoffs.
 func UseACP(cfg config.Config, opts agy.Options) bool {
-	return cfg.Mode == config.ModeACP && strings.TrimSpace(opts.ConversationID) == ""
+	return cfg.IsACP() && strings.TrimSpace(opts.ConversationID) == ""
 }
 
 // BuildBlocks renders the full replay prompt. stagedPath is set when the prompt went to a file.

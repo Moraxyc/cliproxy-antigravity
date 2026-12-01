@@ -24,9 +24,17 @@ const (
 	BridgeReadPolicyHybrid = "You have no filesystem, shell, network, or editor tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Never leave the reply empty.\n\n"
 )
 
+const DefaultMaxPromptTools = 20
+
 // BuildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
+	return BuildChatPromptWithOptions(req, convID, workdir, staged, attachments, toolFormat, DefaultMaxPromptTools)
+}
+
+// BuildChatPromptWithOptions renders the forwarded prompt with a configurable tool cap
+// (maxTools <= 0 disables truncation).
+func BuildChatPromptWithOptions(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string, maxTools int) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -58,11 +66,10 @@ func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir strin
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
-	// Limit to 20 tools to prevent schema bloat; deferred tools are handled by the client.
 	if len(req.Tools) > 0 {
 		tools := req.Tools
-		if len(tools) > 20 {
-			tools = tools[:20]
+		if maxTools > 0 && len(tools) > maxTools {
+			tools = tools[:maxTools]
 		}
 		WriteToolInstruction(&b, tools, toolFormat)
 	}
@@ -153,8 +160,8 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 	sysB.WriteString(BridgeReadPolicyHybrid)
 	if len(req.Tools) > 0 {
 		tools := req.Tools
-		if len(tools) > 20 {
-			tools = tools[:20]
+		if len(tools) > DefaultMaxPromptTools {
+			tools = tools[:DefaultMaxPromptTools]
 		}
 		WriteToolInstruction(&sysB, tools, toolFormat)
 	}

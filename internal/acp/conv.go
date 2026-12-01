@@ -106,6 +106,20 @@ func DropAllConvs() {
 	acpConvs.Unlock()
 }
 
+// CloseAllConvs clears the in-memory session cache and closes live sessions without stopping residents.
+func CloseAllConvs() {
+	acpConvs.Lock()
+	old := acpConvs.m
+	acpConvs.m = map[string]*Conv{}
+	acpConvs.Unlock()
+	for _, v := range old {
+		v := v
+		if v != nil && v.client != nil && v.client.in != nil && v.client.alive() {
+			pluginabi.SafeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+		}
+	}
+}
+
 // Plan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type Plan struct {

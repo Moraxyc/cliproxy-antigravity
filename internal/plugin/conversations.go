@@ -151,7 +151,8 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 		if handoff {
 			return pluginabi.SchedulerResponse{}, handoffNeedsID()
 		}
-		if tKey := strings.TrimSpace(req.Options.Headers.Get(agy.ACPAffinityHeader)); tKey != "" {
+		if config.Current().IsACPFat() {
+			if tKey := strings.TrimSpace(req.Options.Headers.Get(agy.ACPAffinityHeader)); tKey != "" {
 			if homeHash := acp.LookupAffinity(tKey); homeHash != "" {
 				var best pluginabi.SchedulerResponse
 				var priority int
@@ -167,8 +168,9 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 						priority = candidate.Priority
 					}
 				}
-				// Soft affinity: fall back to CLIProxyAPI strategy when the warm account is unavailable.
-				return best, nil
+					// Soft affinity: fall back to CLIProxyAPI strategy when the warm account is unavailable.
+					return best, nil
+				}
 			}
 		}
 		return pluginabi.SchedulerResponse{}, nil
@@ -209,7 +211,7 @@ func ConversationRoutingHeaders(body []byte) http.Header {
 	if strings.HasPrefix(id, conversationPrefix) {
 		return http.Header{http.CanonicalHeaderKey(agy.ConversationHeader): []string{id}}
 	}
-	if config.Current().Mode == config.ModeACP && len(body) > 0 && acp.HasAffinity() {
+	if config.Current().IsACPFat() && len(body) > 0 && acp.HasAffinity() {
 		if chatReq, err := openai.DecodeRequest(body); err == nil {
 			if last := openai.LastAssistantIndex(chatReq.Messages); last >= 0 && last < len(chatReq.Messages)-1 {
 				tKey := acp.TranscriptKey(chatReq.Tools, chatReq.Messages[:last+1])

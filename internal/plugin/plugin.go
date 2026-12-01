@@ -22,6 +22,8 @@ func SetConfig(cfg config.Config) {
 		if detached := acp.DetachGeneration(); len(detached) > 0 {
 			acp.CloseDetached(detached)
 		}
+	} else if config.ACPProfileChanged(old, cfg) {
+		acp.CloseAllConvs()
 	}
 	agy.InvalidateModels()
 	agy.InvalidateLimits()
@@ -381,7 +383,7 @@ func PluginRegistration() pluginabi.Registration {
 				{Name: "max_prompt_bytes", Type: "integer", Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{config.PromptActionStage, config.PromptActionError}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write the prompt to a file that agy reads in full: a private temp file in mode: print, <workdir>/cpa-stage/<account>/ in mode: acp; falls back to error when the file cannot be written) or error (reject with HTTP 413 request_scoped so the client can compact). Ignored when max_prompt_bytes is 0."},
 				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 15s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
-				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{config.ModePrint, config.ModeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
+				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{config.ModePrint, config.ModeACP, config.ModeACPThin, config.ModeACPFat}, Description: "Execution mode: print (default, runs agy -p per request), acp / acp-thin (upstream-aligned resident agy acp with in-memory session reuse and JSON tool calls), or acp-fat (resident agy acp with disk session resume, cpa-stage, systemPrompt.append, affinity, thinking stream, and tag tool calls). Requests with conversation_id stay on print."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 			},

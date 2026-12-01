@@ -59,7 +59,11 @@ type catalogState struct {
 var modelCatalog = catalogState{entries: map[string]*catalogEntry{}}
 
 func CatalogKey(cfg config.Config) string {
-	return strings.Join([]string{cfg.BinaryPath, cfg.Mode, cfg.AccountHome}, "\x00")
+	mode := cfg.EffectiveMode()
+	if cfg.IsACP() {
+		mode = config.ModeACP
+	}
+	return strings.Join([]string{cfg.BinaryPath, mode, cfg.AccountHome}, "\x00")
 }
 
 // modelCatalogDiskCache is the last discovery that succeeded. `agy models` fails
@@ -350,7 +354,7 @@ func DiscoverCatalog(cfg config.Config) ([]pluginabi.ModelInfo, map[string]strin
 	models, nativeByID := BuiltinCatalog()
 	discoveryComplete := false
 
-	if cfg.Mode == config.ModeACP {
+	if cfg.IsACP() {
 		if discoverACP := currentACPDiscoverer(); discoverACP != nil {
 			if discovered, mapping, err := discoverACP(cfg); err == nil {
 				models = append(models, discovered...)

@@ -114,7 +114,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := openai.MakeChatCompletionFor(req.Model, req.Payload, result)
+		payload, err := openai.MakeChatCompletionForFormat(req.Model, req.Payload, result, config.EffectiveToolCallFormat(cfg))
 		if err != nil {
 			return pluginabi.ExecutorResponse{}, err
 		}
@@ -125,7 +125,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 			Headers: headers,
 			Metadata: map[string]any{
 				"agy_status": result.Status,
-				"agy_mode":   config.ModeACP,
+				"agy_mode":   cfg.EffectiveMode(),
 			},
 		}, nil
 	}
@@ -151,7 +151,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	run.session.NativeID = agy.NonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.ClientID()
 
-	payload, err := openai.MakeChatCompletionFor(req.Model, req.Payload, result)
+	payload, err := openai.MakeChatCompletionForFormat(req.Model, req.Payload, result, config.EffectiveToolCallFormat(cfg))
 	if err != nil {
 		var pe *pluginabi.Error
 		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -236,7 +236,7 @@ func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
 	var terminal *agy.Result
 	var streamError string
 	// With client tools, hold text back whenever it could start or enter a tool-call block.
-	filter := openai.NewToolStreamFilter(opts.HasTools)
+	filter := openai.NewToolStreamFilterForFormat(opts.HasTools, config.EffectiveToolCallFormat(cfg))
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -328,7 +328,7 @@ func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
 	}
 
 	declared := openai.DeclaredToolNames(req.Payload)
-	toolCalls, isToolCall := openai.ExtractToolCallsWithSchemas(fullResponse, opts.HasTools, declared, openai.DeclaredToolSchemas(req.Payload))
+	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, opts.HasTools, declared, openai.DeclaredToolSchemas(req.Payload), config.EffectiveToolCallFormat(cfg))
 	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.

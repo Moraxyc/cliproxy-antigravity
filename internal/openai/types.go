@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -331,12 +332,20 @@ func EstimateTokens(text string) int {
 }
 
 func MakeChatCompletionFor(requestedModel string, payload []byte, result agy.Result) ([]byte, error) {
-	return MakeChatCompletion(requestedModel, DeclaredToolNames(payload), DeclaredToolSchemas(payload), result)
+	return MakeChatCompletionForFormat(requestedModel, payload, result, config.ToolCallFormatTag)
+}
+
+func MakeChatCompletionForFormat(requestedModel string, payload []byte, result agy.Result, toolFormat string) ([]byte, error) {
+	return MakeChatCompletionWithFormat(requestedModel, DeclaredToolNames(payload), DeclaredToolSchemas(payload), result, toolFormat)
 }
 
 func MakeChatCompletion(requestedModel string, declared []string, schemas ToolSchemaMap, result agy.Result) ([]byte, error) {
+	return MakeChatCompletionWithFormat(requestedModel, declared, schemas, result, config.ToolCallFormatTag)
+}
+
+func MakeChatCompletionWithFormat(requestedModel string, declared []string, schemas ToolSchemaMap, result agy.Result, toolFormat string) ([]byte, error) {
 	model := DisplayModel(requestedModel)
-	toolCalls, isToolCall := ExtractToolCallsWithSchemas(result.Response, len(declared) > 0, declared, schemas)
+	toolCalls, isToolCall := ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, schemas, toolFormat)
 	toolCalls = NormalizeToolCalls(toolCalls, declared)
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, EmptyResponseError()

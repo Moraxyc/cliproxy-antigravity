@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -174,6 +175,9 @@ func Parse(raw []byte) (Config, error) {
 		return Config{}, fmt.Errorf("line %d: plugin config must be a YAML mapping", root.Line)
 	}
 
+	var explicitSystemPromptAppend bool
+	var explicitToolCallFormat string
+
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		keyNode := yamlNodeUnwrap(root.Content[i])
 		valNode := yamlNodeUnwrap(root.Content[i+1])
@@ -209,6 +213,7 @@ func Parse(raw []byte) (Config, error) {
 						return Config{}, fmt.Errorf("line %d: system_prompt_append must be true or false", subV.Line)
 					}
 					cfg.DisableSystemPromptAppend = !parsed
+					explicitSystemPromptAppend = true
 				}
 				if subKey == "tool_call_format" && subV.Kind == yaml.ScalarNode && !yamlNodeIsNullOrEmpty(subV) {
 					fmtVal := strings.ToLower(strings.TrimSpace(subV.Value))
@@ -216,6 +221,7 @@ func Parse(raw []byte) (Config, error) {
 						return Config{}, fmt.Errorf("line %d: tool_call_format must be tag or json", subV.Line)
 					}
 					cfg.ToolCallFormat = fmtVal
+					explicitToolCallFormat = fmtVal
 				}
 			}
 			continue
@@ -310,10 +316,12 @@ func Parse(raw []byte) (Config, error) {
 			}
 		case "mode":
 			mode := strings.ToLower(value)
-			if mode != ModeACP && mode != ModePrint {
-				return Config{}, fmt.Errorf("line %d: mode must be acp or print", lineNo)
+			switch mode {
+			case ModePrint, ModeACP, ModeACPThin, ModeACPFat:
+				cfg.Mode = mode
+			default:
+				return Config{}, fmt.Errorf("line %d: mode must be print, acp, acp-thin, or acp-fat", lineNo)
 			}
-			cfg.Mode = mode
 		case "conv_debug_file":
 			cfg.ConvDebugFile = ExpandHome(value)
 		case "accounts_dir":
@@ -328,12 +336,14 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: system_prompt_append must be true or false", lineNo)
 			}
 			cfg.DisableSystemPromptAppend = !parsed
+			explicitSystemPromptAppend = true
 		case "tool_call_format":
 			fmtVal := strings.ToLower(value)
 			if fmtVal != ToolCallFormatTag && fmtVal != ToolCallFormatJSON {
 				return Config{}, fmt.Errorf("line %d: tool_call_format must be tag or json", lineNo)
 			}
 			cfg.ToolCallFormat = fmtVal
+			explicitToolCallFormat = fmtVal
 		}
 	}
 
@@ -342,6 +352,21 @@ func Parse(raw []byte) (Config, error) {
 	}
 	if _, err := buildSensitiveWordMatcher(cfg.SensitiveWords, cfg.SensitiveWordsReplace, cfg.SensitivePatternsReplace); err != nil {
 		return Config{}, err
+	}
+	if cfg.IsACPThin() {
+		var ignored []string
+		if explicitSystemPromptAppend {
+			ignored = append(ignored, "system_prompt_append")
+		}
+		if explicitToolCallFormat == ToolCallFormatTag {
+			ignored = append(ignored, "tool_call_format=tag (locked to json)")
+		}
+		if len(cfg.SensitiveWords) > 0 || len(cfg.SensitiveWordsReplace) > 0 || len(cfg.SensitivePatternsReplace) > 0 {
+			ignored = append(ignored, "sensitive_*")
+		}
+		if len(ignored) > 0 {
+			log.Printf("cliproxy-antigravity: mode %s ignores acp-fat-only settings: %s (use mode: acp-fat to enable them)", cfg.Mode, strings.Join(ignored, ", "))
+		}
 	}
 	return cfg, nil
 }

@@ -3,6 +3,8 @@ package openai
 import (
 	"strings"
 	"unicode"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 )
 
 type ToolPrefixState int
@@ -41,6 +43,10 @@ func fenceTagPrefixState(line string) ToolPrefixState {
 // toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
 // or is still too short to tell (e.g. a lone "`" or "```\n").
 func toolCallPrefixState(text string) ToolPrefixState {
+	return toolCallPrefixStateFor(text, true)
+}
+
+func toolCallPrefixStateFor(text string, allowTags bool) ToolPrefixState {
 	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
 	if trimmed == "" {
 		return toolPrefixPending
@@ -48,7 +54,7 @@ func toolCallPrefixState(text string) ToolPrefixState {
 	if trimmed[0] == '[' || trimmed[0] == '{' {
 		return toolPrefixMatch
 	}
-	if trimmed[0] == '<' {
+	if allowTags && trimmed[0] == '<' {
 		return tagToolPrefixState(trimmed)
 	}
 	if trimmed[0] != '`' && trimmed[0] != '~' {
@@ -71,7 +77,7 @@ func toolCallPrefixState(text string) ToolPrefixState {
 		if st := fenceTagPrefixState(rest); st != toolPrefixNone {
 			return st
 		}
-		if xmlFenceTagPrefixState(rest) != toolPrefixNone {
+		if allowTags && xmlFenceTagPrefixState(rest) != toolPrefixNone {
 			return toolPrefixPending
 		}
 		return toolPrefixNone
@@ -85,15 +91,15 @@ func toolCallPrefixState(text string) ToolPrefixState {
 		if inner[0] == '[' || inner[0] == '{' {
 			return toolPrefixMatch
 		}
-		if inner[0] == '<' {
+		if allowTags && inner[0] == '<' {
 			return tagToolPrefixState(inner)
 		}
 		if inner[0] == '`' || inner[0] == '~' {
-			return toolCallPrefixState(inner)
+			return toolCallPrefixStateFor(inner, allowTags)
 		}
 		return toolPrefixNone
 	}
-	if xmlFenceTagPrefixState(header) == toolPrefixMatch {
+	if allowTags && xmlFenceTagPrefixState(header) == toolPrefixMatch {
 		inner := strings.TrimLeftFunc(rest[nl+1:], unicode.IsSpace)
 		if inner == "" {
 			return toolPrefixPending
@@ -218,6 +224,7 @@ func isStreamingClosingFences(after string, fenceChar byte, fenceLen int) bool {
 // tool_calls payloads are not leaked as delta.content while preserving live text streaming.
 type ToolStreamFilter struct {
 	hasTools     bool
+	allowTags    bool
 	buf          strings.Builder
 	emitted      int
 	suppressRest bool
@@ -226,7 +233,14 @@ type ToolStreamFilter struct {
 }
 
 func NewToolStreamFilter(hasTools bool) *ToolStreamFilter {
-	return &ToolStreamFilter{hasTools: hasTools}
+	return NewToolStreamFilterForFormat(hasTools, config.ToolCallFormatTag)
+}
+
+func NewToolStreamFilterForFormat(hasTools bool, toolFormat string) *ToolStreamFilter {
+	return &ToolStreamFilter{
+		hasTools:  hasTools,
+		allowTags: toolFormat != config.ToolCallFormatJSON,
+	}
 }
 
 func (f *ToolStreamFilter) Text() string {
@@ -262,7 +276,7 @@ func (f *ToolStreamFilter) Feed(delta string) string {
 	}
 	full := f.buf.String()
 	if f.emitted == 0 {
-		switch toolCallPrefixState(full) {
+		switch toolCallPrefixStateFor(full, f.allowTags) {
 		case toolPrefixPending:
 			return ""
 		case toolPrefixMatch:
@@ -330,7 +344,7 @@ func (f *ToolStreamFilter) scanSafeEnd(full string, pos int) int {
 		if p == len(full) {
 			return pos
 		}
-		if full[p] == '<' {
+		if f.allowTags && full[p] == '<' {
 			switch tagToolPrefixState(full[p:]) {
 			case toolPrefixPending:
 				return pos
