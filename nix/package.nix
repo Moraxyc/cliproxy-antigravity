@@ -17,7 +17,7 @@ buildGoModule (finalAttrs: {
     ];
   };
 
-  vendorHash = "sha256-pVmiJiRrg2mymMO8i8JTyDYe+B0ba+VuVIYyYcRaQ74=";
+  vendorHash = "sha256-dDCum/ooWdYU7WSsvA7StvOKZE0c+4yDKh9sJwU2pVY=";
   proxyVendor = true;
 
   env.CGO_ENABLED = "1";
