@@ -4,6 +4,21 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Exposed `X-AGY-ACP-Session` (`reuse`, `resume`, or `replay`) and `agy_acp_session` metadata in `acp-fat`, along with `X-AGY-Prompt-Bytes`, `X-AGY-Prompt-Staged`, `agy_prompt_bytes`, and `agy_prompt_staged_bytes` on non-streaming and pre-stream SSE responses.
+- Added OpenAI `tool_choice` support (`auto`, `none`, `required`, and `{"type":"function","function":{"name":...}}`) with HTTP `400` validation, per-turn prompt directives that preserve `acp-fat` session reuse, and filtered tool-call extraction.
+- Added `HostLog` warnings when `acp` rejects `session/request_permission` requests, and returned `EmptyResponseErrorForStaged` diagnostics when staged ACP turns return empty output.
+
+### Changed
+
+- Coalesced `acp-sessions.json` and `acp-affinity.json` writes with a 1-second debounce (flushed on `CloseAll`, `RetireAll`, and `Drain`), removing repeated synchronous disk rewrites per turn.
+- Cached `systemPrompt.append` capability per resolved `agy` binary path, raised the `acpClient` `readLoop` scanner limit to 32 MB, enforced combined `systemPrompt.append` + user prompt size under `max_prompt_action: error`, and avoided double JSON decoding in `ConversationRoutingHeaders` when `acp-fat` affinity is active.
+
+### Fixed
+
+- Preserved silent ACP stream retries when leading deltas were buffered by `StreamGuard` or `ToolStreamFilter` and no SSE chunk had been emitted yet, resetting stream filter state before retry.
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed
