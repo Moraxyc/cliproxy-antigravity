@@ -65,35 +65,59 @@ jobs:
           if-no-files-found: error
 
   build-darwin:
-    name: Build darwin/${{ matrix.goarch }} (Nix)
-    runs-on: ${{ matrix.runner }}
+    name: Build darwin/${{ matrix.goarch }}
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
         include:
           - goarch: amd64
-            runner: macos-15-intel
+            cgo_arch: x86_64
           - goarch: arm64
-            runner: macos-15
+            cgo_arch: arm64
+    env:
+      GOOS: darwin
+      GOARCH: ${{ matrix.goarch }}
+      GOAMD64: v1
+      GOARM64: v8.0
+      CGO_ENABLED: "1"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CC: clang -arch ${{ matrix.cgo_arch }}
+      CXX: clang++ -arch ${{ matrix.cgo_arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # v1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      - run: nix flake check --print-build-logs
+      - run: go vet ./...
+
+      - if: matrix.goarch == 'arm64'
+        run: go test -race -v ./...
 
       - name: Build shared library
         run: |
           set -euo pipefail
-          nix build .#cliproxy-antigravity -o result --print-build-logs
+          version=$(tr -d '[:space:]' < VERSION)
           out="dist/darwin_${{ matrix.goarch }}"
           mkdir -p "$out"
-          cp -L "result/lib/cliproxyapi/plugins/darwin/${{ matrix.goarch }}/${PLUGIN_ID}.dylib" "$out/"
+          go build -buildvcs=false -buildmode=c-shared -trimpath \
+            -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${version}" \
+            -o "${out}/${PLUGIN_ID}.dylib" ./cmd/plugin
+          rm -f "${out}/${PLUGIN_ID}.h"
           chmod 0755 "${out}/${PLUGIN_ID}.dylib"
+          lipo -archs "${out}/${PLUGIN_ID}.dylib" | grep -qx "${{ matrix.cgo_arch }}"
           if otool -L "${out}/${PLUGIN_ID}.dylib" | grep -qE '/(opt/homebrew|usr/local|nix/store)/'; then
             otool -L "${out}/${PLUGIN_ID}.dylib" >&2
             exit 1
           fi
+          cc -arch "${{ matrix.cgo_arch }}" -O2 -Wall -Wextra -Werror scripts/abi_smoke.c -o abi_smoke
+          if [[ "${{ matrix.goarch }}" == "arm64" ]]; then
+            EXPECTED_PLUGIN_VERSION="${version}" ./abi_smoke "${out}/${PLUGIN_ID}.dylib"
+          fi
+          rm -f abi_smoke
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

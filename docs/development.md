@@ -54,7 +54,7 @@ All tests must stay deterministic, offline, and never invoke a real `agy` binary
 
 ## CI & Releases
 
-- **`ci.yml`**: Runs `nix flake check --print-build-logs` on Linux (`ubuntu-latest`) and macOS (`macos-15-intel`, `macos-15`), uploads Linux/Windows portable builds and Darwin `.dylib` artifacts (checking `otool -L` for unwanted `/opt/homebrew`, `/usr/local`, or `/nix/store` links).
+- **`ci.yml`**: Runs `nix flake check --print-build-logs` and Zig CC portable builds on Linux (`ubuntu-latest`), and runs Go tests/builds on Apple Silicon (`macos-15`, natively for `darwin/arm64` and cross-compiled via `clang -arch x86_64` for `darwin/amd64`), checking `lipo -archs` and `otool -L` for unwanted `/opt/homebrew`, `/usr/local`, or `/nix/store` links.
 - **`release.yml`**: Triggered on `v*` tags (verified against `VERSION`). Builds all 6 platform archives (`cliproxy-antigravity_<version>_<os>_<arch>.zip`), generates `checksums.txt`, and publishes the GitHub Release.
 - **`codeql.yml`**: Exports the Nix devShell toolchain and runs CodeQL Go analysis.
 
