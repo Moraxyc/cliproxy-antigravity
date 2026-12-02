@@ -263,130 +263,18 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 }
 
 func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
-	streamID := req.StreamID
 	plan, err := planThinRequest(req, opts, cfg)
 	if err != nil {
-		openai.StreamClose(streamID, err)
+		openai.StreamClose(req.StreamID, err)
 		return
 	}
 	defer plan.Release()
 
-	out := openai.NewChatStream(req, "")
-	defer out.StopKeepalive()
-	keepaliveInterval := config.StreamKeepaliveInterval(cfg)
-	guard := &StreamGuard{}
-	filter := openai.NewToolStreamFilterForFormat(opts.HasTools, config.ToolCallFormatJSON)
-	onDelta := func(delta string) error {
-		if ready := guard.Feed(delta); ready != "" {
-			if pending := filter.Feed(ready); pending != "" {
-				return out.Emit(map[string]any{"content": pending}, nil, nil)
-			}
-		}
-		return nil
-	}
-
-	acpCtx, acpCancel := context.WithCancel(parentCtx)
-	defer acpCancel()
-	result, conv, err := runThin(
-		acpCtx,
-		cfg,
-		opts,
-		plan,
-		onDelta,
-		func() { out.StartKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
-		func() bool { return !out.HasSent() },
+	runACPStream(
+		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false,
+		func(ctx context.Context, onDelta, _ func(string) error, onPromptStart func(), canRetry func() bool) (agy.Result, *Conv, error) {
+			return runThin(ctx, cfg, opts, plan, onDelta, onPromptStart, canRetry)
+		},
+		plan.retainConv,
 	)
-	out.StopKeepalive()
-	if kErr := out.KeepaliveFailure(); kErr != nil {
-		if conv != nil {
-			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
-		}
-		out.CloseError(kErr)
-		return
-	}
-	if err == ErrClientGone {
-		return
-	}
-	if err != nil {
-		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, err))
-		return
-	}
-
-	fullResponse := result.Response
-	if fullResponse == "" {
-		if filter.Len() > 0 {
-			fullResponse = filter.Text()
-		} else {
-			fullResponse = guard.buf.String()
-		}
-	}
-	if acpErr := ClassifyWarningReply(fullResponse); acpErr != nil {
-		if conv != nil {
-			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
-		}
-		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, acpErr))
-		return
-	}
-	declared := openai.DeclaredToolNames(req.Payload)
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, opts.HasTools, declared, nil, config.ToolCallFormatJSON)
-	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
-	isToolCall = isToolCall && opts.HasTools
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		if conv != nil {
-			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
-		}
-		out.CloseError(openai.EmptyResponseError())
-		return
-	}
-	if rem := guard.Flush(); rem != "" {
-		if pending := filter.Feed(rem); pending != "" && !isToolCall {
-			if err := out.Emit(map[string]any{"content": pending}, nil, nil); err != nil {
-				out.CloseError(err)
-				return
-			}
-		}
-	}
-	var retainedContent string
-	if isToolCall {
-		retainedContent = filter.EmittedText()
-	}
-	plan.retainConv(conv, fullResponse, retainedContent, toolCalls, isToolCall)
-	if isToolCall {
-		if err := out.Emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {
-			out.CloseError(err)
-			return
-		}
-		finish := "tool_calls"
-		if err := out.Emit(map[string]any{}, &finish, nil); err != nil {
-			out.CloseError(err)
-			return
-		}
-		if openai.StreamWantsUsage(req) {
-			if err := out.Emit(map[string]any{}, nil, openai.OpenAIUsage(result.Usage)); err != nil {
-				out.CloseError(err)
-				return
-			}
-		}
-		out.Finish()
-		return
-	}
-
-	if tail := filter.Tail(); tail != "" {
-		if err := out.Emit(map[string]any{"content": tail}, nil, nil); err != nil {
-			out.CloseError(err)
-			return
-		}
-	}
-	finish := "stop"
-	if err := out.Emit(map[string]any{}, &finish, nil); err != nil {
-		out.CloseError(err)
-		return
-	}
-	if openai.StreamWantsUsage(req) {
-		if err := out.Emit(map[string]any{}, nil, openai.OpenAIUsage(result.Usage)); err != nil {
-			out.CloseError(err)
-			return
-		}
-	}
-	out.Finish()
 }

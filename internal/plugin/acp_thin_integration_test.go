@@ -372,6 +372,89 @@ func TestPrintModeToolFormatAndAllToolsForwarded(t *testing.T) {
 	}
 }
 
+func TestACPStreamTruncatedAfterChunksSent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-trunc"}}\n' "$id"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-trunc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial reply"}}}}\n'
+      exit 1
+      ;;
+  esac
+done
+`
+	for _, mode := range []string{config.ModeACPThin, config.ModeACPFat} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "agy")
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			useTempModelCache(t)
+			cfg := config.Default()
+			cfg.BinaryPath = bin
+			cfg.Mode = mode
+			cfg.Workdir = dir
+			acp.ResetSessionIndexForTest(t.TempDir())
+			acp.ResetQuiesceForTest()
+			SetConfig(cfg)
+			t.Cleanup(func() {
+				acp.CloseAll()
+				acp.DropAllConvs()
+				SetConfig(config.Default())
+			})
+
+			var chunks []string
+			var closeErr error
+			origEmit, origClose := openai.StreamEmitChunk, openai.StreamClose
+			openai.StreamEmitChunk = func(_ string, data []byte) error {
+				chunks = append(chunks, string(data))
+				return nil
+			}
+			openai.StreamClose = func(_ string, err error) { closeErr = err }
+			t.Cleanup(func() {
+				openai.StreamEmitChunk = origEmit
+				openai.StreamClose = origClose
+			})
+
+			acctHome := t.TempDir()
+			signInAccount(t, acctHome, "trunc@example.com")
+			streamReq := pluginabi.ExecutorRequest{
+				StreamID:     "trunc-" + mode,
+				Model:        "agy/default",
+				AuthMetadata: map[string]any{"type": config.ProviderID, "home": acctHome},
+				Payload:      []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hi"}]}`),
+			}
+			opts, _ := ResolveExecutionOptionsForRequest(streamReq, cfg)
+			acp.ExecuteStream(streamReq, cfg, opts)
+			if len(chunks) == 0 {
+				t.Fatal("expected partial chunk before crash")
+			}
+			pe := pluginabi.AsError(closeErr)
+			if pe.Code != pluginabi.ErrorCodeStreamTruncated || pe.HTTPStatus != 502 {
+				t.Fatalf("got %#v, want %s/502", pe, pluginabi.ErrorCodeStreamTruncated)
+			}
+		})
+	}
+}
+
 func mustReadFile(t *testing.T, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)
