@@ -24,17 +24,9 @@ const (
 	BridgeReadPolicyHybrid = "You have no filesystem, shell, network, or editor tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Never leave the reply empty.\n\n"
 )
 
-const DefaultMaxPromptTools = 20
-
 // BuildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
-	return BuildChatPromptWithOptions(req, convID, workdir, staged, attachments, toolFormat, DefaultMaxPromptTools)
-}
-
-// BuildChatPromptWithOptions renders the forwarded prompt with a configurable tool cap
-// (maxTools <= 0 disables truncation).
-func BuildChatPromptWithOptions(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string, maxTools int) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -67,11 +59,7 @@ func BuildChatPromptWithOptions(req CompletionRequest, convID, workdir string, s
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
 	if len(req.Tools) > 0 {
-		tools := req.Tools
-		if maxTools > 0 && len(tools) > maxTools {
-			tools = tools[:maxTools]
-		}
-		WriteToolInstruction(&b, tools, toolFormat)
+		WriteToolInstruction(&b, req.Tools, toolFormat)
 	}
 
 	for i, msg := range messages {
@@ -159,11 +147,7 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
 	sysB.WriteString(BridgeReadPolicyHybrid)
 	if len(req.Tools) > 0 {
-		tools := req.Tools
-		if len(tools) > DefaultMaxPromptTools {
-			tools = tools[:DefaultMaxPromptTools]
-		}
-		WriteToolInstruction(&sysB, tools, toolFormat)
+		WriteToolInstruction(&sysB, req.Tools, toolFormat)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := MessageContent(msg.Content, workdir, nil)

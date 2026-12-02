@@ -8,7 +8,7 @@
 | Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | Inline JSON-RPC `session/new` + `session/prompt` | `session/new` (with `_meta.antigravity.systemPrompt.append`) / `session/resume` / `session/prompt` |
 | Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | In-memory transcript-fingerprinted cache (30m idle TTL, max 256) | In-memory cache + disk index (`acp-sessions.json`, 7d TTL / 2048 cap) + soft affinity (`acp-affinity.json`) |
 | Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Inline with warning under `stage`; HTTP `413` under `error` | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`) or HTTP `413` (`error`) |
-| Client tools | Default `tag` (`json` configurable), 20-tool cap | Locked to `json` (```` ```tool_calls ````), no tool cap | Default `tag` (`json` configurable), 20-tool cap |
+| Client tools | Default `tag` (`json` configurable) | Locked to `json` (```` ```tool_calls ````) | Default `tag` (`json` configurable) |
 | Multimodal blocks | Images (`image_url`) | Images + `input_audio`, `video_url`/`input_video`, `file`/`input_file` | Same as `acp-thin` |
 | Thinking output | From `agy` response when present | Off (`agent_thought_chunk` ignored) | `agent_thought_chunk` forwarded as `reasoning_content` |
 | Inline `⚠` quota guard | N/A | Enabled (`StreamGuard` + `ClassifyWarningReply`) | Enabled |
@@ -61,7 +61,7 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 ## Client-Side Tool Calling
 
-When OpenAI `tools[]` are provided (`print` and `acp-fat` forward up to the first 20 tools to keep schemas bounded; `acp-thin` forwards all tools), the plugin injects the client tool contract at the top of the prompt and translates tool invocations into OpenAI `tool_calls` with `finish_reason: "tool_calls"`:
+When OpenAI `tools[]` are provided, the plugin injects the client tool contract at the top of the prompt and translates tool invocations into OpenAI `tool_calls` with `finish_reason: "tool_calls"`:
 
 - **`tool_call_format: tag`** (default): instructs `agy` to emit `<tool_call name="..."><arg name="...">raw value</arg></tool_call>` blocks without JSON escaping inside argument values.
 - **`tool_call_format: json`**: instructs `agy` to emit fenced ```` ```tool_calls ```` JSON arrays, backed by a repair/normalization parser for common malformed JSON and variant fences.

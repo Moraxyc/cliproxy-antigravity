@@ -137,7 +137,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				},
 			})
 
-			// 1. Non-stream: checks agy_mode, no systemPrompt.append, no sanitization, no staging, no 20-tool cap, no reasoning_content.
+			// 1. Non-stream: checks agy_mode, no systemPrompt.append, no sanitization, no staging, all tools forwarded, no reasoning_content.
 			resp, err := ExecuteNonStream(pluginabi.ExecutorRequest{
 				Model:        "agy/gemini-4-hydrogen",
 				AuthMetadata: authMeta,
@@ -338,7 +338,7 @@ func TestACPHotReloadThinFatKeepsResidentAndIsolatesSessions(t *testing.T) {
 	}
 }
 
-func TestPrintModeToolFormatAndCapUnchanged(t *testing.T) {
+func TestPrintModeToolFormatAndAllToolsForwarded(t *testing.T) {
 	tools := make([]any, 25)
 	for i := range tools {
 		tools[i] = map[string]any{"type": "function", "function": map[string]any{"name": fmt.Sprintf("tool_%02d", i+1)}}
@@ -356,8 +356,8 @@ func TestPrintModeToolFormatAndCapUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(runTag.prompt, "<tool_call name=") || strings.Contains(runTag.prompt, "tool_21") {
-		t.Fatalf("print default should keep tag protocol and 20-tool cap")
+	if !strings.Contains(runTag.prompt, "<tool_call name=") || !strings.Contains(runTag.prompt, "tool_25") {
+		t.Fatalf("print default should keep tag protocol and forward all tools")
 	}
 
 	jsonCfg := config.Default()

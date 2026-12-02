@@ -71,7 +71,7 @@ func TestThinConvKeyAndScopeIsolation(t *testing.T) {
 	}
 }
 
-func TestBuildThinBlocksDoesNotCapToolsAndLocksJSON(t *testing.T) {
+func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 	tools := make([]json.RawMessage, 25)
 	for i := range tools {
 		tools[i] = json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":"tool_%02d","parameters":{"type":"object"}}}`, i+1))
@@ -90,7 +90,7 @@ func TestBuildThinBlocksDoesNotCapToolsAndLocksJSON(t *testing.T) {
 	media.ReleaseRefs(paths)
 	text, _ := blocks[0]["text"].(string)
 	if !strings.Contains(text, "tool_25") {
-		t.Fatalf("acp-thin truncated tools at 20; tool_25 missing")
+		t.Fatalf("acp-thin truncated tools; tool_25 missing")
 	}
 	if !strings.Contains(text, "```tool_calls") || strings.Contains(text, "<tool_call name=") {
 		t.Fatalf("acp-thin must lock JSON tool instructions, got: %.400s", text)

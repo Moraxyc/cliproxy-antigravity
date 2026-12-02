@@ -17,7 +17,7 @@ import (
 // Upstream-aligned ACP ("acp-thin" / "acp") orchestration:
 // - in-memory session reuse only (no disk session index or soft affinity)
 // - inline prompt only (no systemPrompt.append, no sensitive_* sanitization, no cpa-stage)
-// - JSON tool-call protocol locked (no tag protocol, no 20-tool cap)
+// - JSON tool-call protocol locked (no tag protocol)
 // - no agent_thought_chunk forwarding
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
@@ -38,7 +38,7 @@ type thinPlan struct {
 
 func buildThinBlocks(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
 	var attachments []media.PromptBlock
-	prompt, err := openai.BuildChatPromptWithOptions(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, config.ToolCallFormatJSON, 0)
+	prompt, err := openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, config.ToolCallFormatJSON)
 	if err != nil {
 		return nil, nil, err
 	}

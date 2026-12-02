@@ -29,7 +29,7 @@ Google Antigravity
 >
 > **Added in this fork:**
 > - **Split ACP profiles (`acp-thin` vs `acp-fat`)**: `mode: acp` (alias `acp-thin`) stays aligned with upstream (`agy acp` in-memory session reuse, inline prompts, JSON tool calls, no disk state, plus the inline `⚠` quota guard). Opt into `mode: acp-fat` for fork extensions: `systemPrompt.append` split (`system_prompt_append`), system-prompt sanitization (`sensitive_*`), persistent `session/resume` (`acp-sessions.json`), soft transcript affinity (`acp-affinity.json` + `X-AGY-ACP-Transcript`), per-account staging (`cpa-stage/`), `reasoning_content` from `agent_thought_chunk`, and Magic Context tag stripping.
-> - **Tool-calling & stream reliability**: Zero-escape `<tool_call>` XML tag protocol (default in `print` and `acp-fat`; `acp-thin` locks `json`), fenced `tool_calls` JSON repair/normalization, streaming fence buffering, and a 20-tool cap in `print` / `acp-fat`.
+> - **Tool-calling & stream reliability**: Zero-escape `<tool_call>` XML tag protocol (default in `print` and `acp-fat`; `acp-thin` locks `json`), fenced `tool_calls` JSON repair/normalization, and streaming fence buffering.
 > - **Quota & model metadata**: `X-Antigravity-Quota-{5h,1d,7d}-{Remaining-Fraction,Reset}` response headers, `Retry-After` extraction and runtime group cooldowns (including ACP inline `⚠` warning banners), and populated `ContextLength` / `MaxCompletionTokens` limits for `gemini-*`, `claude-*`, and `gpt-oss-*`.
 > - **Modular layout & Nix toolchain**: `cmd/plugin/` + `internal/` Go package layout, Nix Flake (`nix build`, `nix flake check`, Zig CC portable cross-builds), and Nix-based CI/Release workflows.
 

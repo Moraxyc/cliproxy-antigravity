@@ -213,6 +213,20 @@ func TestBuildChatPromptSplitForToolCallFormat(t *testing.T) {
 	if err != nil || !strings.Contains(sysJSON, fence+"tool_calls") {
 		t.Fatalf("json system prompt unexpected: err=%v\n%s", err, sysJSON)
 	}
+
+	manyTools := make([]json.RawMessage, 25)
+	for i := range manyTools {
+		name := "tool_" + string(rune('a'+i))
+		manyTools[i] = json.RawMessage(`{"type":"function","function":{"name":"` + name + `","parameters":{"type":"object"}}}`)
+	}
+	manyReq := CompletionRequest{
+		Messages: []Message{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		Tools:    manyTools,
+	}
+	sysMany, _, err := BuildChatPromptSplit(manyReq, "", nil, config.ToolCallFormatTag)
+	if err != nil || !strings.Contains(sysMany, "tool_y") {
+		t.Fatalf("BuildChatPromptSplit truncated tools: err=%v", err)
+	}
 }
 
 func TestToolCallFormatJSONIgnoresTagBlocks(t *testing.T) {

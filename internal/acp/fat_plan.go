@@ -18,7 +18,7 @@ import (
 // - systemPrompt.append split + sensitive_* sanitization
 // - oversized prompt staging under <workdir>/cpa-stage/<account>/
 // - agent_thought_chunk -> reasoning_content passthrough
-// - configurable tag/json tool protocol (default tag) with 20-tool cap
+// - configurable tag/json tool protocol (default tag)
 // - Magic Context §N§ stripping in conversation fingerprints.
 
 // Plan carries the prompts for an acp-fat request: when a stored session matches the history,
