@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -21,7 +22,7 @@ var (
 
 // acpModelChoice maps the plugin's model and effort to an ACP model ID, preferring the effort
 // variant (e.g. gemini-4-hydrogen-xhigh) and falling back to the bare model.
-func acpModelChoice(opts agy.Options, models acpModelSet) string {
+func acpModelChoice(opts agytypes.Options, models acpModelSet) string {
 	native := strings.TrimSpace(opts.NativeModel)
 	if native == "" {
 		return ""
@@ -44,7 +45,7 @@ func acpModelChoice(opts agy.Options, models acpModelSet) string {
 	return native
 }
 
-func acpUsageToAgy(raw json.RawMessage) agy.Usage {
+func acpUsageToAgy(raw json.RawMessage) agytypes.Usage {
 	var u struct {
 		InputTokens      int `json:"inputTokens"`
 		OutputTokens     int `json:"outputTokens"`
@@ -55,7 +56,7 @@ func acpUsageToAgy(raw json.RawMessage) agy.Usage {
 	_ = json.Unmarshal(raw, &u)
 	// ACP inputTokens excludes cache reads; OpenAI prompt_tokens counts them (cached_tokens is a subset).
 	input := u.InputTokens + u.CachedReadTokens
-	return agy.Usage{
+	return agytypes.Usage{
 		InputTokens:     input,
 		OutputTokens:    u.OutputTokens,
 		ThinkingTokens:  u.ThoughtTokens,
@@ -69,7 +70,7 @@ func sessionGone(err error) bool {
 	return strings.Contains(msg, "session") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "no such"))
 }
 
-func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts agy.Options, models acpModelSet, canChoose bool) (error, bool) {
+func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts agytypes.Options, models acpModelSet, canChoose bool) (error, bool) {
 	model := acpModelChoice(opts, models)
 	if !canChoose || model == "" {
 		return nil, false
@@ -86,7 +87,7 @@ func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts a
 }
 
 // runTurn sends one prompt on an open session and streams its reply (and optionally thought chunks).
-func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []media.PromptBlock, onDelta, onThought func(string) error, captureThought bool) (agy.Result, error, bool) {
+func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []media.PromptBlock, onDelta, onThought func(string) error, captureThought bool) (agytypes.Result, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -137,18 +138,18 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			if err := handle(sink.drain()); err != nil {
 				cancelTurn()
 				waitPrompt(done)
-				return agy.Result{}, ErrClientGone, false
+				return agytypes.Result{}, ErrClientGone, false
 			}
 		case out := <-done:
 			if err := handle(sink.drain()); err != nil {
-				return agy.Result{}, ErrClientGone, false
+				return agytypes.Result{}, ErrClientGone, false
 			}
 			if out.err != nil {
 				if errCtx := pluginabi.ContextErr(ctx); errCtx != nil {
 					cancelTurn()
-					return agy.Result{}, agy.ClassifyError(errCtx, ""), false
+					return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 				}
-				return agy.Result{}, c.wrapErr(out.err), !c.alive()
+				return agytypes.Result{}, c.wrapErr(out.err), !c.alive()
 			}
 			var res struct {
 				StopReason string          `json:"stopReason"`
@@ -156,12 +157,12 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			}
 			_ = json.Unmarshal(out.raw, &res)
 			if res.StopReason == "cancelled" {
-				return agy.Result{}, pluginabi.NewRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
+				return agytypes.Result{}, pluginabi.NewRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
 			}
 			if res.StopReason == "refusal" {
-				return agy.Result{}, pluginabi.NewError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+				return agytypes.Result{}, pluginabi.NewError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
-			return agy.Result{
+			return agytypes.Result{
 				ConversationID: sessionID,
 				Status:         "SUCCESS",
 				Response:       text.String(),
@@ -175,7 +176,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			if errCtx == nil {
 				errCtx = context.DeadlineExceeded
 			}
-			return agy.Result{}, agy.ClassifyError(errCtx, ""), false
+			return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 		}
 	}
 }

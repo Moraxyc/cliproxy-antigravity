@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -138,11 +139,11 @@ func CheckModelLimits(cfg config.Config, nativeModel string) error {
 	}
 	var msg string
 	if exhaustedBucket != nil {
-		msg = fmt.Sprintf("Antigravity %s limit for %s is exhausted", NonEmpty(exhaustedBucket.Window, exhaustedBucket.ID), group.Name)
+		msg = fmt.Sprintf("Antigravity %s limit for %s is exhausted", agytypes.NonEmpty(exhaustedBucket.Window, exhaustedBucket.ID), group.Name)
 	} else if group != nil {
 		msg = fmt.Sprintf("Antigravity limit for %s is exhausted", group.Name)
 	} else {
-		msg = fmt.Sprintf("Antigravity limit for %s is exhausted", NonEmpty(nativeModel, "model"))
+		msg = fmt.Sprintf("Antigravity limit for %s is exhausted", agytypes.NonEmpty(nativeModel, "model"))
 	}
 	retryAfter := 0
 	if bestReset.After(now) {

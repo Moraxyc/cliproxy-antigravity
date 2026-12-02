@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -20,24 +21,24 @@ const acpDiscoverTimeout = 20 * time.Second
 
 // UseACP reports whether a request runs on the resident agy. Requests carrying a
 // conversation_id stay on print mode so conversation routing handles native resumes and handoffs.
-func UseACP(cfg config.Config, opts agy.Options) bool {
+func UseACP(cfg config.Config, opts agytypes.Options) bool {
 	return cfg.IsACP() && strings.TrimSpace(opts.ConversationID) == ""
 }
 
-func ExecuteNonStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+func ExecuteNonStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
 	if cfg.IsACPFat() {
 		return executeFatNonStreamContext(ctx, req, cfg, opts)
 	}
 	return executeThinNonStreamContext(ctx, req, cfg, opts)
 }
 
-func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) {
 	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 	defer stopWatch()
 	ExecuteStreamContext(watchCtx, req, cfg, opts)
 }
 
-func ExecuteStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+func ExecuteStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -98,7 +99,7 @@ func DiscoverModelsContext(parentCtx context.Context, cfg config.Config) ([]plug
 			return
 		}
 		seen[id] = true
-		label := agy.NonEmpty(o.Name, agy.HumanizeModelName(o.ID))
+		label := agytypes.NonEmpty(o.Name, agy.HumanizeModelName(o.ID))
 		model := pluginabi.ModelInfo{
 			ID:                         id,
 			Object:                     "model",

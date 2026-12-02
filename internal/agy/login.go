@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
@@ -59,7 +60,7 @@ func AuthData(fileName string, meta map[string]any) pluginabi.AuthData {
 	rawHome, _ := meta["home"].(string)
 	if home, err := config.ValidateWorkdir(rawHome); err == nil {
 		if fingerprint := config.SessionHome(home); fingerprint != "" {
-			attributes = map[string]string{SessionHomeAttr: fingerprint}
+			attributes = map[string]string{agytypes.SessionHomeAttr: fingerprint}
 		}
 	}
 	return pluginabi.AuthData{

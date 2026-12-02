@@ -11,6 +11,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -38,11 +39,11 @@ func ReconcileAccounts() {
 
 // ResolveExecutionOptionsForRequest decides between ACP and print mode before model discovery
 // so requests with a conversation_id never start or wait on a resident ACP process.
-func ResolveExecutionOptionsForRequest(req pluginabi.ExecutorRequest, cfg config.Config) (agy.Options, bool) {
+func ResolveExecutionOptionsForRequest(req pluginabi.ExecutorRequest, cfg config.Config) (agytypes.Options, bool) {
 	return ResolveExecutionOptionsForRequestContext(context.Background(), req, cfg)
 }
 
-func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config) (agy.Options, bool) {
+func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config) (agytypes.Options, bool) {
 	opts, requestedModel := agy.ParseExecutionOptions(req, cfg)
 	isACP := acp.UseACP(cfg, opts)
 	modelCfg := cfg
@@ -105,7 +106,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			if watchCtx.Err() != nil {
 				return nil, agy.ClassifyError(watchCtx.Err(), "")
 			}
-			return nil, pluginabi.NewRetryableError("agy_model_discovery_failed", "agy listed no models for "+agy.NonEmpty(cfg.AccountHome, "the process home"), http.StatusServiceUnavailable)
+			return nil, pluginabi.NewRetryableError("agy_model_discovery_failed", "agy listed no models for "+agytypes.NonEmpty(cfg.AccountHome, "the process home"), http.StatusServiceUnavailable)
 		}
 		ReconcileAccounts()
 		return pluginabi.OKEnvelope(pluginabi.ModelResponse{
@@ -218,16 +219,16 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		headers := http.Header{"Content-Type": []string{"text/event-stream"}}
 		if run.session.NativeID != "" {
 			if id := run.session.ClientID(); id != "" {
-				headers.Set(agy.ConversationHeader, id)
+				headers.Set(agytypes.ConversationHeader, id)
 			}
 		}
 		agy.MergeHeaders(headers, agy.LimitHeaders(run.cfg, run.opts.NativeModel))
 		if run.promptBytes > 0 {
-			headers.Set(agy.PromptBytesHeader, fmt.Sprintf("%d", run.promptBytes))
+			headers.Set(agytypes.PromptBytesHeader, fmt.Sprintf("%d", run.promptBytes))
 		}
 		// Observable, not silent: the turn was staged to a file agy reads in full.
 		if run.stagedBytes > 0 {
-			headers.Set(agy.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
+			headers.Set(agytypes.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
 		}
 		return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
 

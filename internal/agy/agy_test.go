@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -142,7 +143,7 @@ func TestAgyArgs(t *testing.T) {
 	cfg := config.Default()
 	cfg.DangerouslySkipPermissions = true
 	cfg.Sandbox = true
-	opts := Options{
+	opts := agytypes.Options{
 		NativeModel:     "gemini-3.8-flash",
 		OutputFormat:    "stream-json",
 		ConversationID:  "test-conv-123",
@@ -206,7 +207,7 @@ func TestAgyArgsResolvesConflict(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		got := Args(cfg, Options{
+		got := Args(cfg, agytypes.Options{
 			NativeModel:     tc.model,
 			ReasoningEffort: tc.effort,
 		})
@@ -218,7 +219,7 @@ func TestAgyArgsResolvesConflict(t *testing.T) {
 
 func TestAgyArgsClaudeOmitsEffort(t *testing.T) {
 	cfg := config.Default()
-	opts := Options{
+	opts := agytypes.Options{
 		NativeModel:     "claude-sonnet-4-6",
 		ReasoningEffort: "high",
 	}
@@ -237,7 +238,7 @@ func TestAgyArgsClaudeOmitsEffort(t *testing.T) {
 func TestAgyArgsOrchestratorOmitsEffort(t *testing.T) {
 	cfg := config.Default()
 	for _, model := range []string{"gemini-pro-orchestrator", "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-neon"} {
-		got := Args(cfg, Options{NativeModel: model, ReasoningEffort: "high"})
+		got := Args(cfg, agytypes.Options{NativeModel: model, ReasoningEffort: "high"})
 		want := []string{
 			"--output-format", "json",
 			"--print-timeout", "30m",
@@ -634,7 +635,7 @@ func TestRunJSONContextCancelsProcess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(30*time.Millisecond, cancel)
 	start := time.Now()
-	_, _, err := RunJSONContext(ctx, cfg, Options{}, "hi")
+	_, _, err := RunJSONContext(ctx, cfg, agytypes.Options{}, "hi")
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("RunJSONContext took %s after cancel", elapsed)
 	}

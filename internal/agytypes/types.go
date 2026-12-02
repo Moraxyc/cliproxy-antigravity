@@ -1,4 +1,5 @@
-package agy
+// Package agytypes defines shared backend wire types, header constants, and stateless helpers.
+package agytypes
 
 import (
 	"encoding/json"

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -119,11 +119,11 @@ func CloseAllConvs() {
 	}
 }
 
-func thinConvScope(cfg config.Config, opts agy.Options) string {
+func thinConvScope(cfg config.Config, opts agytypes.Options) string {
 	return config.ModeACPThin + "\x00" + cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
 }
 
-func fatConvScope(cfg config.Config, opts agy.Options) string {
+func fatConvScope(cfg config.Config, opts agytypes.Options) string {
 	scope := config.ModeACPFat + "\x00" + cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
 	if cfg.DisableSystemPromptAppend {
 		scope += "\x00sys=inline"
@@ -135,7 +135,7 @@ func fatConvScope(cfg config.Config, opts agy.Options) string {
 	return scope
 }
 
-func ConvScope(cfg config.Config, opts agy.Options) string {
+func ConvScope(cfg config.Config, opts agytypes.Options) string {
 	if cfg.IsACPThin() {
 		return thinConvScope(cfg, opts)
 	}

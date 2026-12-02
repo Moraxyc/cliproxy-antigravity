@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -27,7 +27,7 @@ type CompletionRequest struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	agy.ConversationFields
+	agytypes.ConversationFields
 	ReplaySummary string `json:"agy_replay_summary,omitempty"`
 }
 
@@ -331,15 +331,15 @@ func EstimateTokens(text string) int {
 	return (n + 3) / 4
 }
 
-func MakeChatCompletionForFormat(requestedModel string, payload []byte, result agy.Result, toolFormat string) ([]byte, error) {
+func MakeChatCompletionForFormat(requestedModel string, payload []byte, result agytypes.Result, toolFormat string) ([]byte, error) {
 	return MakeChatCompletionWithFormat(requestedModel, DeclaredToolNames(payload), DeclaredToolSchemas(payload), result, toolFormat)
 }
 
-func MakeChatCompletion(requestedModel string, declared []string, schemas ToolSchemaMap, result agy.Result) ([]byte, error) {
+func MakeChatCompletion(requestedModel string, declared []string, schemas ToolSchemaMap, result agytypes.Result) ([]byte, error) {
 	return MakeChatCompletionWithFormat(requestedModel, declared, schemas, result, config.ToolCallFormatTag)
 }
 
-func MakeChatCompletionWithFormat(requestedModel string, declared []string, schemas ToolSchemaMap, result agy.Result, toolFormat string) ([]byte, error) {
+func MakeChatCompletionWithFormat(requestedModel string, declared []string, schemas ToolSchemaMap, result agytypes.Result, toolFormat string) ([]byte, error) {
 	model := DisplayModel(requestedModel)
 	toolCalls, isToolCall := ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, schemas, toolFormat)
 	toolCalls = NormalizeToolCalls(toolCalls, declared)
@@ -385,7 +385,7 @@ func MakeChatCompletionWithFormat(requestedModel string, declared []string, sche
 	return json.Marshal(payload)
 }
 
-func OpenAIUsage(usage agy.Usage) map[string]any {
+func OpenAIUsage(usage agytypes.Usage) map[string]any {
 	total := usage.TotalTokens
 	if total == 0 {
 		total = usage.InputTokens + usage.OutputTokens

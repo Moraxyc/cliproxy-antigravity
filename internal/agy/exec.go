@@ -11,12 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
 )
 
-func Args(cfg config.Config, opts Options) []string {
+func Args(cfg config.Config, opts agytypes.Options) []string {
 	outputFormat := opts.OutputFormat
 	if outputFormat == "" {
 		outputFormat = "json"
@@ -61,7 +62,7 @@ func CommandTimeout(cfg config.Config) time.Duration {
 	return d + 30*time.Second
 }
 
-func NewCommand(ctx context.Context, cfg config.Config, opts Options, prompt string) (*exec.Cmd, error) {
+func NewCommand(ctx context.Context, cfg config.Config, opts agytypes.Options, prompt string) (*exec.Cmd, error) {
 	if err := config.ValidateBinaryPath(cfg.BinaryPath); err != nil {
 		return nil, pluginabi.NewError("invalid_binary", err.Error(), http.StatusBadRequest)
 	}
@@ -76,11 +77,11 @@ func NewCommand(ctx context.Context, cfg config.Config, opts Options, prompt str
 	return cmd, nil
 }
 
-func RunJSON(cfg config.Config, opts Options, prompt string) (Result, string, error) {
+func RunJSON(cfg config.Config, opts agytypes.Options, prompt string) (agytypes.Result, string, error) {
 	return RunJSONContext(context.Background(), cfg, opts, prompt)
 }
 
-func RunJSONContext(parentCtx context.Context, cfg config.Config, opts Options, prompt string) (Result, string, error) {
+func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.Options, prompt string) (agytypes.Result, string, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -90,28 +91,28 @@ func RunJSONContext(parentCtx context.Context, cfg config.Config, opts Options, 
 	opts.OutputFormat = "json"
 	cmd, err := NewCommand(ctx, cfg, opts, prompt)
 	if err != nil {
-		return Result{}, "", err
+		return agytypes.Result{}, "", err
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return Result{}, stderr.String(), ClassifyError(err, stderr.String())
+		return agytypes.Result{}, stderr.String(), ClassifyError(err, stderr.String())
 	}
 	proc.Active.Add(cmd)
 	errWait := cmd.Wait()
 	proc.Active.Remove(cmd)
 	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
-		return Result{}, stderr.String(), ClassifyError(ctxErr, stderr.String())
+		return agytypes.Result{}, stderr.String(), ClassifyError(ctxErr, stderr.String())
 	}
 
 	result, errParse := ParseJSONOutput(stdout.Bytes())
 	if errParse != nil {
 		if errWait != nil {
-			return Result{}, stderr.String(), ClassifyError(errWait, stderr.String())
+			return agytypes.Result{}, stderr.String(), ClassifyError(errWait, stderr.String())
 		}
-		return Result{}, stderr.String(), pluginabi.NewError("invalid_upstream_response", "agy returned invalid JSON: "+errParse.Error(), http.StatusBadGateway)
+		return agytypes.Result{}, stderr.String(), pluginabi.NewError("invalid_upstream_response", "agy returned invalid JSON: "+errParse.Error(), http.StatusBadGateway)
 	}
 
 	if !strings.EqualFold(result.Status, "SUCCESS") {
@@ -130,9 +131,9 @@ func RunJSONContext(parentCtx context.Context, cfg config.Config, opts Options, 
 	return result, stderr.String(), nil
 }
 
-func ParseJSONOutput(raw []byte) (Result, error) {
+func ParseJSONOutput(raw []byte) (agytypes.Result, error) {
 	trimmed := bytes.TrimSpace(raw)
-	var result Result
+	var result agytypes.Result
 	if len(trimmed) == 0 {
 		return result, fmt.Errorf("empty stdout")
 	}
@@ -146,10 +147,10 @@ func ParseJSONOutput(raw []byte) (Result, error) {
 		if len(line) == 0 {
 			continue
 		}
-		result = Result{}
+		result = agytypes.Result{}
 		if err := json.Unmarshal(line, &result); err == nil && result.Status != "" {
 			return result, nil
 		}
 	}
-	return Result{}, fmt.Errorf("no terminal result object found")
+	return agytypes.Result{}, fmt.Errorf("no terminal result object found")
 }

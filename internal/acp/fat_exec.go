@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -15,7 +16,7 @@ import (
 // Run executes one acp-fat prompt on the resident agy for cfg's account. onDelta and onThought,
 // when set, receive assistant text and thinking deltas as they stream; returning an error from
 // either cancels the ACP turn.
-func Run(parentCtx context.Context, cfg config.Config, opts agy.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agy.Result, *Conv, error) {
+func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -49,7 +50,7 @@ func Run(parentCtx context.Context, cfg config.Config, opts agy.Options, plan *P
 	return result, conv, err
 }
 
-func runFatOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv, resumeID string) (agy.Result, *Conv, error, bool) {
+func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv, resumeID string) (agytypes.Result, *Conv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var blocks []media.PromptBlock
@@ -59,12 +60,12 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
 		if !c.alive() {
-			return agy.Result{}, nil, errors.New("resident agy of the reused session exited"), true
+			return agytypes.Result{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
 	} else {
 		var err error
 		if c, err = Acquire(cfg); err != nil {
-			return agy.Result{}, nil, err, false
+			return agytypes.Result{}, nil, err, false
 		}
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
@@ -72,15 +73,15 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *
 		if resumeID != "" {
 			blocks = plan.follow
 			if info, err = c.resumeSession(ctx, ResolveSessionWorkdir(cfg.Workdir), resumeID); err != nil {
-				return agy.Result{}, nil, fmt.Errorf("%w: %v", ErrResumeFailed, c.wrapErr(err)), !c.alive()
+				return agytypes.Result{}, nil, fmt.Errorf("%w: %v", ErrResumeFailed, c.wrapErr(err)), !c.alive()
 			}
 		} else {
 			var systemPrompt string
 			if blocks, systemPrompt, err = plan.ensureFullFor(!cfg.DisableSystemPromptAppend && c.supportsSystemPromptAppend); err != nil {
-				return agy.Result{}, nil, err, false
+				return agytypes.Result{}, nil, err, false
 			}
 			if info, err = c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), systemPrompt); err != nil {
-				return agy.Result{}, nil, c.wrapErr(err), !c.alive()
+				return agytypes.Result{}, nil, c.wrapErr(err), !c.alive()
 			}
 		}
 		sessionID = info.SessionID
@@ -94,7 +95,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *
 		// model its fingerprint scope names, so it keeps it.
 		canChoose := resumeID == "" || len(models.Bases)+len(models.Variants) > 0
 		if err, retryable := setSessionModel(ctx, c, sessionID, opts, models, canChoose); err != nil {
-			return agy.Result{}, nil, err, retryable
+			return agytypes.Result{}, nil, err, retryable
 		}
 	}
 
@@ -111,26 +112,26 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *
 	return result, &Conv{client: c, sessionID: sessionID}, nil, false
 }
 
-func executeFatNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+func executeFatNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
 	return executeFatNonStreamContext(context.Background(), req, cfg, opts)
 }
 
-func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
 	plan, err := PlanRequest(req, opts, cfg)
 	if err != nil {
-		return agy.Result{}, err
+		return agytypes.Result{}, err
 	}
 	defer plan.Release()
 
 	result, conv, err := Run(parentCtx, cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
-		return agy.Result{}, err
+		return agytypes.Result{}, err
 	}
 	if acpErr := ClassifyWarningReply(result.Response); acpErr != nil {
 		if conv != nil {
 			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		}
-		return agy.Result{}, acpErr
+		return agytypes.Result{}, acpErr
 	}
 	declared := openai.DeclaredToolNames(req.Payload)
 	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, openai.DeclaredToolSchemas(req.Payload), config.EffectiveToolCallFormat(cfg))
@@ -139,7 +140,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 	return result, nil
 }
 
-func executeFatStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+func executeFatStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) {
 	plan, err := PlanRequest(req, opts, cfg)
 	if err != nil {
 		openai.StreamClose(req.StreamID, err)
@@ -149,7 +150,7 @@ func executeFatStreamContext(parentCtx context.Context, req pluginabi.ExecutorRe
 
 	runACPStream(
 		parentCtx, req, cfg, opts, config.EffectiveToolCallFormat(cfg), true,
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agy.Result, *Conv, error) {
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 			return Run(ctx, cfg, opts, plan, onDelta, onThought, onPromptStart, canRetry)
 		},
 		plan.retainConv,

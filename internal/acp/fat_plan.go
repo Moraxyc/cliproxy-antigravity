@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -38,7 +38,7 @@ type Plan struct {
 	tools       []json.RawMessage
 	messages    []openai.Message
 	chatReq     openai.CompletionRequest
-	opts        agy.Options
+	opts        agytypes.Options
 	cfg         config.Config
 	debug       string
 	callbackID  string
@@ -46,16 +46,16 @@ type Plan struct {
 }
 
 // BuildBlocks renders the full replay prompt for acp-fat. stagedPath is set when the prompt went to a file.
-func BuildBlocks(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config) (blocks []media.PromptBlock, mediaPaths []string, stagedPath string, err error) {
+func BuildBlocks(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config) (blocks []media.PromptBlock, mediaPaths []string, stagedPath string, err error) {
 	blocks, _, mediaPaths, stagedPath, err = BuildBlocksFor(chatReq, opts, cfg, false)
 	return blocks, mediaPaths, stagedPath, err
 }
 
-func BuildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config, splitSystem bool) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
+func BuildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
 	return buildBlocksFor(chatReq, opts, cfg, splitSystem, "")
 }
 
-func buildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
+func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
 	var attachments []media.PromptBlock
 	var prompt string
 	toolFormat := config.EffectiveToolCallFormat(cfg)
@@ -93,11 +93,11 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg conf
 
 // StagePrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
 // when max_prompt_action is error or the file cannot be written.
-func StagePrompt(cfg config.Config, opts agy.Options, prompt string, msgCount, toolCount int) (string, error) {
+func StagePrompt(cfg config.Config, opts agytypes.Options, prompt string, msgCount, toolCount int) (string, error) {
 	return stagePrompt("", cfg, opts, prompt, msgCount, toolCount)
 }
 
-func stagePrompt(callbackID string, cfg config.Config, opts agy.Options, prompt string, msgCount, toolCount int) (string, error) {
+func stagePrompt(callbackID string, cfg config.Config, opts agytypes.Options, prompt string, msgCount, toolCount int) (string, error) {
 	if cfg.MaxPromptAction != config.PromptActionError {
 		path, err := WriteStagedPrompt(cfg, prompt)
 		if err == nil {
@@ -158,7 +158,7 @@ func (p *Plan) Release() {
 	p.stagedPaths = nil
 }
 
-func PlanRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config.Config) (*Plan, error) {
+func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*Plan, error) {
 	chatReq, err := openai.DecodeRequest(req.Payload)
 	if err != nil {
 		return nil, err

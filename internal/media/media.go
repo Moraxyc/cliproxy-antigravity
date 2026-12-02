@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -131,7 +131,7 @@ func ImageBlock(ref string) (PromptBlock, error) {
 		if _, err := base64.StdEncoding.DecodeString(data); err != nil {
 			return nil, fmt.Errorf("invalid base64 image: %w", err)
 		}
-		return PromptBlock{"type": "image", "mimeType": agy.NonEmpty(mimeType, "image/png"), "data": data}, nil
+		return PromptBlock{"type": "image", "mimeType": agytypes.NonEmpty(mimeType, "image/png"), "data": data}, nil
 	case strings.HasPrefix(ref, "http://"), strings.HasPrefix(ref, "https://"):
 		raw, mimeType, err := FetchRemoteAttachment(ref, ImageMaxBytes)
 		if err != nil {
@@ -227,13 +227,13 @@ func decodeMediaRef(ref, fallbackType string) ([]byte, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("invalid base64 attachment: %w", err)
 		}
-		return data, SniffMediaType(data, agy.NonEmpty(declared, fallbackType)), nil
+		return data, SniffMediaType(data, agytypes.NonEmpty(declared, fallbackType)), nil
 	case strings.HasPrefix(ref, "http://"), strings.HasPrefix(ref, "https://"):
 		data, mimeType, err := FetchRemoteAttachment(ref, MaxBytes)
 		if err != nil {
 			return nil, "", err
 		}
-		return data, SniffMediaType(data, agy.NonEmpty(mimeType, fallbackType)), nil
+		return data, SniffMediaType(data, agytypes.NonEmpty(mimeType, fallbackType)), nil
 	default:
 		data, err := base64.StdEncoding.DecodeString(ref)
 		if err != nil {

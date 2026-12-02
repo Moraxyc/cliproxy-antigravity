@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -27,10 +27,10 @@ func TestConversationSchedulerOnlyOverridesNativeRequests(t *testing.T) {
 	pickReq := pluginabi.SchedulerRequest{
 		Providers: []string{"agy"},
 		Candidates: []pluginabi.SchedulerCandidate{
-			{ID: "second", Provider: "agy", Priority: 10, Attributes: map[string]string{agy.SessionHomeAttr: config.SessionHome(t.TempDir())}},
-			{ID: "original", Provider: "agy", Priority: 0, Attributes: map[string]string{agy.SessionHomeAttr: owner}},
-			{ID: "duplicate-home", Provider: "agy", Priority: -1, Attributes: map[string]string{agy.SessionHomeAttr: owner}},
-			{ID: "foreign", Provider: "openai", Priority: 20, Attributes: map[string]string{agy.SessionHomeAttr: "foreign"}},
+			{ID: "second", Provider: "agy", Priority: 10, Attributes: map[string]string{agytypes.SessionHomeAttr: config.SessionHome(t.TempDir())}},
+			{ID: "original", Provider: "agy", Priority: 0, Attributes: map[string]string{agytypes.SessionHomeAttr: owner}},
+			{ID: "duplicate-home", Provider: "agy", Priority: -1, Attributes: map[string]string{agytypes.SessionHomeAttr: owner}},
+			{ID: "foreign", Provider: "openai", Priority: 20, Attributes: map[string]string{agytypes.SessionHomeAttr: "foreign"}},
 		},
 	}
 
@@ -46,11 +46,11 @@ func TestConversationSchedulerOnlyOverridesNativeRequests(t *testing.T) {
 	if _, err := PickConversationAccount(pickReq); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
 		t.Fatalf("unavailable original should return a conflict: %v", err)
 	}
-	pickReq.Options.Headers.Set(agy.HandoffHeader, "true")
+	pickReq.Options.Headers.Set(agytypes.HandoffHeader, "true")
 	if pick, err := PickConversationAccount(pickReq); err != nil || pick.AuthID != "second" {
 		t.Fatalf("handoff selected %+v, error %v", pick, err)
 	}
-	pickReq.Candidates[0].Attributes[agy.SessionHomeAttr] = owner
+	pickReq.Candidates[0].Attributes[agytypes.SessionHomeAttr] = owner
 	if _, err := PickConversationAccount(pickReq); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
 		t.Fatalf("same-home duplicate should not count as an alternate: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestPrepareExecutionPinsOrReplaysConversation(t *testing.T) {
 		t.Fatalf("executor must enforce affinity even if the scheduler is bypassed: %v", err)
 	}
 	req.Headers = make(http.Header)
-	req.Headers.Set(agy.HandoffHeader, "true")
+	req.Headers.Set(agytypes.HandoffHeader, "true")
 	run, err = PrepareAgyExecution(req)
 	if err != nil || run.opts.ConversationID != "" || !strings.Contains(run.prompt, "Earlier question") || !strings.Contains(run.prompt, "Earlier answer") || !strings.Contains(run.prompt, "Next turn") {
 		t.Fatalf("handoff should clear the native ID and keep the transcript: %+v, %v", run, err)

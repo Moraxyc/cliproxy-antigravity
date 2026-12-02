@@ -12,6 +12,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -20,7 +21,7 @@ import (
 
 type AgyExecution struct {
 	cfg    config.Config
-	opts   agy.Options
+	opts   agytypes.Options
 	prompt string
 	// fullPrompt retains the un-staged prompt when prompt was replaced by
 	// FileHandoffPrompt, so count_tokens measures the real conversation even on
@@ -158,7 +159,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	if err != nil {
 		return pluginabi.ExecutorResponse{}, agy.HandleExecutionError(cfg, opts.NativeModel, err)
 	}
-	run.session.NativeID = agy.NonEmpty(result.ConversationID, run.session.NativeID)
+	run.session.NativeID = agytypes.NonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.ClientID()
 
 	payload, err := openai.MakeChatCompletionForFormat(req.Model, req.Payload, result, config.EffectiveToolCallFormat(cfg))
@@ -171,11 +172,11 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	}
 	headers := http.Header{"Content-Type": []string{"application/json"}}
 	if result.ConversationID != "" {
-		headers.Set(agy.ConversationHeader, result.ConversationID)
+		headers.Set(agytypes.ConversationHeader, result.ConversationID)
 	}
 	agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
 	if run.promptBytes > 0 {
-		headers.Set(agy.PromptBytesHeader, fmt.Sprintf("%d", run.promptBytes))
+		headers.Set(agytypes.PromptBytesHeader, fmt.Sprintf("%d", run.promptBytes))
 	}
 	metadata := map[string]any{
 		"agy_conversation_id": result.ConversationID,
@@ -186,7 +187,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	}
 	// Observable, not silent: clients can see that the turn was staged.
 	if run.stagedBytes > 0 {
-		headers.Set(agy.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
+		headers.Set(agytypes.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
 		metadata["agy_prompt_staged_bytes"] = run.stagedBytes
 	}
 	return pluginabi.ExecutorResponse{
@@ -252,7 +253,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	// large tool calls easily exceeds the 64KB default. 32MB keeps those events
 	// intact; bufio.Scanner drops lines beyond the limit instead of erroring.
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
-	var terminal *agy.Result
+	var terminal *agytypes.Result
 	var streamError string
 	// With client tools, hold text back whenever it could start or enter a tool-call block.
 	filter := openai.NewToolStreamFilterForFormat(opts.HasTools, config.EffectiveToolCallFormat(cfg))
@@ -262,7 +263,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		if line == "" {
 			continue
 		}
-		var event agy.StreamEvent
+		var event agytypes.StreamEvent
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
 			continue
 		}
@@ -298,7 +299,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 			}
 		default:
 			if event.Status != "" {
-				terminal = &agy.Result{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
+				terminal = &agytypes.Result{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
 				updateConversationID(event.ConversationID)
 			}
 		}
@@ -334,7 +335,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
-		msg := agy.NonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
+		msg := agytypes.NonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
 		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(msg), stderr.String())))
 		return
 	}

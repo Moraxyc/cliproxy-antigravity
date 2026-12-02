@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
@@ -360,12 +361,12 @@ func CachedNativeMapping(cfg config.Config) map[string]string {
 	return builtinMapping
 }
 
-func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (Options, string) {
+func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (agytypes.Options, string) {
 	var chatReq struct {
 		Model           string            `json:"model"`
 		Tools           []json.RawMessage `json:"tools,omitempty"`
 		ReasoningEffort string            `json:"reasoning_effort,omitempty"`
-		ConversationFields
+		agytypes.ConversationFields
 	}
 	_ = json.Unmarshal(req.Payload, &chatReq)
 
@@ -438,18 +439,18 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (Op
 		effort = ""
 	}
 
-	return Options{
-		ConversationID:  RequestConversationID(chatReq.ConversationFields, req.Headers, req.Metadata),
+	return agytypes.Options{
+		ConversationID:  agytypes.RequestConversationID(chatReq.ConversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
 	}, requestedModel
 }
 
-func ResolveExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) Options {
+func ResolveExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) agytypes.Options {
 	return ResolveExecutionOptionsWithContext(context.Background(), req, cfg, true)
 }
 
-func ResolveExecutionOptionsWithContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, discover bool) Options {
+func ResolveExecutionOptionsWithContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, discover bool) agytypes.Options {
 	opts, requestedModel := ParseExecutionOptions(req, cfg)
 	opts.NativeModel = ResolveNativeModelWithContext(ctx, requestedModel, cfg, discover)
 	return opts

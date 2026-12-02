@@ -14,6 +14,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -114,18 +115,18 @@ func ParseConversation(id string) (ConversationRef, error) {
 }
 
 func ParseHandoff(headers http.Header) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(headers.Get(agy.HandoffHeader))) {
+	switch strings.ToLower(strings.TrimSpace(headers.Get(agytypes.HandoffHeader))) {
 	case "true":
 		return true, nil
 	case "", "false":
 		return false, nil
 	default:
-		return false, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agy.HandoffHeader+" must be true or false.", http.StatusBadRequest)
+		return false, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agytypes.HandoffHeader+" must be true or false.", http.StatusBadRequest)
 	}
 }
 
 func ownerUnavailable() error {
-	return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "The Antigravity account for this conversation is unavailable. Retry when it is available, or use "+agy.HandoffHeader+": true and send the chat history to continue on another account.", http.StatusConflict)
+	return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "The Antigravity account for this conversation is unavailable. Retry when it is available, or use "+agytypes.HandoffHeader+": true and send the chat history to continue on another account.", http.StatusConflict)
 }
 
 func alternateUnavailable() error {
@@ -142,7 +143,7 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	if !agy.ContainsFold(req.Providers, config.ProviderID) && !strings.EqualFold(req.Provider, config.ProviderID) {
 		return pluginabi.SchedulerResponse{}, nil
 	}
-	id := agy.RequestConversationID(agy.ConversationFields{}, req.Options.Headers, req.Options.Metadata)
+	id := agytypes.RequestConversationID(agytypes.ConversationFields{}, req.Options.Headers, req.Options.Metadata)
 	handoff, err := ParseHandoff(req.Options.Headers)
 	if err != nil {
 		return pluginabi.SchedulerResponse{}, err
@@ -152,7 +153,7 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 			return pluginabi.SchedulerResponse{}, handoffNeedsID()
 		}
 		if config.Current().IsACPFat() {
-			if tKey := strings.TrimSpace(req.Options.Headers.Get(agy.ACPAffinityHeader)); tKey != "" {
+			if tKey := strings.TrimSpace(req.Options.Headers.Get(agytypes.ACPAffinityHeader)); tKey != "" {
 				if homeHash := acp.LookupAffinity(tKey); homeHash != "" {
 					var best pluginabi.SchedulerResponse
 					var priority int
@@ -160,7 +161,7 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 						if candidate.ID == "" || !strings.EqualFold(candidate.Provider, config.ProviderID) {
 							continue
 						}
-						if candidate.Attributes[agy.SessionHomeAttr] != homeHash {
+						if candidate.Attributes[agytypes.SessionHomeAttr] != homeHash {
 							continue
 						}
 						if !best.Handled || candidate.Priority > priority || (candidate.Priority == priority && candidate.ID < best.AuthID) {
@@ -182,7 +183,7 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	var best pluginabi.SchedulerResponse
 	var priority int
 	for _, candidate := range req.Candidates {
-		home := candidate.Attributes[agy.SessionHomeAttr]
+		home := candidate.Attributes[agytypes.SessionHomeAttr]
 		if candidate.ID == "" || !strings.EqualFold(candidate.Provider, config.ProviderID) || home == "" {
 			continue
 		}
@@ -207,16 +208,16 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 // ConversationRoutingHeaders copies routing hints from the request body into headers
 // because the scheduler sees headers and metadata, not the JSON body.
 func ConversationRoutingHeaders(body []byte) http.Header {
-	id := agy.RequestConversationID(agy.ReadConversationFields(body), nil, nil)
+	id := agytypes.RequestConversationID(agytypes.ReadConversationFields(body), nil, nil)
 	if strings.HasPrefix(id, conversationPrefix) {
-		return http.Header{http.CanonicalHeaderKey(agy.ConversationHeader): []string{id}}
+		return http.Header{http.CanonicalHeaderKey(agytypes.ConversationHeader): []string{id}}
 	}
 	if config.Current().IsACPFat() && len(body) > 0 && acp.HasAffinity() {
 		if chatReq, err := openai.DecodeRequest(body); err == nil {
 			if last := openai.LastAssistantIndex(chatReq.Messages); last >= 0 && last < len(chatReq.Messages)-1 {
 				tKey := acp.TranscriptKey(chatReq.Tools, chatReq.Messages[:last+1])
 				if acp.LookupAffinity(tKey) != "" {
-					return http.Header{http.CanonicalHeaderKey(agy.ACPAffinityHeader): []string{tKey}}
+					return http.Header{http.CanonicalHeaderKey(agytypes.ACPAffinityHeader): []string{tKey}}
 				}
 			}
 		}

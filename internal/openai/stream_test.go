@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
 func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 	for _, response := range []string{"", "   \n\t "} {
-		_, err := MakeChatCompletion("agy/gemini-4-argon-high", nil, nil, agy.Result{
+		_, err := MakeChatCompletion("agy/gemini-4-argon-high", nil, nil, agytypes.Result{
 			Status:   "SUCCESS",
 			Response: response,
 		})
@@ -33,7 +33,7 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
-	raw, err := MakeChatCompletion("gemini-3.8-flash-high", nil, nil, agy.Result{
+	raw, err := MakeChatCompletion("gemini-3.8-flash-high", nil, nil, agytypes.Result{
 		Status:   "SUCCESS",
 		Response: "```tool_calls\n[{\"name\":\"search\",\"arguments\":{\"query\":\"golang\"}}]\n```",
 	})
@@ -60,11 +60,11 @@ func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsUsageAndConversation(t *testing.T) {
-	raw, err := MakeChatCompletion("agy/test", nil, nil, agy.Result{
+	raw, err := MakeChatCompletion("agy/test", nil, nil, agytypes.Result{
 		ConversationID: "conv-xyz-99",
 		Status:         "SUCCESS",
 		Response:       "done",
-		Usage: agy.Usage{
+		Usage: agytypes.Usage{
 			InputTokens: 10, OutputTokens: 5, ThinkingTokens: 2, CacheReadTokens: 3, TotalTokens: 15,
 		},
 	})

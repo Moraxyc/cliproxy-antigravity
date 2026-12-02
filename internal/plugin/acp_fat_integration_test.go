@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -257,15 +257,15 @@ func TestACPAccountAffinityRoutingAndSoftFailover(t *testing.T) {
 		},
 	})
 	headers := ConversationRoutingHeaders(payload2)
-	if headers.Get(agy.ACPAffinityHeader) == "" {
-		t.Fatalf("expected %s routing header for ACP follow-up, got %v", agy.ACPAffinityHeader, headers)
+	if headers.Get(agytypes.ACPAffinityHeader) == "" {
+		t.Fatalf("expected %s routing header for ACP follow-up, got %v", agytypes.ACPAffinityHeader, headers)
 	}
 
 	pickReq := pluginabi.SchedulerRequest{
 		Providers: []string{"agy"},
 		Candidates: []pluginabi.SchedulerCandidate{
-			{ID: "acc1", Provider: "agy", Priority: 10, Attributes: map[string]string{agy.SessionHomeAttr: config.SessionHome(home1)}},
-			{ID: "acc2", Provider: "agy", Priority: 0, Attributes: map[string]string{agy.SessionHomeAttr: config.SessionHome(home2)}},
+			{ID: "acc1", Provider: "agy", Priority: 10, Attributes: map[string]string{agytypes.SessionHomeAttr: config.SessionHome(home1)}},
+			{ID: "acc2", Provider: "agy", Priority: 0, Attributes: map[string]string{agytypes.SessionHomeAttr: config.SessionHome(home2)}},
 		},
 	}
 	pickReq.Options.Headers = headers
@@ -283,7 +283,7 @@ func TestACPAccountAffinityRoutingAndSoftFailover(t *testing.T) {
 
 	acp.ResetSessionIndexForTest(indexDir)
 	headersAfterRestart := ConversationRoutingHeaders(payload2)
-	if headersAfterRestart.Get(agy.ACPAffinityHeader) == "" {
+	if headersAfterRestart.Get(agytypes.ACPAffinityHeader) == "" {
 		t.Fatalf("expected persisted ACP affinity header after restart")
 	}
 	pickReq.Options.Headers = headersAfterRestart
@@ -295,8 +295,8 @@ func TestACPAccountAffinityRoutingAndSoftFailover(t *testing.T) {
 	printCfg := config.Current()
 	printCfg.Mode = config.ModePrint
 	SetConfig(printCfg)
-	if h := ConversationRoutingHeaders(payload2); h.Get(agy.ACPAffinityHeader) != "" {
-		t.Fatalf("print mode must not emit %s, got %v", agy.ACPAffinityHeader, h)
+	if h := ConversationRoutingHeaders(payload2); h.Get(agytypes.ACPAffinityHeader) != "" {
+		t.Fatalf("print mode must not emit %s, got %v", agytypes.ACPAffinityHeader, h)
 	}
 }
 
@@ -522,7 +522,7 @@ func TestACPSystemPromptSanitizeAndToggle(t *testing.T) {
 		t.Fatalf("user prompt should not be mutated by systemPrompt sanitizer: %.300s", promptLine)
 	}
 
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
 	cfg2 := cfg
 	cfg2.SensitiveWords = []string{"system-directive"}
 	if acp.ConvScope(cfg, opts) == acp.ConvScope(cfg2, opts) {
@@ -565,7 +565,7 @@ func TestToolCallFormatConfigAndConvScope(t *testing.T) {
 	if err != nil || config.EffectiveToolCallFormat(cfgJSON) != config.ToolCallFormatJSON {
 		t.Fatalf("top-level json: cfg=%q err=%v", cfgJSON.ToolCallFormat, err)
 	}
-	opts := agy.Options{NativeModel: "gemini-4-neon-high", ReasoningEffort: "high"}
+	opts := agytypes.Options{NativeModel: "gemini-4-neon-high", ReasoningEffort: "high"}
 	if acp.ConvScope(cfgDefault, opts) == acp.ConvScope(cfgJSON, opts) {
 		t.Fatalf("ConvScope did not change when tool_call_format changed")
 	}

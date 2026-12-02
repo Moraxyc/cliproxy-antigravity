@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -30,18 +31,18 @@ type thinPlan struct {
 	tools      []json.RawMessage
 	messages   []openai.Message
 	chatReq    openai.CompletionRequest
-	opts       agy.Options
+	opts       agytypes.Options
 	cfg        config.Config
 	debug      string
 	callbackID string
 	mediaRefs  []string
 }
 
-func buildThinBlocks(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
+func buildThinBlocks(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
 	return buildThinBlocksWithCallback("", chatReq, opts, cfg)
 }
 
-func buildThinBlocksWithCallback(callbackID string, chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
+func buildThinBlocksWithCallback(callbackID string, chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
 	var attachments []media.PromptBlock
 	prompt, err := openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, config.ToolCallFormatJSON)
 	if err != nil {
@@ -80,7 +81,7 @@ func (p *thinPlan) Release() {
 	}
 }
 
-func planThinRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config.Config) (*thinPlan, error) {
+func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*thinPlan, error) {
 	chatReq, err := openai.DecodeRequest(req.Payload)
 	if err != nil {
 		return nil, err
@@ -166,7 +167,7 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 	PutConv(key, conv)
 }
 
-func runThin(parentCtx context.Context, cfg config.Config, opts agy.Options, plan *thinPlan, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agy.Result, *Conv, error) {
+func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -189,7 +190,7 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agy.Options, pla
 	return result, conv, err
 }
 
-func runThinOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *thinPlan, onDelta func(string) error, onPromptStart func(), reuse *Conv) (agy.Result, *Conv, error, bool) {
+func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta func(string) error, onPromptStart func(), reuse *Conv) (agytypes.Result, *Conv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var blocks []media.PromptBlock
@@ -199,25 +200,25 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan 
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
 		if !c.alive() {
-			return agy.Result{}, nil, errors.New("resident agy of the reused session exited"), true
+			return agytypes.Result{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
 	} else {
 		var err error
 		if c, err = Acquire(cfg); err != nil {
-			return agy.Result{}, nil, err, false
+			return agytypes.Result{}, nil, err, false
 		}
 		c.busy.Add(1)
 		defer c.busy.Add(-1)
 		if blocks, err = plan.ensureFull(); err != nil {
-			return agy.Result{}, nil, err, false
+			return agytypes.Result{}, nil, err, false
 		}
 		info, err := c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), "")
 		if err != nil {
-			return agy.Result{}, nil, c.wrapErr(err), !c.alive()
+			return agytypes.Result{}, nil, c.wrapErr(err), !c.alive()
 		}
 		sessionID = info.SessionID
 		if err, retryable := setSessionModel(ctx, c, sessionID, opts, info.modelSet(), true); err != nil {
-			return agy.Result{}, nil, err, retryable
+			return agytypes.Result{}, nil, err, retryable
 		}
 	}
 
@@ -234,26 +235,26 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan 
 	return result, &Conv{client: c, sessionID: sessionID}, nil, false
 }
 
-func executeThinNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+func executeThinNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
 	return executeThinNonStreamContext(context.Background(), req, cfg, opts)
 }
 
-func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
 	plan, err := planThinRequest(req, opts, cfg)
 	if err != nil {
-		return agy.Result{}, err
+		return agytypes.Result{}, err
 	}
 	defer plan.Release()
 
 	result, conv, err := runThin(parentCtx, cfg, opts, plan, nil, nil, nil)
 	if err != nil {
-		return agy.Result{}, err
+		return agytypes.Result{}, err
 	}
 	if acpErr := ClassifyWarningReply(result.Response); acpErr != nil {
 		if conv != nil {
 			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		}
-		return agy.Result{}, acpErr
+		return agytypes.Result{}, acpErr
 	}
 	declared := openai.DeclaredToolNames(req.Payload)
 	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, nil, config.ToolCallFormatJSON)
@@ -262,7 +263,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 	return result, nil
 }
 
-func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) {
 	plan, err := planThinRequest(req, opts, cfg)
 	if err != nil {
 		openai.StreamClose(req.StreamID, err)
@@ -272,7 +273,7 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 
 	runACPStream(
 		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false,
-		func(ctx context.Context, onDelta, _ func(string) error, onPromptStart func(), canRetry func() bool) (agy.Result, *Conv, error) {
+		func(ctx context.Context, onDelta, _ func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 			return runThin(ctx, cfg, opts, plan, onDelta, onPromptStart, canRetry)
 		},
 		plan.retainConv,

@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -43,13 +43,13 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 			{ID: "gemini-4-hydrogen-max"},
 		},
 	}
-	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}, models); got != "gemini-4-hydrogen-xhigh" {
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}, models); got != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("got %q, want gemini-4-hydrogen-xhigh", got)
 	}
-	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "max"}, models); got != "gemini-4-hydrogen-max" {
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "max"}, models); got != "gemini-4-hydrogen-max" {
 		t.Fatalf("got %q, want gemini-4-hydrogen-max", got)
 	}
-	if got := acpModelChoice(agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
 		t.Fatalf("missing variant should fall back to base model, got %q", got)
 	}
 }
@@ -104,7 +104,7 @@ func TestACPPlanSessionReuseSkipsHistoricalAttachmentFetch(t *testing.T) {
 	cfg := config.Default()
 	cfg.Mode = config.ModeACPFat
 	cfg.Workdir = t.TempDir()
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
 
 	turn1Payload := []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[
 		{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://expired.example.com/gone.png"}}]}
@@ -168,7 +168,7 @@ func TestACPFollowUpMediaFailureKeepsRetainedSessionAndWorkdirScope(t *testing.T
 	cfgA.Workdir = t.TempDir()
 	cfgB := cfgA
 	cfgB.Workdir = t.TempDir()
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
 
 	if ConvScope(cfgA, opts) == ConvScope(cfgB, opts) {
 		t.Fatal("expected ConvScope to isolate conversations across different workdirs")
@@ -314,7 +314,7 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 		config.Set(config.Default())
 	})
 	cfg := config.Current()
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
 
 	blob := strings.Repeat("x", 30000)
 	fullReq := pluginabi.ExecutorRequest{
@@ -376,7 +376,7 @@ func TestACPStageWithoutWorkdirReturns413(t *testing.T) {
 		Model:   "agy/gemini-4-hydrogen",
 		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + strings.Repeat("x", 30000) + `"}]}`),
 	}
-	_, err := PlanRequest(req, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
+	_, err := PlanRequest(req, agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
 	var pe *pluginabi.Error
 	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 when an oversized ACP prompt cannot be staged, got %v", err)

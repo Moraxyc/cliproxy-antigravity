@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -330,7 +331,7 @@ func TestPromptForTokenCountUsesFullPromptOnManagedResumeAndHandoff(t *testing.T
 	}
 
 	headers := http.Header{}
-	headers.Set(agy.HandoffHeader, "true")
+	headers.Set(agytypes.HandoffHeader, "true")
 	handoffReq := pluginabi.ExecutorRequest{
 		Model:        "agy/default",
 		AuthID:       "auth-2",
@@ -389,7 +390,7 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 
 	run := AgyExecution{
 		cfg:    config.Config{BinaryPath: bin, PrintTimeout: "30s"},
-		opts:   agy.Options{OutputFormat: "stream-json"},
+		opts:   agytypes.Options{OutputFormat: "stream-json"},
 		prompt: "hi",
 	}
 	req := pluginabi.ExecutorRequest{StreamID: "s-keepalive-err", Model: "agy/default"}

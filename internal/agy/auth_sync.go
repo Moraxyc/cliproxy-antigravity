@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -68,7 +69,7 @@ func listAgyAuthRecords(authDir string) (records []agyAuthRecord, allNames []str
 			if entry.Name != "" {
 				allNames = append(allNames, entry.Name)
 			}
-			provider := NonEmpty(entry.Provider, entry.Type)
+			provider := agytypes.NonEmpty(entry.Provider, entry.Type)
 			var (
 				meta    rawAuthMeta
 				hasMeta bool
@@ -90,7 +91,7 @@ func listAgyAuthRecords(authDir string) (records []agyAuthRecord, allNames []str
 			records = append(records, agyAuthRecord{
 				Name:           entry.Name,
 				Path:           entry.Path,
-				Email:          NonEmpty(entry.Email, meta.Email),
+				Email:          agytypes.NonEmpty(entry.Email, meta.Email),
 				Home:           meta.Home,
 				Disabled:       entry.Disabled || (entry.AuthIndex == "" && meta.Disabled),
 				Unavailable:    entry.Unavailable,

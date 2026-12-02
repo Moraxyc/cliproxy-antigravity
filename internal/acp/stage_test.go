@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -84,7 +84,7 @@ func TestACPStagedPromptSanitizesControlBytesAndMatchesSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocks, mediaPaths, stagedPath, err := BuildBlocks(chatReq, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
+	blocks, mediaPaths, stagedPath, err := BuildBlocks(chatReq, agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestACPStagedPromptSanitizesControlBytesAndMatchesSize(t *testing.T) {
 	ResetSessionIndexForTest(t.TempDir())
 	t.Cleanup(func() { ResetSessionIndexForTest("") })
 	followCfg := config.Config{BinaryPath: "agy", Mode: config.ModeACPFat, Workdir: t.TempDir(), AccountHome: "/run/agy/alice", MaxPromptBytes: 512, MaxPromptAction: config.PromptActionStage}
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
 	prior := []openai.Message{
 		{Role: "user", Content: json.RawMessage(`"hi"`)},
 		{Role: "assistant", Content: json.RawMessage(`"ok"`)},
@@ -159,7 +159,7 @@ func TestACPStagedAndFollowUpHandoffScopeToolsBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocks, _, mediaPaths, stagedPath, err := BuildBlocksFor(req, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg, false)
+	blocks, _, mediaPaths, stagedPath, err := BuildBlocksFor(req, agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg, false)
 	if err != nil {
 		t.Fatal(err)
 	}

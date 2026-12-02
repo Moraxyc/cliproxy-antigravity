@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -17,7 +18,7 @@ type acpStreamRunner func(
 	onThought func(string) error,
 	onPromptStart func(),
 	canRetry func() bool,
-) (agy.Result, *Conv, error)
+) (agytypes.Result, *Conv, error)
 
 type acpRetainFunc func(conv *Conv, fullResponse, retainedContent string, toolCalls []openai.ToolCall, isToolCall bool)
 
@@ -26,7 +27,7 @@ func runACPStream(
 	parentCtx context.Context,
 	req pluginabi.ExecutorRequest,
 	cfg config.Config,
-	opts agy.Options,
+	opts agytypes.Options,
 	toolFormat string,
 	forwardThought bool,
 	run acpStreamRunner,

@@ -13,6 +13,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -307,7 +308,7 @@ func TestACPFailedResumeReplaysInFull(t *testing.T) {
 	cfg = config.Current()
 	cfg.AccountHome = acctHome
 	key := acp.ConvKey(
-		acp.ConvScope(cfg, agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high"}),
+		acp.ConvScope(cfg, agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high"}),
 		nil,
 		[]openai.Message{
 			{Role: "user", Content: json.RawMessage(`"hello"`)},
@@ -457,7 +458,7 @@ done
 	if peNonStream.HTTPStatus != http.StatusTooManyRequests || peNonStream.RetryAfterSeconds != 5519 {
 		t.Fatalf("unexpected non-stream ACP error: %#v", peNonStream)
 	}
-	if acp.TakeSavedSession(acp.ConvKey(acp.ConvScope(streamCfg, agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}), nil, []openai.Message{{Role: "user", Content: json.RawMessage(`"hi"`)}})) != "" {
+	if acp.TakeSavedSession(acp.ConvKey(acp.ConvScope(streamCfg, agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}), nil, []openai.Message{{Role: "user", Content: json.RawMessage(`"hi"`)}})) != "" {
 		t.Fatal("failed ACP turn must not be retained in session index")
 	}
 }
@@ -563,7 +564,7 @@ done
 		Model:          "agy/default",
 		Payload:        []byte(`{"model":"agy/default","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
 	}
-	acp.ExecuteStream(streamReq, cfg, agy.Options{NativeModel: "gemini-4-hydrogen"})
+	acp.ExecuteStream(streamReq, cfg, agytypes.Options{NativeModel: "gemini-4-hydrogen"})
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 )
 
 func TestExtractToolCalls(t *testing.T) {
@@ -223,7 +223,7 @@ func TestResolveToolNameSkipsAmbiguousNamespace(t *testing.T) {
 }
 
 func TestNormalizeToolCallsRewritesAlias(t *testing.T) {
-	raw, err := MakeChatCompletion("agy/test", []string{"read", "subagent"}, nil, agy.Result{
+	raw, err := MakeChatCompletion("agy/test", []string{"read", "subagent"}, nil, agytypes.Result{
 		Status:   "SUCCESS",
 		Response: "```tool_calls\n[{\"name\":\"Agent\",\"arguments\":{\"agent\":\"scout\",\"task\":\"look\"}}]\n```",
 	})

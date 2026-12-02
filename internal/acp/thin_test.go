@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -22,16 +22,16 @@ func TestUseACPAcceptsAllACPModes(t *testing.T) {
 	for _, mode := range []string{config.ModeACP, config.ModeACPThin, config.ModeACPFat} {
 		cfg := config.Default()
 		cfg.Mode = mode
-		if !UseACP(cfg, agy.Options{}) {
+		if !UseACP(cfg, agytypes.Options{}) {
 			t.Fatalf("mode %q should use ACP", mode)
 		}
-		if UseACP(cfg, agy.Options{ConversationID: "agy.v1.abc"}) {
+		if UseACP(cfg, agytypes.Options{ConversationID: "agy.v1.abc"}) {
 			t.Fatalf("mode %q with conversation_id must stay on print", mode)
 		}
 	}
 	cfg := config.Default()
 	cfg.Mode = config.ModePrint
-	if UseACP(cfg, agy.Options{}) {
+	if UseACP(cfg, agytypes.Options{}) {
 		t.Fatal("mode print must not use ACP")
 	}
 }
@@ -52,7 +52,7 @@ func TestThinConvKeyAndScopeIsolation(t *testing.T) {
 		t.Fatal("fat ConvKey must ignore Magic Context tags")
 	}
 
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high"}
 	cfgAlias := config.Default()
 	cfgAlias.Mode = config.ModeACP
 	cfgThin := config.Default()
@@ -83,7 +83,7 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 	cfg := config.Default()
 	cfg.Mode = config.ModeACPThin
 	cfg.ToolCallFormat = config.ToolCallFormatTag
-	blocks, paths, err := buildThinBlocks(chatReq, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
+	blocks, paths, err := buildThinBlocks(chatReq, agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 
 func TestThinPlanOversizedStageVsError(t *testing.T) {
 	workdir := t.TempDir()
-	opts := agy.Options{NativeModel: "gemini-4-hydrogen"}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
 	blob := strings.Repeat("x", 30000)
 	fullReq := pluginabi.ExecutorRequest{
 		Model:   "agy/gemini-4-hydrogen",

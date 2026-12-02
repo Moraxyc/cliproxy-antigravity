@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
@@ -452,10 +453,10 @@ func QuotaFetchFromLimits(limits *Limits) pluginabi.QuotaFetchResponse {
 				remaining = *b.RemainingFraction
 			}
 			group.Buckets = append(group.Buckets, pluginabi.QuotaBucket{
-				Window:            NonEmpty(b.Window, b.ID),
+				Window:            agytypes.NonEmpty(b.Window, b.ID),
 				RemainingFraction: remaining,
 				ResetTime:         b.ResetTime,
-				Description:       NonEmpty(b.Description, b.Name),
+				Description:       agytypes.NonEmpty(b.Description, b.Name),
 			})
 		}
 		out.Groups = append(out.Groups, group)

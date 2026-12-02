@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -176,13 +177,13 @@ func ClassifyError(err error, stderr string) error {
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable, retryAfter)
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
-			return pluginabi.NewError("agy_authentication_error", NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
-			return pluginabi.NewError("agy_permission_denied", NonEmpty(msg, "Antigravity denied the request"), http.StatusForbidden)
+			return pluginabi.NewError("agy_permission_denied", agytypes.NonEmpty(msg, "Antigravity denied the request"), http.StatusForbidden)
 		case structured.Status == "DEADLINE_EXCEEDED" || structured.Reason == "print_timeout":
-			return &pluginabi.Error{Code: "agy_timeout", Message: NonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
+			return &pluginabi.Error{Code: "agy_timeout", Message: agytypes.NonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
 		case structured.ErrorCode >= 500 && structured.ErrorCode <= 599:
-			return &pluginabi.Error{Code: "agy_upstream_error", Message: NonEmpty(msg, "Antigravity upstream error"), HTTPStatus: http.StatusBadGateway, Retryable: structured.Retryable}
+			return &pluginabi.Error{Code: "agy_upstream_error", Message: agytypes.NonEmpty(msg, "Antigravity upstream error"), HTTPStatus: http.StatusBadGateway, Retryable: structured.Retryable}
 		}
 	}
 
@@ -190,13 +191,13 @@ func ClassifyError(err error, stderr string) error {
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
 		return classify429(msg, lower, false, true, retryAfter)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
-		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
+		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agytypes.NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):
-		return pluginabi.NewError(pluginabi.ErrorCodeModelNotFound, NonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
+		return pluginabi.NewError(pluginabi.ErrorCodeModelNotFound, agytypes.NonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "log back in"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "authentication"), strings.Contains(lower, "credential"):
-		return pluginabi.NewError("agy_authentication_error", NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+		return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 	default:
-		return &pluginabi.Error{Code: "agy_execution_error", Message: NonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
+		return &pluginabi.Error{Code: "agy_execution_error", Message: agytypes.NonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
 	}
 }
 
@@ -211,7 +212,7 @@ func classify429(msg, lower string, resourceExhausted, retryable bool, retryAfte
 	}
 	return &pluginabi.Error{
 		Code:              code,
-		Message:           NonEmpty(msg, "Antigravity quota or rate limit reached"),
+		Message:           agytypes.NonEmpty(msg, "Antigravity quota or rate limit reached"),
 		HTTPStatus:        http.StatusTooManyRequests,
 		Retryable:         retryable,
 		RetryAfterSeconds: retryAfter,
