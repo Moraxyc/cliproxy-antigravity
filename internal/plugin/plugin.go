@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,13 +39,17 @@ func ReconcileAccounts() {
 // ResolveExecutionOptionsForRequest decides between ACP and print mode before model discovery
 // so requests with a conversation_id never start or wait on a resident ACP process.
 func ResolveExecutionOptionsForRequest(req pluginabi.ExecutorRequest, cfg config.Config) (agy.Options, bool) {
+	return ResolveExecutionOptionsForRequestContext(context.Background(), req, cfg)
+}
+
+func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config) (agy.Options, bool) {
 	opts, requestedModel := agy.ParseExecutionOptions(req, cfg)
 	isACP := acp.UseACP(cfg, opts)
 	modelCfg := cfg
 	if !isACP {
 		modelCfg.Mode = config.ModePrint
 	}
-	opts.NativeModel = agy.ResolveNativeModelWithDiscovery(requestedModel, modelCfg, true)
+	opts.NativeModel = agy.ResolveNativeModelWithContext(ctx, requestedModel, modelCfg, true)
 	return opts, isACP
 }
 
@@ -73,7 +78,9 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			agy.SetAuthDir(agy.ResolveAuthDir(req.ConfigYAML))
 		}
 		agy.EnsureAuthFile(req.ConfigYAML, cfg)
-		return pluginabi.OKEnvelope(PluginRegistrationForSchema(req.SchemaVersion))
+		reg := PluginRegistrationForSchema(req.SchemaVersion)
+		pluginabi.SetNegotiatedSchemaVersion(reg.SchemaVersion)
+		return pluginabi.OKEnvelope(reg)
 
 	case pluginabi.MethodModelRegister:
 		return pluginabi.OKEnvelope(pluginabi.ModelRegistrationResponse{
@@ -97,8 +104,13 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		models, _, ok := agy.LoadCatalog(cfg)
+		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+		defer stopWatch()
+		models, _, ok := agy.LoadCatalogContext(watchCtx, cfg)
 		if !ok {
+			if watchCtx.Err() != nil {
+				return nil, agy.ClassifyError(watchCtx.Err(), "")
+			}
 			return nil, pluginabi.NewRetryableError("agy_model_discovery_failed", "agy listed no models for "+agy.NonEmpty(cfg.AccountHome, "the process home"), http.StatusServiceUnavailable)
 		}
 		ReconcileAccounts()
@@ -288,8 +300,13 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		if !cfg.LimitsTracking {
 			return nil, pluginabi.NewError("limits_tracking_disabled", "limits tracking is disabled in the cliproxy-antigravity configuration", http.StatusServiceUnavailable)
 		}
-		limits, _, err := agy.CurrentLimits(cfg)
+		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+		defer stopWatch()
+		limits, _, err := agy.CurrentLimitsContext(watchCtx, cfg)
 		if limits == nil {
+			if watchCtx.Err() != nil {
+				return nil, agy.ClassifyError(watchCtx.Err(), "")
+			}
 			if err == nil {
 				err = errors.New("Antigravity usage limits are unavailable")
 			}

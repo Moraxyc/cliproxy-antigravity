@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 
@@ -37,17 +36,25 @@ type AgyExecution struct {
 }
 
 func PrepareAgyExecution(req pluginabi.ExecutorRequest) (AgyExecution, error) {
-	return PrepareAgyExecutionWithOptions(req, true, true)
+	return PrepareAgyExecutionWithContext(context.Background(), req, true, true)
+}
+
+func PrepareAgyExecutionContext(ctx context.Context, req pluginabi.ExecutorRequest) (AgyExecution, error) {
+	return PrepareAgyExecutionWithContext(ctx, req, true, true)
 }
 
 func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, applyPromptLimit bool) (AgyExecution, error) {
+	return PrepareAgyExecutionWithContext(context.Background(), req, discover, applyPromptLimit)
+}
+
+func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorRequest, discover, applyPromptLimit bool) (AgyExecution, error) {
 	cfg, err := config.WithAccount(config.Current(), req.AuthMetadata)
 	if err != nil {
 		return AgyExecution{}, err
 	}
 	// Print execution and count_tokens never need an ACP resident for model resolution.
 	cfg.Mode = config.ModePrint
-	opts := agy.ResolveExecutionOptionsWithDiscovery(req, cfg, discover)
+	opts := agy.ResolveExecutionOptionsWithContext(ctx, req, cfg, discover)
 	session := ConversationRef{Home: config.SessionHome(cfg.AccountHome), Managed: req.AuthID != ""}
 	nativeID, handoff, err := ResolveConversation(opts.ConversationID, req.Headers, session)
 	if err != nil {
@@ -72,7 +79,7 @@ func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, app
 	run := AgyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == config.PromptActionError {
-			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 			return AgyExecution{}, openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
 		staged, buildErr := openai.BuildChatPromptWithAttachments(chatReq, nativeID, cfg.Workdir, true, nil, toolFormat)
@@ -84,22 +91,25 @@ func PrepareAgyExecutionWithOptions(req pluginabi.ExecutorRequest, discover, app
 		if writeErr != nil {
 			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
-		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+		pluginabi.HostLog(req.HostCallbackID, "info", fmt.Sprintf("staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(staged), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 		run.prompt = openai.FileHandoffPrompt(path, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		run.stagedBytes = len(staged)
 		run.cleanup = func() { openai.RemoveStagedPrompt(path) }
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {
-		log.Printf("cliproxy-antigravity: warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+		pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(prompt), "model": opts.NativeModel})
 	}
 	return run, nil
 }
 
 func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse, error) {
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+
 	cfg, err := config.WithAccount(config.Current(), req.AuthMetadata)
 	if err != nil {
 		return pluginabi.ExecutorResponse{}, err
 	}
-	opts, isACP := ResolveExecutionOptionsForRequest(req, cfg)
+	opts, isACP := ResolveExecutionOptionsForRequestContext(watchCtx, req, cfg)
 	if isACP {
 		if err := acp.BeginWork(); err != nil {
 			return pluginabi.ExecutorResponse{}, err
@@ -108,7 +118,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		if err := agy.CheckModelLimits(cfg, opts.NativeModel); err != nil {
 			return pluginabi.ExecutorResponse{}, err
 		}
-		result, err := acp.ExecuteNonStream(req, cfg, opts)
+		result, err := acp.ExecuteNonStreamContext(watchCtx, req, cfg, opts)
 		if err != nil {
 			return pluginabi.ExecutorResponse{}, agy.HandleExecutionError(cfg, opts.NativeModel, err)
 		}
@@ -130,7 +140,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		}, nil
 	}
 
-	run, err := PrepareAgyExecution(req)
+	run, err := PrepareAgyExecutionContext(watchCtx, req)
 	if err != nil {
 		return pluginabi.ExecutorResponse{}, err
 	}
@@ -141,7 +151,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		}
 		return pluginabi.ExecutorResponse{}, err
 	}
-	result, _, err := agy.RunJSON(cfg, opts, run.prompt)
+	result, _, err := agy.RunJSONContext(watchCtx, cfg, opts, run.prompt)
 	if run.cleanup != nil {
 		run.cleanup()
 	}
@@ -193,7 +203,9 @@ func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
 	streamID := req.StreamID
 	cfg, opts := run.cfg, run.opts
 
-	ctx, cancel := context.WithTimeout(context.Background(), agy.CommandTimeout(cfg))
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	ctx, cancel := context.WithTimeout(watchCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 	cmd, err := agy.NewCommand(ctx, cfg, opts, run.prompt)
 	if err != nil {
@@ -292,8 +304,8 @@ func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
 		out.CloseError(kErr)
 		return
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		out.CloseError(agy.ClassifyError(ctx.Err(), stderr.String()))
+	if ctxErr := pluginabi.ContextErr(ctx); errors.Is(ctxErr, context.Canceled) || errors.Is(ctxErr, context.DeadlineExceeded) {
+		out.CloseError(agy.ClassifyError(ctxErr, stderr.String()))
 		return
 	}
 	if scanErr != nil {

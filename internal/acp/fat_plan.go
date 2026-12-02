@@ -2,7 +2,7 @@ package acp
 
 import (
 	"encoding/json"
-	"log"
+	"fmt"
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
@@ -41,6 +41,7 @@ type Plan struct {
 	opts        agy.Options
 	cfg         config.Config
 	debug       string
+	callbackID  string
 	mediaRefs   []string
 }
 
@@ -51,6 +52,10 @@ func BuildBlocks(chatReq openai.CompletionRequest, opts agy.Options, cfg config.
 }
 
 func BuildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config, splitSystem bool) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
+	return buildBlocksFor(chatReq, opts, cfg, splitSystem, "")
+}
+
+func buildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
 	var attachments []media.PromptBlock
 	var prompt string
 	toolFormat := config.EffectiveToolCallFormat(cfg)
@@ -71,7 +76,7 @@ func BuildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg conf
 		if !splitSystem {
 			staged = openai.SanitizeStagedPrompt(strings.Replace(prompt, openai.BridgeReadPolicy, openai.BridgeReadPolicyStaged, 1))
 		}
-		stagedPath, err = StagePrompt(cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
+		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
 			return nil, "", nil, "", err
@@ -89,15 +94,19 @@ func BuildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg conf
 // StagePrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
 // when max_prompt_action is error or the file cannot be written.
 func StagePrompt(cfg config.Config, opts agy.Options, prompt string, msgCount, toolCount int) (string, error) {
+	return stagePrompt("", cfg, opts, prompt, msgCount, toolCount)
+}
+
+func stagePrompt(callbackID string, cfg config.Config, opts agy.Options, prompt string, msgCount, toolCount int) (string, error) {
 	if cfg.MaxPromptAction != config.PromptActionError {
 		path, err := WriteStagedPrompt(cfg, prompt)
 		if err == nil {
-			log.Printf("cliproxy-antigravity: staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel)
+			pluginabi.HostLog(callbackID, "info", fmt.Sprintf("staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 			return path, nil
 		}
-		log.Printf("cliproxy-antigravity: cannot stage oversized acp prompt: %v", err)
+		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("cannot stage oversized acp prompt: %v", err), map[string]any{"mode": config.ModeACPFat, "error": err.Error()})
 	}
-	log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel)
+	pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, msgCount, toolCount, opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 	return "", openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, msgCount, toolCount)
 }
 
@@ -121,7 +130,7 @@ func (p *Plan) ensureFullFor(splitSystem bool) ([]media.PromptBlock, string, err
 		return p.full, p.systemPrompt, nil
 	}
 	p.clearFullArtifacts()
-	full, systemPrompt, paths, staged, err := BuildBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem)
+	full, systemPrompt, paths, staged, err := buildBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem, p.callbackID)
 	if err != nil {
 		p.fullMode = 0
 		p.full = nil
@@ -155,13 +164,14 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config.Con
 		return nil, err
 	}
 	plan := &Plan{
-		scope:    fatConvScope(cfg, opts),
-		tools:    chatReq.Tools,
-		messages: chatReq.Messages,
-		chatReq:  chatReq,
-		opts:     opts,
-		cfg:      cfg,
-		debug:    cfg.ConvDebugFile,
+		scope:      fatConvScope(cfg, opts),
+		tools:      chatReq.Tools,
+		messages:   chatReq.Messages,
+		chatReq:    chatReq,
+		opts:       opts,
+		cfg:        cfg,
+		debug:      cfg.ConvDebugFile,
+		callbackID: req.HostCallbackID,
 	}
 	last := openai.LastAssistantIndex(chatReq.Messages)
 	preferSplit := func() bool {
@@ -206,7 +216,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config.Con
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
 			staged := openai.SanitizeStagedPrompt(text)
 			var path string
-			if path, err = StagePrompt(cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
+			if path, err = stagePrompt(req.HostCallbackID, cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
 				text = FollowUpHandoffPrompt(path, len(staged), hasTools, toolFormat)
 			} else {

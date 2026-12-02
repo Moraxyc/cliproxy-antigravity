@@ -113,13 +113,17 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan *
 }
 
 func executeFatNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+	return executeFatNonStreamContext(context.Background(), req, cfg, opts)
+}
+
+func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
 	plan, err := PlanRequest(req, opts, cfg)
 	if err != nil {
 		return agy.Result{}, err
 	}
 	defer plan.Release()
 
-	result, conv, err := Run(context.Background(), cfg, opts, plan, nil, nil, nil, nil)
+	result, conv, err := Run(parentCtx, cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
 		return agy.Result{}, err
 	}
@@ -163,7 +167,9 @@ func executeFatStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy
 		return out.Emit(map[string]any{"reasoning_content": thought}, nil, nil)
 	}
 
-	acpCtx, acpCancel := context.WithCancel(context.Background())
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	acpCtx, acpCancel := context.WithCancel(watchCtx)
 	defer acpCancel()
 	result, conv, err := Run(
 		acpCtx,

@@ -144,9 +144,9 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				return agy.Result{}, ErrClientGone, false
 			}
 			if out.err != nil {
-				if ctx.Err() != nil {
+				if errCtx := pluginabi.ContextErr(ctx); errCtx != nil {
 					cancelTurn()
-					return agy.Result{}, agy.ClassifyError(context.DeadlineExceeded, ""), false
+					return agy.Result{}, agy.ClassifyError(errCtx, ""), false
 				}
 				return agy.Result{}, c.wrapErr(out.err), !c.alive()
 			}
@@ -171,7 +171,11 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 		case <-ctx.Done():
 			cancelTurn()
 			waitPrompt(done)
-			return agy.Result{}, agy.ClassifyError(context.DeadlineExceeded, ""), false
+			errCtx := pluginabi.ContextErr(ctx)
+			if errCtx == nil {
+				errCtx = context.DeadlineExceeded
+			}
+			return agy.Result{}, agy.ClassifyError(errCtx, ""), false
 		}
 	}
 }

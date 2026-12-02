@@ -77,7 +77,14 @@ func NewCommand(ctx context.Context, cfg config.Config, opts Options, prompt str
 }
 
 func RunJSON(cfg config.Config, opts Options, prompt string) (Result, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), CommandTimeout(cfg))
+	return RunJSONContext(context.Background(), cfg, opts, prompt)
+}
+
+func RunJSONContext(parentCtx context.Context, cfg config.Config, opts Options, prompt string) (Result, string, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, CommandTimeout(cfg))
 	defer cancel()
 
 	opts.OutputFormat = "json"
@@ -95,8 +102,8 @@ func RunJSON(cfg config.Config, opts Options, prompt string) (Result, string, er
 	proc.Active.Add(cmd)
 	errWait := cmd.Wait()
 	proc.Active.Remove(cmd)
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return Result{}, stderr.String(), ClassifyError(ctx.Err(), stderr.String())
+	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+		return Result{}, stderr.String(), ClassifyError(ctxErr, stderr.String())
 	}
 
 	result, errParse := ParseJSONOutput(stdout.Bytes())

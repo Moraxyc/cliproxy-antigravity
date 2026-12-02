@@ -1,11 +1,16 @@
 package agy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -593,6 +598,90 @@ func TestParseAgyJSONOutputUsesTerminalLine(t *testing.T) {
 	}
 	if got.Status != "SUCCESS" || got.Response != "ok" {
 		t.Fatalf("unexpected result: %#v", got)
+	}
+}
+
+func TestRunJSONContextCancelsProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	start := time.Now()
+	_, _, err := RunJSONContext(ctx, cfg, Options{}, "hi")
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("RunJSONContext took %s after cancel", elapsed)
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != pluginabi.ErrorCodeConnectionLifecycle || pe.HTTPStatus != pluginabi.StatusClientClosedRequest {
+		t.Fatalf("got %#v, want %s/%d", pe, pluginabi.ErrorCodeConnectionLifecycle, pluginabi.StatusClientClosedRequest)
+	}
+}
+
+func TestLoadCatalogContextCancelDoesNotPoisonBackoff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	useTempModelCache(t)
+	InvalidateModels()
+	t.Cleanup(InvalidateModels)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\nif [ ! -f \"" + filepath.Join(dir, "fast") + "\" ]; then sleep 2; fi\nprintf 'gemini-4-hydrogen\\tGemini 4 Hydrogen\\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.Mode = config.ModePrint
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	if _, _, ok := LoadCatalogContext(ctx, cfg); ok {
+		t.Fatal("canceled LoadCatalogContext should report ok=false")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fast"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	models, _, ok := LoadCatalogContext(context.Background(), cfg)
+	if !ok || len(models) == 0 {
+		t.Fatalf("follow-up LoadCatalogContext was poisoned by cancel: ok=%v len=%d", ok, len(models))
+	}
+}
+
+func TestCurrentLimitsContextCancelDoesNotPoisonCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	InvalidateLimits()
+	t.Cleanup(InvalidateLimits)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	fastFile := filepath.Join(dir, "fast")
+	script := "#!/bin/sh\nif [ ! -f \"" + fastFile + "\" ]; then sleep 2; fi\nprintf '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"G\",\"description\":\"Models within this group: Gemini 4 Hydrogen\",\"buckets\":[{\"id\":\"b1\",\"window\":\"5h\",\"remaining_fraction\":1}]}]}}}\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.AccountHome = t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	if _, _, err := CurrentLimitsContext(ctx, cfg); pluginabi.AsError(err).Code != pluginabi.ErrorCodeConnectionLifecycle {
+		t.Fatalf("expected connection_lifecycle error on cancel, got %v", err)
+	}
+	if err := os.WriteFile(fastFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	limits, _, err := CurrentLimitsContext(context.Background(), cfg)
+	if err != nil || limits == nil || len(limits.Groups) != 1 {
+		t.Fatalf("follow-up CurrentLimitsContext was poisoned by cancel: limits=%#v err=%v", limits, err)
 	}
 }
 

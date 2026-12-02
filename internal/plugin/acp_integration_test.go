@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
@@ -457,5 +459,129 @@ done
 	}
 	if acp.TakeSavedSession(acp.ConvKey(acp.ConvScope(streamCfg, agy.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}), nil, []openai.Message{{Role: "user", Content: json.RawMessage(`"hi"`)}})) != "" {
 		t.Fatal("failed ACP turn must not be retained in session index")
+	}
+}
+
+func TestExecuteACPStreamCancelsOnHostContextWait(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	cancelLog := filepath.Join(dir, "cancel.log")
+	promptStarted := make(chan struct{})
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then exit 1; fi
+pending_id=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-cancel"}}\n' "$id"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      pending_id="$id"
+      touch "` + filepath.Join(dir, "prompt-started") + `"
+      ;;
+    session/cancel)
+      printf '%s\n' "$line" >> "` + cancelLog + `"
+      if [ -n "$pending_id" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pending_id"
+        pending_id=""
+      fi
+      ;;
+    session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	useTempModelCache(t)
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.Mode = config.ModeACPThin
+	cfg.Workdir = dir
+	cfg.LimitsTracking = false
+	acp.ResetSessionIndexForTest(t.TempDir())
+	acp.ResetQuiesceForTest()
+	SetConfig(cfg)
+	t.Cleanup(func() {
+		acp.CloseAll()
+		SetConfig(config.Default())
+	})
+
+	triggerCancel := make(chan struct{})
+	var cancelOnce sync.Once
+	pluginabi.SetNegotiatedSchemaVersion(11)
+	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, _ any) (json.RawMessage, error) {
+		if method == pluginabi.MethodHostContextWait {
+			<-triggerCancel
+			return json.Marshal(pluginabi.HostContextWaitResponse{Done: true, Reason: "canceled"})
+		}
+		return json.RawMessage(`{}`), nil
+	}))
+	prevEmit := openai.StreamEmitChunk
+	prevClose := openai.StreamClose
+	var closedErr error
+	done := make(chan struct{})
+	openai.StreamEmitChunk = func(_ string, _ []byte) error { return nil }
+	openai.StreamClose = func(_ string, err error) {
+		closedErr = err
+		close(done)
+	}
+	t.Cleanup(func() {
+		cancelOnce.Do(func() { close(triggerCancel) })
+		pluginabi.RegisterHostCaller(nil)
+		pluginabi.SetNegotiatedSchemaVersion(0)
+		openai.StreamEmitChunk = prevEmit
+		openai.StreamClose = prevClose
+	})
+
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(filepath.Join(dir, "prompt-started")); err == nil {
+				close(promptStarted)
+				cancelOnce.Do(func() { close(triggerCancel) })
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	streamReq := pluginabi.ExecutorRequest{
+		StreamID:       "stream-acp-cancel",
+		HostCallbackID: "cb-acp-cancel",
+		Model:          "agy/default",
+		Payload:        []byte(`{"model":"agy/default","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	acp.ExecuteStream(streamReq, cfg, agy.Options{NativeModel: "gemini-4-hydrogen"})
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ACP ExecuteStream hung after host.context.wait canceled")
+	}
+	select {
+	case <-promptStarted:
+	default:
+		t.Fatal("session/prompt never started")
+	}
+	pe := pluginabi.AsError(closedErr)
+	if pe.Code != pluginabi.ErrorCodeConnectionLifecycle || pe.HTTPStatus != pluginabi.StatusClientClosedRequest {
+		t.Fatalf("got %#v, want %s/%d", pe, pluginabi.ErrorCodeConnectionLifecycle, pluginabi.StatusClientClosedRequest)
+	}
+	rawCancel, err := os.ReadFile(cancelLog)
+	if err != nil || !strings.Contains(string(rawCancel), "session/cancel") {
+		t.Fatalf("expected session/cancel notification, got err=%v content=%q", err, string(rawCancel))
 	}
 }

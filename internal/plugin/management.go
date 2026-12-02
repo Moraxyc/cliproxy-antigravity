@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -57,7 +58,9 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 	if refresh {
 		agy.MarkAccountLimitsStale(cfg)
 	}
-	limits, fetchedAt, err := agy.CurrentLimits(cfg)
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	limits, fetchedAt, err := agy.CurrentLimitsContext(watchCtx, cfg)
 	if limits != nil {
 		report.Description = limits.Description
 		report.Groups = limits.Groups

@@ -14,6 +14,7 @@ import (
 
 func init() {
 	agy.SetACPDiscoverer(DiscoverModels)
+	agy.SetACPDiscovererContext(DiscoverModelsContext)
 }
 
 const acpDiscoverTimeout = 20 * time.Second
@@ -25,10 +26,14 @@ func UseACP(cfg config.Config, opts agy.Options) bool {
 }
 
 func ExecuteNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+	return ExecuteNonStreamContext(context.Background(), req, cfg, opts)
+}
+
+func ExecuteNonStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
 	if cfg.IsACPFat() {
-		return executeFatNonStream(req, cfg, opts)
+		return executeFatNonStreamContext(ctx, req, cfg, opts)
 	}
-	return executeThinNonStream(req, cfg, opts)
+	return executeThinNonStreamContext(ctx, req, cfg, opts)
 }
 
 func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
@@ -41,6 +46,17 @@ func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Op
 
 // DiscoverModels lists the models of cfg's account from its resident agy.
 func DiscoverModels(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
+	return DiscoverModelsContext(context.Background(), cfg)
+}
+
+// DiscoverModelsContext lists the models of cfg's account while honoring ctx cancellation.
+func DiscoverModelsContext(parentCtx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return nil, nil, agy.ClassifyError(parentCtx.Err(), "")
+	}
 	if err := BeginWork(); err != nil {
 		return nil, nil, err
 	}
@@ -67,7 +83,7 @@ func DiscoverModels(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string
 	}
 	c.busy.Add(1)
 	defer c.busy.Add(-1)
-	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, acpDiscoverTimeout)
 	defer cancel()
 	cwd := ResolveSessionWorkdir(cfg.Workdir)
 	set, err := c.listModels(ctx, cwd)

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"os/exec"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,10 +132,17 @@ func ParseUsageOutput(raw []byte) (Limits, error) {
 }
 
 func FetchLimits(cfg config.Config) (Limits, error) {
+	return fetchLimitsContext(context.Background(), cfg)
+}
+
+func fetchLimitsContext(parentCtx context.Context, cfg config.Config) (Limits, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if err := config.ValidateBinaryPath(cfg.BinaryPath); err != nil {
 		return Limits{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
 	defer cancel()
 	// Slash commands are deliberately enabled here: the prompt is our fixed "/usage", never client text.
 	binPath := config.ResolveBinaryPath(cfg.BinaryPath)
@@ -155,6 +163,9 @@ func FetchLimits(cfg config.Config) (Limits, error) {
 	errWait := cmd.Wait()
 	proc.Active.Remove(cmd)
 
+	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+		return Limits{}, ClassifyError(ctxErr, stderr.String())
+	}
 	limits, err := ParseUsageOutput(stdout.Bytes())
 	if err != nil {
 		if errWait != nil {
@@ -163,6 +174,13 @@ func FetchLimits(cfg config.Config) (Limits, error) {
 		return Limits{}, err
 	}
 	return limits, nil
+}
+
+func fetchLimitsWithContext(ctx context.Context, cfg config.Config) (Limits, error) {
+	if reflect.ValueOf(FetchLimitsFunc).Pointer() != reflect.ValueOf(FetchLimits).Pointer() {
+		return FetchLimitsFunc(cfg)
+	}
+	return fetchLimitsContext(ctx, cfg)
 }
 
 type limitsCache struct {
@@ -273,6 +291,13 @@ func (c *limitsCache) startRefreshLocked(cfg config.Config) chan struct{} {
 
 // CurrentLimits returns the cached limits, refreshing synchronously when they are stale.
 func CurrentLimits(cfg config.Config) (*Limits, time.Time, error) {
+	return CurrentLimitsContext(context.Background(), cfg)
+}
+
+func CurrentLimitsContext(ctx context.Context, cfg config.Config) (*Limits, time.Time, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	if !c.needsRefreshLocked(cfg) {
@@ -280,10 +305,21 @@ func CurrentLimits(cfg config.Config) (*Limits, time.Time, error) {
 		c.Unlock()
 		return limits, fetchedAt, lastErr
 	}
+	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+		c.Unlock()
+		return nil, time.Time{}, ClassifyError(ctxErr, "")
+	}
 	c.refreshing = true
 	c.Unlock()
 
-	limits, err := FetchLimitsFunc(cfg)
+	limits, err := fetchLimitsWithContext(ctx, cfg)
+	if err != nil && pluginabi.ContextErr(ctx) != nil {
+		// Preserve cached/stale state when the caller canceled rather than caching a failure.
+		c.Lock()
+		c.refreshing = false
+		c.Unlock()
+		return nil, time.Time{}, err
+	}
 	c.store(cfg, limits, err)
 
 	c.Lock()

@@ -19,10 +19,12 @@ const CatalogTTL = time.Minute
 var CatalogRetryAfter = 10 * time.Second
 
 type ACPDiscoverFunc func(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error)
+type ACPDiscoverContextFunc func(ctx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error)
 
 var (
-	acpDiscoverMu sync.RWMutex
-	acpDiscoverer ACPDiscoverFunc
+	acpDiscoverMu        sync.RWMutex
+	acpDiscoverer        ACPDiscoverFunc
+	acpDiscoverContextFn ACPDiscoverContextFunc
 )
 
 // SetACPDiscoverer wires ACP-mode model discovery without introducing a package cycle.
@@ -32,10 +34,26 @@ func SetACPDiscoverer(fn ACPDiscoverFunc) {
 	acpDiscoverMu.Unlock()
 }
 
-func currentACPDiscoverer() ACPDiscoverFunc {
+// SetACPDiscovererContext wires context-aware ACP-mode model discovery.
+func SetACPDiscovererContext(fn ACPDiscoverContextFunc) {
+	acpDiscoverMu.Lock()
+	acpDiscoverContextFn = fn
+	acpDiscoverMu.Unlock()
+}
+
+func currentACPDiscoverer() ACPDiscoverContextFunc {
 	acpDiscoverMu.RLock()
 	defer acpDiscoverMu.RUnlock()
-	return acpDiscoverer
+	if acpDiscoverContextFn != nil {
+		return acpDiscoverContextFn
+	}
+	if acpDiscoverer != nil {
+		fn := acpDiscoverer
+		return func(_ context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
+			return fn(cfg)
+		}
+	}
+	return nil
 }
 
 type catalogEntry struct {
@@ -146,6 +164,13 @@ func DiscoverModels(cfg config.Config) []pluginabi.ModelInfo {
 // LoadCatalog returns the catalog of cfg's account home; ok is false when discovery failed and the
 // builtin list stands in. Concurrent first loads of one home wait for a single discovery.
 func LoadCatalog(cfg config.Config) (models []pluginabi.ModelInfo, nativeByID map[string]string, ok bool) {
+	return LoadCatalogContext(context.Background(), cfg)
+}
+
+func LoadCatalogContext(ctx context.Context, cfg config.Config) (models []pluginabi.ModelInfo, nativeByID map[string]string, ok bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := CatalogKey(cfg)
 	for {
 		modelCatalog.Lock()
@@ -163,8 +188,13 @@ func LoadCatalog(cfg config.Config) (models []pluginabi.ModelInfo, nativeByID ma
 		case entry.loading != nil:
 			wait := entry.loading
 			modelCatalog.Unlock()
-			<-wait
-			continue
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				models, nativeByID = BuiltinCatalog()
+				return models, nativeByID, false
+			}
 		case time.Since(entry.failedAt) < CatalogRetryAfter:
 			if cachedModels, cachedMapping := ReadModelCatalogCache(cfg); len(cachedModels) > 0 {
 				cachedModels = NormalizeCachedModelNames(cachedModels)
@@ -178,11 +208,16 @@ func LoadCatalog(cfg config.Config) (models []pluginabi.ModelInfo, nativeByID ma
 			models, nativeByID = BuiltinCatalog()
 			return models, nativeByID, false
 		}
+		if ctx.Err() != nil {
+			modelCatalog.Unlock()
+			models, nativeByID = BuiltinCatalog()
+			return models, nativeByID, false
+		}
 		loading := make(chan struct{})
 		entry.loading = loading
 		modelCatalog.Unlock()
 
-		models, nativeByID, ok = DiscoverCatalog(cfg)
+		models, nativeByID, ok = DiscoverCatalogContext(ctx, cfg)
 
 		modelCatalog.Lock()
 		entry.loading = nil
@@ -191,6 +226,14 @@ func LoadCatalog(cfg config.Config) (models []pluginabi.ModelInfo, nativeByID ma
 				entry.fetchedAt, entry.failedAt = time.Now(), time.Time{}
 				entry.models, entry.nativeByID = models, nativeByID
 			}
+		} else if pluginabi.ContextErr(ctx) != nil {
+			// Do not enter failure backoff when a single caller canceled.
+			if cached {
+				models, nativeByID, ok = entry.models, entry.nativeByID, true
+			}
+			modelCatalog.Unlock()
+			close(loading)
+			return models, nativeByID, ok
 		} else {
 			entry.failedAt = time.Now()
 			if cached {
@@ -211,12 +254,19 @@ func LoadCatalog(cfg config.Config) (models []pluginabi.ModelInfo, nativeByID ma
 }
 
 func DiscoverCatalog(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, bool) {
+	return DiscoverCatalogContext(context.Background(), cfg)
+}
+
+func DiscoverCatalogContext(parentCtx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, bool) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	models, nativeByID := BuiltinCatalog()
 	discoveryComplete := false
 
 	if cfg.IsACP() {
 		if discoverACP := currentACPDiscoverer(); discoverACP != nil {
-			if discovered, mapping, err := discoverACP(cfg); err == nil {
+			if discovered, mapping, err := discoverACP(parentCtx, cfg); err == nil {
 				models = append(models, discovered...)
 				MergeDiscoveredNativeMap(nativeByID, mapping)
 				discoveryComplete = true
@@ -224,8 +274,8 @@ func DiscoverCatalog(cfg config.Config) ([]pluginabi.ModelInfo, map[string]strin
 		}
 	}
 
-	if err := config.ValidateBinaryPath(cfg.BinaryPath); err == nil && !discoveryComplete {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := config.ValidateBinaryPath(cfg.BinaryPath); err == nil && !discoveryComplete && parentCtx.Err() == nil {
+		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 		defer cancel()
 		binPath := config.ResolveBinaryPath(cfg.BinaryPath)
 		cmd := exec.CommandContext(ctx, binPath, "models")
@@ -289,6 +339,10 @@ func ResolveNativeModel(model string, cfg config.Config) string {
 }
 
 func ResolveNativeModelWithDiscovery(model string, cfg config.Config, discover bool) string {
+	return ResolveNativeModelWithContext(context.Background(), model, cfg, discover)
+}
+
+func ResolveNativeModelWithContext(ctx context.Context, model string, cfg config.Config, discover bool) string {
 	cleanModel := strings.TrimSpace(model)
 	cleanModel = strings.TrimPrefix(cleanModel, "antigravity/")
 	cleanModel = strings.TrimPrefix(cleanModel, "agy/")
@@ -299,7 +353,7 @@ func ResolveNativeModelWithDiscovery(model string, cfg config.Config, discover b
 
 	var nativeByID map[string]string
 	if discover {
-		_, nativeByID, _ = LoadCatalog(cfg)
+		_, nativeByID, _ = LoadCatalogContext(ctx, cfg)
 	} else {
 		nativeByID = CachedNativeMapping(cfg)
 	}
@@ -422,7 +476,11 @@ func ResolveExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) O
 }
 
 func ResolveExecutionOptionsWithDiscovery(req pluginabi.ExecutorRequest, cfg config.Config, discover bool) Options {
+	return ResolveExecutionOptionsWithContext(context.Background(), req, cfg, discover)
+}
+
+func ResolveExecutionOptionsWithContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, discover bool) Options {
 	opts, requestedModel := ParseExecutionOptions(req, cfg)
-	opts.NativeModel = ResolveNativeModelWithDiscovery(requestedModel, cfg, discover)
+	opts.NativeModel = ResolveNativeModelWithContext(ctx, requestedModel, cfg, discover)
 	return opts
 }

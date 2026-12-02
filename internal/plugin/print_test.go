@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -409,5 +410,103 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 	defer mu.Unlock()
 	if !errors.Is(closedErr, emitErr) {
 		t.Fatalf("expected stream to close with %v, got %v", emitErr, closedErr)
+	}
+}
+
+type pluginTestHostCaller func(method string, payload any) (json.RawMessage, error)
+
+func (f pluginTestHostCaller) Call(method string, payload any) (json.RawMessage, error) {
+	return f(method, payload)
+}
+
+func TestExecuteStreamCancelsSilentAgyOnHostContextWait(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\ncat >/dev/null 2>&1\nprintf '{\"event\":\"init\",\"conversation_id\":\"c1\"}\n'\nsleep 30\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prevEmit := openai.StreamEmitChunk
+	prevClose := openai.StreamClose
+	pluginabi.SetNegotiatedSchemaVersion(11)
+	triggerCancel := make(chan struct{})
+	var cancelOnce sync.Once
+	var logged []pluginabi.HostLogRequest
+	var mu sync.Mutex
+	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostContextWait:
+			<-triggerCancel
+			return json.Marshal(pluginabi.HostContextWaitResponse{Done: true, Reason: "canceled"})
+		case pluginabi.MethodHostLog:
+			if req, ok := payload.(pluginabi.HostLogRequest); ok {
+				mu.Lock()
+				logged = append(logged, req)
+				mu.Unlock()
+			}
+			return json.RawMessage(`{}`), nil
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}))
+	t.Cleanup(func() {
+		cancelOnce.Do(func() { close(triggerCancel) })
+		pluginabi.RegisterHostCaller(nil)
+		pluginabi.SetNegotiatedSchemaVersion(0)
+		openai.StreamEmitChunk = prevEmit
+		openai.StreamClose = prevClose
+	})
+
+	var closedErr error
+	openai.StreamEmitChunk = func(_ string, _ []byte) error { return nil }
+	openai.StreamClose = func(_ string, err error) {
+		mu.Lock()
+		closedErr = err
+		mu.Unlock()
+	}
+
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.PrintTimeout = "30s"
+	cfg.Workdir = dir
+	cfg.MaxPromptBytes = 10
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(config.Default()) })
+	req := pluginabi.ExecutorRequest{
+		StreamID:       "s-host-cancel",
+		HostCallbackID: "cb-print-cancel",
+		Model:          "agy/default",
+		Payload:        []byte(`{"model":"agy/default","messages":[{"role":"user","content":"0123456789abcdef"}]}`),
+	}
+	run, err := PrepareAgyExecutionWithContext(context.Background(), req, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ExecuteStream(req, run)
+		close(done)
+	}()
+	time.AfterFunc(40*time.Millisecond, func() { cancelOnce.Do(func() { close(triggerCancel) }) })
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecuteStream hung after host.context.wait canceled")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	pe := pluginabi.AsError(closedErr)
+	if pe.Code != pluginabi.ErrorCodeConnectionLifecycle || pe.HTTPStatus != pluginabi.StatusClientClosedRequest {
+		t.Fatalf("got %#v, want %s/%d", pe, pluginabi.ErrorCodeConnectionLifecycle, pluginabi.StatusClientClosedRequest)
+	}
+	if len(logged) == 0 || logged[0].HostCallbackID != "cb-print-cancel" {
+		t.Fatalf("expected host.log for staged prompt with callback ID, got %#v", logged)
 	}
 }

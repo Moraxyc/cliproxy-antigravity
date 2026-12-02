@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"fmt"
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
@@ -22,21 +22,26 @@ import (
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
 type thinPlan struct {
-	full      []media.PromptBlock
-	hasFull   bool
-	follow    []media.PromptBlock
-	reuse     *Conv
-	scope     string
-	tools     []json.RawMessage
-	messages  []openai.Message
-	chatReq   openai.CompletionRequest
-	opts      agy.Options
-	cfg       config.Config
-	debug     string
-	mediaRefs []string
+	full       []media.PromptBlock
+	hasFull    bool
+	follow     []media.PromptBlock
+	reuse      *Conv
+	scope      string
+	tools      []json.RawMessage
+	messages   []openai.Message
+	chatReq    openai.CompletionRequest
+	opts       agy.Options
+	cfg        config.Config
+	debug      string
+	callbackID string
+	mediaRefs  []string
 }
 
 func buildThinBlocks(chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
+	return buildThinBlocksWithCallback("", chatReq, opts, cfg)
+}
+
+func buildThinBlocksWithCallback(callbackID string, chatReq openai.CompletionRequest, opts agy.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
 	var attachments []media.PromptBlock
 	prompt, err := openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, config.ToolCallFormatJSON)
 	if err != nil {
@@ -45,10 +50,10 @@ func buildThinBlocks(chatReq openai.CompletionRequest, opts agy.Options, cfg con
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == config.PromptActionError {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
-			log.Printf("cliproxy-antigravity: rejecting oversized acp-thin prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("rejecting oversized acp-thin prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 			return nil, nil, openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		log.Printf("cliproxy-antigravity: warning: acp-thin prompt is %d bytes (> max_prompt_bytes=%d) and does not stage to disk; use mode: acp-fat or max_prompt_action: error", len(prompt), cfg.MaxPromptBytes)
+		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("warning: acp-thin prompt is %d bytes (> max_prompt_bytes=%d) and does not stage to disk; use mode: acp-fat or max_prompt_action: error", len(prompt), cfg.MaxPromptBytes), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes})
 	}
 	blocks := []media.PromptBlock{{"type": "text", "text": prompt}}
 	return append(blocks, attachments...), media.PathsFromBlocks(attachments), nil
@@ -58,7 +63,7 @@ func (p *thinPlan) ensureFull() ([]media.PromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
-	full, paths, err := buildThinBlocks(p.chatReq, p.opts, p.cfg)
+	full, paths, err := buildThinBlocksWithCallback(p.callbackID, p.chatReq, p.opts, p.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -81,13 +86,14 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config
 		return nil, err
 	}
 	plan := &thinPlan{
-		scope:    thinConvScope(cfg, opts),
-		tools:    chatReq.Tools,
-		messages: chatReq.Messages,
-		chatReq:  chatReq,
-		opts:     opts,
-		cfg:      cfg,
-		debug:    cfg.ConvDebugFile,
+		scope:      thinConvScope(cfg, opts),
+		tools:      chatReq.Tools,
+		messages:   chatReq.Messages,
+		chatReq:    chatReq,
+		opts:       opts,
+		cfg:        cfg,
+		debug:      cfg.ConvDebugFile,
+		callbackID: req.HostCallbackID,
 	}
 	last := openai.LastAssistantIndex(chatReq.Messages)
 	if last < 0 || last == len(chatReq.Messages)-1 {
@@ -111,10 +117,10 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agy.Options, cfg config
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
 			if cfg.MaxPromptAction == config.PromptActionError {
 				media.ReleaseRefs(media.PathsFromBlocks(attachments))
-				log.Printf("cliproxy-antigravity: rejecting oversized acp-thin follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(following), len(chatReq.Tools), opts.NativeModel)
+				pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("rejecting oversized acp-thin follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(following), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(text), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 				err = openai.PromptTooLargeError(len(text), cfg.MaxPromptBytes, len(following), len(chatReq.Tools))
 			} else {
-				log.Printf("cliproxy-antigravity: warning: acp-thin follow-up prompt is %d bytes (> max_prompt_bytes=%d) and does not stage to disk; use mode: acp-fat or max_prompt_action: error", len(text), cfg.MaxPromptBytes)
+				pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("warning: acp-thin follow-up prompt is %d bytes (> max_prompt_bytes=%d) and does not stage to disk; use mode: acp-fat or max_prompt_action: error", len(text), cfg.MaxPromptBytes), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(text), "max_prompt_bytes": cfg.MaxPromptBytes})
 			}
 		}
 		if err == nil {
@@ -229,13 +235,17 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agy.Options, plan 
 }
 
 func executeThinNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
+	return executeThinNonStreamContext(context.Background(), req, cfg, opts)
+}
+
+func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
 	plan, err := planThinRequest(req, opts, cfg)
 	if err != nil {
 		return agy.Result{}, err
 	}
 	defer plan.Release()
 
-	result, conv, err := runThin(context.Background(), cfg, opts, plan, nil, nil, nil)
+	result, conv, err := runThin(parentCtx, cfg, opts, plan, nil, nil, nil)
 	if err != nil {
 		return agy.Result{}, err
 	}
@@ -275,7 +285,9 @@ func executeThinStream(req pluginabi.ExecutorRequest, cfg config.Config, opts ag
 		return nil
 	}
 
-	acpCtx, acpCancel := context.WithCancel(context.Background())
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	acpCtx, acpCancel := context.WithCancel(watchCtx)
 	defer acpCancel()
 	result, conv, err := runThin(
 		acpCtx,

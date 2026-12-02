@@ -35,6 +35,9 @@ const (
 	MethodAuthRefresh           = "auth.refresh"
 	MethodHostStreamEmit        = "host.stream.emit"
 	MethodHostStreamClose       = "host.stream.close"
+	MethodHostLog               = "host.log"
+	MethodHostContextDone       = "host.context.done"
+	MethodHostContextWait       = "host.context.wait"
 	MethodPluginQuiesce         = "plugin.quiesce"
 	MethodPluginShutdown        = "plugin.shutdown"
 )
@@ -60,6 +63,10 @@ const (
 	// ErrorCodeNotImplemented keeps optional capability refusals availability-neutral.
 	ErrorCodeNotImplemented = "not_implemented"
 )
+
+// StatusClientClosedRequest is the nginx-style status CLIProxyAPI uses when a
+// client aborts the request before execution finishes (context.Canceled).
+const StatusClientClosedRequest = 499
 
 type Envelope struct {
 	OK     bool            `json:"ok"`
@@ -205,10 +212,11 @@ type HostConfigSummary struct {
 }
 
 type AuthModelRequest struct {
-	AuthID       string
-	AuthProvider string
-	Metadata     map[string]any
-	Host         HostConfigSummary
+	AuthID         string
+	AuthProvider   string
+	Metadata       map[string]any
+	Host           HostConfigSummary
+	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
 type ThinkingSupport struct {
@@ -309,6 +317,35 @@ type StreamCloseRequest struct {
 	ErrorDetail *EnvelopeError `json:"error_detail,omitempty"`
 }
 
+type HostContextDoneRequest struct {
+	HostCallbackID string `json:"host_callback_id"`
+}
+
+type HostContextDoneResponse struct {
+	Done   bool   `json:"done"`
+	Reason string `json:"reason,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type HostContextWaitRequest struct {
+	HostCallbackID string `json:"host_callback_id"`
+	TimeoutMS      int64  `json:"timeout_ms,omitempty"`
+}
+
+type HostContextWaitResponse struct {
+	Done     bool   `json:"done"`
+	TimedOut bool   `json:"timed_out,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+type HostLogRequest struct {
+	HostCallbackID string         `json:"host_callback_id,omitempty"`
+	Level          string         `json:"level,omitempty"`
+	Message        string         `json:"message,omitempty"`
+	Fields         map[string]any `json:"fields,omitempty"`
+}
+
 type SchedulerRequest struct {
 	Provider  string
 	Providers []string
@@ -316,7 +353,8 @@ type SchedulerRequest struct {
 		Headers  http.Header
 		Metadata map[string]any
 	}
-	Candidates []SchedulerCandidate
+	Candidates     []SchedulerCandidate
+	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
 type SchedulerCandidate struct {
@@ -357,11 +395,12 @@ type ManagementRoute struct {
 }
 
 type ManagementRequest struct {
-	Method  string
-	Path    string
-	Headers http.Header
-	Query   map[string][]string
-	Body    []byte
+	Method         string
+	Path           string
+	Headers        http.Header
+	Query          map[string][]string
+	Body           []byte
+	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
 type ManagementResponse struct {
@@ -378,13 +417,14 @@ type QuotaDescribeResponse struct {
 }
 
 type QuotaFetchRequest struct {
-	AuthIndex   string            `json:"auth_index,omitempty"`
-	AuthID      string            `json:"auth_id,omitempty"`
-	Provider    string            `json:"provider,omitempty"`
-	StorageJSON []byte            `json:"storage_json,omitempty"`
-	Metadata    map[string]any    `json:"metadata,omitempty"`
-	Attributes  map[string]string `json:"attributes,omitempty"`
-	Host        HostConfigSummary `json:"host,omitempty"`
+	AuthIndex      string            `json:"auth_index,omitempty"`
+	AuthID         string            `json:"auth_id,omitempty"`
+	Provider       string            `json:"provider,omitempty"`
+	StorageJSON    []byte            `json:"storage_json,omitempty"`
+	Metadata       map[string]any    `json:"metadata,omitempty"`
+	Attributes     map[string]string `json:"attributes,omitempty"`
+	Host           HostConfigSummary `json:"host,omitempty"`
+	HostCallbackID string            `json:"host_callback_id,omitempty"`
 }
 
 type QuotaSubscription struct {

@@ -162,6 +162,9 @@ func ClassifyError(err error, stderr string) error {
 	if errors.Is(err, exec.ErrNotFound) || strings.Contains(lower, "executable file not found") || strings.Contains(lower, "no such file or directory") && strings.Contains(lower, "agy") {
 		return pluginabi.NewError("agy_not_found", "official Antigravity CLI executable was not found; install agy or set binary_path", http.StatusServiceUnavailable)
 	}
+	if errors.Is(err, context.Canceled) {
+		return pluginabi.NewError(pluginabi.ErrorCodeConnectionLifecycle, "request canceled by client or host", pluginabi.StatusClientClosedRequest)
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pluginabi.NewRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
 	}
