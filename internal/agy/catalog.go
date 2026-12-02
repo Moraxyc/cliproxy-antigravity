@@ -18,23 +18,14 @@ const CatalogTTL = time.Minute
 
 var CatalogRetryAfter = 10 * time.Second
 
-type ACPDiscoverFunc func(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error)
 type ACPDiscoverContextFunc func(ctx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error)
 
 var (
 	acpDiscoverMu        sync.RWMutex
-	acpDiscoverer        ACPDiscoverFunc
 	acpDiscoverContextFn ACPDiscoverContextFunc
 )
 
-// SetACPDiscoverer wires ACP-mode model discovery without introducing a package cycle.
-func SetACPDiscoverer(fn ACPDiscoverFunc) {
-	acpDiscoverMu.Lock()
-	acpDiscoverer = fn
-	acpDiscoverMu.Unlock()
-}
-
-// SetACPDiscovererContext wires context-aware ACP-mode model discovery.
+// SetACPDiscovererContext wires context-aware ACP-mode model discovery without introducing a package cycle.
 func SetACPDiscovererContext(fn ACPDiscoverContextFunc) {
 	acpDiscoverMu.Lock()
 	acpDiscoverContextFn = fn
@@ -44,16 +35,7 @@ func SetACPDiscovererContext(fn ACPDiscoverContextFunc) {
 func currentACPDiscoverer() ACPDiscoverContextFunc {
 	acpDiscoverMu.RLock()
 	defer acpDiscoverMu.RUnlock()
-	if acpDiscoverContextFn != nil {
-		return acpDiscoverContextFn
-	}
-	if acpDiscoverer != nil {
-		fn := acpDiscoverer
-		return func(_ context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
-			return fn(cfg)
-		}
-	}
-	return nil
+	return acpDiscoverContextFn
 }
 
 type catalogEntry struct {
@@ -253,10 +235,6 @@ func LoadCatalogContext(ctx context.Context, cfg config.Config) (models []plugin
 	}
 }
 
-func DiscoverCatalog(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, bool) {
-	return DiscoverCatalogContext(context.Background(), cfg)
-}
-
 func DiscoverCatalogContext(parentCtx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, bool) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -335,11 +313,7 @@ func MergeDiscoveredNativeMap(nativeByID, mapping map[string]string) {
 }
 
 func ResolveNativeModel(model string, cfg config.Config) string {
-	return ResolveNativeModelWithDiscovery(model, cfg, true)
-}
-
-func ResolveNativeModelWithDiscovery(model string, cfg config.Config, discover bool) string {
-	return ResolveNativeModelWithContext(context.Background(), model, cfg, discover)
+	return ResolveNativeModelWithContext(context.Background(), model, cfg, true)
 }
 
 func ResolveNativeModelWithContext(ctx context.Context, model string, cfg config.Config, discover bool) string {
@@ -472,11 +446,7 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (Op
 }
 
 func ResolveExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) Options {
-	return ResolveExecutionOptionsWithDiscovery(req, cfg, true)
-}
-
-func ResolveExecutionOptionsWithDiscovery(req pluginabi.ExecutorRequest, cfg config.Config, discover bool) Options {
-	return ResolveExecutionOptionsWithContext(context.Background(), req, cfg, discover)
+	return ResolveExecutionOptionsWithContext(context.Background(), req, cfg, true)
 }
 
 func ResolveExecutionOptionsWithContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, discover bool) Options {

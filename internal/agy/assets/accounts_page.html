@@ -130,7 +130,6 @@
   const PROVIDER = 'agy';
   const AUTH_STORE = 'cli-proxy-auth';
   const ENC_PREFIX = 'enc::v2::';
-  const LEGACY_ENC_PREFIX = 'enc::v1::';
   const PRIVACY_STORE = 'agy-accounts-hide-email';
   const $ = (id) => document.getElementById(id);
   const parentOrigin = window.parent !== window
@@ -148,14 +147,11 @@
   try { hideEmail = localStorage.getItem(PRIVACY_STORE) === '1'; } catch (_) {}
   $('privacyToggle').checked = hideEmail;
 
-  // Compatibility for same-origin panels with "remember password" enabled.
+  // Read same-origin panel credentials when opened outside the management iframe.
   function deobfuscate(raw) {
-    if (!raw) return raw;
-    const legacy = raw.startsWith(LEGACY_ENC_PREFIX);
-    if (!legacy && !raw.startsWith(ENC_PREFIX)) return raw;
-    const salt = new TextEncoder().encode(
-      `cli-proxy-api-webui::secure-storage|${location.host}${legacy ? '|' + navigator.userAgent : ''}`);
-    const bin = atob(raw.slice((legacy ? LEGACY_ENC_PREFIX : ENC_PREFIX).length));
+    if (!raw || !raw.startsWith(ENC_PREFIX)) return raw;
+    const salt = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|${location.host}`);
+    const bin = atob(raw.slice(ENC_PREFIX.length));
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) ^ salt[i % salt.length];
     return new TextDecoder().decode(bytes);
@@ -168,15 +164,6 @@
         const data = parsed.state || parsed;
         if (data.apiBase && new URL(data.apiBase).origin !== location.origin) return '';
         if (typeof data.managementKey === 'string' && data.managementKey) return data.managementKey;
-      }
-    } catch (_) {}
-    try {
-      const legacy = deobfuscate(localStorage.getItem('managementKey'));
-      if (legacy) {
-        try {
-          const value = JSON.parse(legacy);
-          return typeof value === 'string' ? value : '';
-        } catch (_) { return legacy; }
       }
     } catch (_) {}
     return '';
@@ -229,7 +216,7 @@
 
   function request(action, params = {}) {
     if (parentOrigin) return panelRequest(action, params);
-    // Legacy panel fallback. Account mutations still use the host's protected APIs.
+    // Direct same-origin fallback when opened outside the panel iframe.
     switch (action) {
       case 'list':
         return directRequest('GET', '/v0/management/agy/accounts' + (params.refresh ? '?refresh=1' : ''));

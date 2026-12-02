@@ -119,12 +119,16 @@ def main() -> int:
             "plugin.register",
             {
                 "config_yaml": base64.b64encode(config).decode(),
-                "schema_version": 6,
+                "schema_version": 11,
             },
         )
         if rc != 0 or not registration.get("ok"):
             raise RuntimeError(f"registration failed: {registration}")
         result = registration["result"]
+        if result.get("schema_version") != 11:
+            raise RuntimeError(f"unexpected schema_version: {result.get('schema_version')}")
+        if not result["capabilities"].get("request_interceptor_omit_body_after"):
+            raise RuntimeError(f"expected request_interceptor_omit_body_after: {result['capabilities']}")
         expected_version = os.environ.get("EXPECTED_PLUGIN_VERSION")
         if expected_version is not None:
             actual_version = result["metadata"]["Version"]

@@ -13,7 +13,6 @@ import (
 )
 
 func init() {
-	agy.SetACPDiscoverer(DiscoverModels)
 	agy.SetACPDiscovererContext(DiscoverModelsContext)
 }
 
@@ -23,10 +22,6 @@ const acpDiscoverTimeout = 20 * time.Second
 // conversation_id stay on print mode so conversation routing handles native resumes and handoffs.
 func UseACP(cfg config.Config, opts agy.Options) bool {
 	return cfg.IsACP() && strings.TrimSpace(opts.ConversationID) == ""
-}
-
-func ExecuteNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
-	return ExecuteNonStreamContext(context.Background(), req, cfg, opts)
 }
 
 func ExecuteNonStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) (agy.Result, error) {
@@ -42,11 +37,6 @@ func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Op
 		return
 	}
 	executeThinStream(req, cfg, opts)
-}
-
-// DiscoverModels lists the models of cfg's account from its resident agy.
-func DiscoverModels(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
-	return DiscoverModelsContext(context.Background(), cfg)
 }
 
 // DiscoverModelsContext lists the models of cfg's account while honoring ctx cancellation.

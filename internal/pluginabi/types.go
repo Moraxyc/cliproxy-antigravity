@@ -40,7 +40,6 @@ const (
 	MethodHostAuthGet           = "host.auth.get"
 	MethodHostAuthGetRuntime    = "host.auth.get_runtime"
 	MethodHostAuthSave          = "host.auth.save"
-	MethodHostAuthModels        = "host.auth.models"
 	MethodHostContextDone       = "host.context.done"
 	MethodHostContextWait       = "host.context.wait"
 	MethodPluginQuiesce         = "plugin.quiesce"
