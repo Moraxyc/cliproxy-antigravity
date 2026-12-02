@@ -60,6 +60,21 @@ func TestWithAccount(t *testing.T) {
 	if pe := pluginabi.AsError(err); err == nil || pe.Code != "agy_account_home_missing" || pe.HTTPStatus != 503 {
 		t.Fatalf("missing home: err=%v", err)
 	}
+
+	config.RememberHostProxyURL("http://127.0.0.1:8080")
+	t.Cleanup(func() { config.RememberHostProxyURL("") })
+	cfg, err = config.WithAccount(base, nil)
+	if err != nil || cfg.ProxyURL != "http://127.0.0.1:8080" {
+		t.Fatalf("host proxy fallback: cfg.ProxyURL=%q err=%v", cfg.ProxyURL, err)
+	}
+	cfg, err = config.WithAccount(base, map[string]any{"proxy_url": "socks5://127.0.0.1:1080"})
+	if err != nil || cfg.ProxyURL != "socks5://127.0.0.1:1080" {
+		t.Fatalf("per-auth proxy override: cfg.ProxyURL=%q err=%v", cfg.ProxyURL, err)
+	}
+	_, err = config.WithAccount(base, map[string]any{"proxy_url": "ftp://127.0.0.1:21"})
+	if pe := pluginabi.AsError(err); err == nil || pe.Code != "agy_proxy_url_invalid" || pe.HTTPStatus != 503 {
+		t.Fatalf("invalid proxy_url: err=%v", err)
+	}
 }
 
 func TestApplyAccountEnv(t *testing.T) {
@@ -94,6 +109,23 @@ func TestApplyAccountEnv(t *testing.T) {
 		if sshConn == "" {
 			t.Fatal("expected SSH_CONNECTION to be set on Linux for file-based token isolation")
 		}
+	}
+
+	proxyCmd := exec.Command("agy")
+	proxyCfg := config.Default()
+	proxyCfg.ProxyURL = "http://127.0.0.1:8888"
+	config.ApplyAccountEnv(proxyCmd, proxyCfg)
+	var httpsProxy, allProxyLower string
+	for _, kv := range proxyCmd.Env {
+		if v, ok := strings.CutPrefix(kv, "HTTPS_PROXY="); ok {
+			httpsProxy = v
+		}
+		if v, ok := strings.CutPrefix(kv, "all_proxy="); ok {
+			allProxyLower = v
+		}
+	}
+	if httpsProxy != "http://127.0.0.1:8888" || allProxyLower != "http://127.0.0.1:8888" {
+		t.Fatalf("proxy env = (%q, %q), want http://127.0.0.1:8888", httpsProxy, allProxyLower)
 	}
 }
 

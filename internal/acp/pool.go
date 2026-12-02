@@ -85,7 +85,7 @@ func acpArgs(cfg config.Config) []string {
 }
 
 func acpPoolKey(cfg config.Config) string {
-	return strings.Join(append([]string{config.ResolveBinaryPath(cfg.BinaryPath), cfg.AccountHome, cfg.Workdir}, acpArgs(cfg)...), "\x00")
+	return strings.Join(append([]string{config.ResolveBinaryPath(cfg.BinaryPath), cfg.AccountHome, cfg.Workdir, cfg.ProxyURL}, acpArgs(cfg)...), "\x00")
 }
 
 // ResolveSessionWorkdir ensures ACP session/new always receives an absolute cwd.

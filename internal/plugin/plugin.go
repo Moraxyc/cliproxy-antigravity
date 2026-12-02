@@ -93,6 +93,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			return nil, pluginabi.NewError("invalid_request", "could not decode auth model request: "+err.Error(), http.StatusBadRequest)
 		}
 		agy.RememberAuthDir(req.Host.AuthDir)
+		config.RememberHostProxyURL(req.Host.ProxyURL)
 		cfg, err := config.WithAccount(config.Current(), req.Metadata)
 		if err != nil {
 			return nil, err
@@ -308,6 +309,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			}
 		}
 		agy.RememberAuthDir(req.Host.AuthDir)
+		config.RememberHostProxyURL(req.Host.ProxyURL)
 		cfg, err := config.WithAccount(config.Current(), req.Metadata)
 		if err != nil {
 			return nil, err
@@ -338,6 +340,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			return nil, pluginabi.NewError("invalid_request", "could not decode auth parse request: "+err.Error(), http.StatusBadRequest)
 		}
 		agy.RememberAuthDir(req.Host.AuthDir)
+		config.RememberHostProxyURL(req.Host.ProxyURL)
 		ReconcileAccounts()
 		return pluginabi.OKEnvelope(agy.ParseAuth(req))
 
@@ -349,7 +352,12 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			}
 		}
 		agy.RememberAuthDir(req.Host.AuthDir)
-		resp, err := agy.StartLogin(config.Current())
+		config.RememberHostProxyURL(req.Host.ProxyURL)
+		loginCfg, err := config.WithAccount(config.Current(), nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := agy.StartLogin(loginCfg)
 		if err != nil {
 			return nil, pluginabi.NewError("agy_login_failed", err.Error(), http.StatusBadGateway)
 		}

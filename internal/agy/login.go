@@ -194,6 +194,7 @@ func StartLogin(cfg config.Config) (pluginabi.AuthLoginStartResponse, error) {
 		// so agy does not reuse an existing keyring token and stores the new token under HOME.
 		env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
 	}
+	env = append(env, config.ProxyEnvVars(cfg.ProxyURL)...)
 	cmd.Env = env
 	pty, err := proc.StartInPTY(cmd)
 	if err != nil {

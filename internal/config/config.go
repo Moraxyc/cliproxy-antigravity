@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,6 +67,8 @@ type Config struct {
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
 	AccountHome string
+	// ProxyURL is the outbound proxy URL from the account metadata or host config.
+	ProxyURL string
 }
 
 func Default() Config {
@@ -120,8 +123,70 @@ func ACPProfileChanged(a, b Config) bool {
 
 var configState = struct {
 	sync.RWMutex
-	value Config
+	value        Config
+	hostProxyURL string
 }{value: Default()}
+
+// RememberHostProxyURL records the proxy_url advertised in HostConfigSummary.
+func RememberHostProxyURL(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" {
+		validated, err := ValidateProxyURL(trimmed)
+		if err != nil {
+			return
+		}
+		trimmed = validated
+	}
+	configState.Lock()
+	configState.hostProxyURL = trimmed
+	configState.Unlock()
+}
+
+// HostProxyURL returns the last valid proxy URL advertised by the host.
+func HostProxyURL() string {
+	configState.RLock()
+	defer configState.RUnlock()
+	return configState.hostProxyURL
+}
+
+// ValidateProxyURL verifies that raw is an HTTP(S) or SOCKS5 proxy URL without control characters.
+func ValidateProxyURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", fmt.Errorf("proxy_url contains control characters")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", err
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return "", fmt.Errorf("unsupported proxy scheme %q", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("proxy_url must include a host")
+	}
+	return trimmed, nil
+}
+
+// ProxyEnvVars returns uppercase and lowercase proxy environment entries for proxyURL.
+func ProxyEnvVars(proxyURL string) []string {
+	if strings.TrimSpace(proxyURL) == "" {
+		return nil
+	}
+	return []string{
+		"HTTP_PROXY=" + proxyURL,
+		"HTTPS_PROXY=" + proxyURL,
+		"ALL_PROXY=" + proxyURL,
+		"http_proxy=" + proxyURL,
+		"https_proxy=" + proxyURL,
+		"all_proxy=" + proxyURL,
+	}
+}
 
 // Set stores cfg as the active configuration and returns the previous configuration.
 func Set(cfg Config) Config {
@@ -142,6 +207,17 @@ func Current() Config {
 // WithAccount returns cfg bound to the account described by an agy auth record's metadata.
 // Records without a "home" field use the HOME of the CLIProxyAPI process.
 func WithAccount(cfg Config, authMetadata map[string]any) (Config, error) {
+	rawProxy, _ := authMetadata["proxy_url"].(string)
+	if strings.TrimSpace(rawProxy) != "" {
+		proxyURL, err := ValidateProxyURL(rawProxy)
+		if err != nil {
+			return cfg, pluginabi.NewError("agy_proxy_url_invalid", "invalid agy proxy_url "+strconv.Quote(rawProxy)+": "+err.Error(), http.StatusServiceUnavailable)
+		}
+		cfg.ProxyURL = proxyURL
+	} else if cfg.ProxyURL == "" {
+		cfg.ProxyURL = HostProxyURL()
+	}
+
 	raw, _ := authMetadata["home"].(string)
 	if strings.TrimSpace(raw) == "" {
 		return cfg, nil
@@ -157,18 +233,22 @@ func WithAccount(cfg Config, authMetadata map[string]any) (Config, error) {
 	return cfg, nil
 }
 
-// ApplyAccountEnv points agy at the account's home, where it keeps its login and sessions.
+// ApplyAccountEnv points agy at the account's home and optional outbound proxy.
 func ApplyAccountEnv(cmd *exec.Cmd, cfg Config) {
-	if cfg.AccountHome == "" {
+	if cfg.AccountHome == "" && cfg.ProxyURL == "" {
 		return
 	}
 	// Later duplicates win, so these override the inherited values.
-	env := append(os.Environ(), "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
-	if runtime.GOOS == "linux" {
-		// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
-		// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
-		env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+	env := os.Environ()
+	if cfg.AccountHome != "" {
+		env = append(env, "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+		if runtime.GOOS == "linux" {
+			// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
+			// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
+			env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+		}
 	}
+	env = append(env, ProxyEnvVars(cfg.ProxyURL)...)
 	cmd.Env = env
 }
 
