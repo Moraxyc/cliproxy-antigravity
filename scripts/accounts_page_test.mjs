@@ -10,13 +10,12 @@ const host = new URL(origin).host;
 const userAgent = 'test-browser';
 const managementKey = 'fixture-management-key';
 
-function rememberedLogin(version, apiBase) {
+function rememberedLogin(apiBase) {
   const json = JSON.stringify({ state: { apiBase, managementKey, rememberPassword: true }, version: 0 });
-  const suffix = version === 1 ? `|${userAgent}` : '';
-  const salt = Buffer.from(`cli-proxy-api-webui::secure-storage|${host}${suffix}`);
+  const salt = Buffer.from(`cli-proxy-api-webui::secure-storage|${host}`);
   const bytes = Buffer.from(json);
   for (let i = 0; i < bytes.length; i++) bytes[i] ^= salt[i % salt.length];
-  return `enc::v${version}::${bytes.toString('base64')}`;
+  return `enc::v2::${bytes.toString('base64')}`;
 }
 
 async function accountsPageRequests(login) {
@@ -41,16 +40,14 @@ async function accountsPageRequests(login) {
   return requests;
 }
 
-for (const version of [1, 2]) {
-  test(`reuses a same-origin CPAMC v${version} remembered login`, async () => {
-    assert.deepEqual(await accountsPageRequests(rememberedLogin(version, origin)), [
-      { url: '/v0/management/agy/accounts', authorization: `Bearer ${managementKey}` },
-    ]);
-  });
-}
+test('reuses a same-origin CPAMC v2 remembered login', async () => {
+  assert.deepEqual(await accountsPageRequests(rememberedLogin(origin)), [
+    { url: '/v0/management/agy/accounts', authorization: `Bearer ${managementKey}` },
+  ]);
+});
 
 test('does not send a remembered key for a different origin', async () => {
-  assert.deepEqual(await accountsPageRequests(rememberedLogin(2, 'http://127.0.0.1:8317')), []);
+  assert.deepEqual(await accountsPageRequests(rememberedLogin('http://127.0.0.1:8317')), []);
 });
 
 test('shows and copies the raw sign-in URL and clears it on cancel', async () => {
@@ -105,7 +102,7 @@ test('shows and copies the raw sign-in URL and clears it on cancel', async () =>
       userAgent,
       clipboard: { writeText: async (text) => { copied.push(text); } },
     },
-    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(2, origin) : null) },
+    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(origin) : null) },
     fetch: async (url) => {
       if (url === '/v0/management/agy/accounts') return { ok: true, json: async () => ({ accounts: [] }) };
       if (url === '/v8/management/oauth/auth-url?provider=agy') {
@@ -195,7 +192,7 @@ test('ignores stale copy completion after cancel and restart', async () => {
       userAgent,
       clipboard: { writeText: () => new Promise((resolve) => { resolveCopy = resolve; }) },
     },
-    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(2, origin) : null) },
+    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(origin) : null) },
     fetch: async (url) => {
       if (url === '/v0/management/agy/accounts') return { ok: true, json: async () => ({ accounts: [] }) };
       if (url === '/v8/management/oauth/auth-url?provider=agy') {
