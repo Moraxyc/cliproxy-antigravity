@@ -159,7 +159,7 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 		return nil
 	}
 	var pe *pluginabi.Error
-	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusTooManyRequests {
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusTooManyRequests || pe.Code == pluginabi.ErrorCodeTransientRateLimit {
 		return err
 	}
 	MarkAccountLimitsStale(cfg)

@@ -548,8 +548,27 @@ func TestClassifyAgyErrorCreditExhaustionSetsCredentialScoped(t *testing.T) {
 		t.Fatalf("expected CredentialScoped 429 for credit exhaustion, got %#v", creditErr)
 	}
 	quotaErr := pluginabi.AsError(ClassifyError(errors.New("model quota reached, resets in 5m"), ""))
-	if quotaErr.CredentialScoped || quotaErr.HTTPStatus != http.StatusTooManyRequests {
+	if quotaErr.CredentialScoped || quotaErr.HTTPStatus != http.StatusTooManyRequests || quotaErr.Code != "agy_rate_limit" {
 		t.Fatalf("model-group quota must stay model-scoped, got %#v", quotaErr)
+	}
+}
+
+func TestClassifyAndHandleTransientRateLimit(t *testing.T) {
+	cfg := config.Default()
+	cfg.LimitsTracking = true
+	cfg.EnforceLimits = true
+	cfg.AccountHome = t.TempDir()
+	InvalidateLimits()
+	t.Cleanup(InvalidateLimits)
+
+	err := ClassifyError(errors.New("too many requests; retry in 12s"), "")
+	pe := pluginabi.AsError(err)
+	if pe.Code != pluginabi.ErrorCodeTransientRateLimit || pe.HTTPStatus != http.StatusTooManyRequests || pe.RetryAfterSeconds != 12 || pe.CredentialScoped {
+		t.Fatalf("transient 429 = %#v", pe)
+	}
+	_ = HandleExecutionError(cfg, "gemini-4-hydrogen", err)
+	if checkErr := CheckModelLimits(cfg, "gemini-4-hydrogen"); checkErr != nil {
+		t.Fatalf("transient 429 must not record runtime quota exhaustion: %v", checkErr)
 	}
 }
 

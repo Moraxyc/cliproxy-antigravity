@@ -162,9 +162,21 @@ type Metadata struct {
 	ConfigFields     []ConfigField
 }
 
+type ConfigFieldType string
+
+const (
+	ConfigFieldTypeString  ConfigFieldType = "string"
+	ConfigFieldTypeNumber  ConfigFieldType = "number"
+	ConfigFieldTypeInteger ConfigFieldType = "integer"
+	ConfigFieldTypeBoolean ConfigFieldType = "boolean"
+	ConfigFieldTypeEnum    ConfigFieldType = "enum"
+	ConfigFieldTypeArray   ConfigFieldType = "array"
+	ConfigFieldTypeObject  ConfigFieldType = "object"
+)
+
 type ConfigField struct {
 	Name        string
-	Type        string
+	Type        ConfigFieldType
 	Default     any
 	EnumValues  []string
 	Description string
