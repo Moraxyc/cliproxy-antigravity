@@ -79,6 +79,15 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 	tc, _ := openai.ParseToolChoice(chatReq.ToolChoice, chatReq.Tools)
 	hasTools := len(chatReq.Tools) > 0 && tc.Mode != "none"
 	promptBytes = len(prompt)
+	totalBytes := len(systemPrompt) + len(prompt)
+	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == config.PromptActionError && totalBytes > cfg.MaxPromptBytes {
+		media.ReleaseRefs(media.PathsFromBlocks(attachments))
+		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", totalBytes, cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "prompt_bytes": totalBytes, "system_prompt_bytes": len(systemPrompt), "user_prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
+		return nil, "", nil, "", 0, 0, openai.PromptTooLargeError(totalBytes, cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+	}
+	if splitSystem && cfg.MaxPromptBytes > 0 && len(systemPrompt) > cfg.MaxPromptBytes {
+		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("acp-fat systemPrompt.append is %d bytes (> max_prompt_bytes=%d, messages=%d, tools=%d, model=%s); user prompt stays inline unless it also exceeds max_prompt_bytes", len(systemPrompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "system_prompt_bytes": len(systemPrompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
+	}
 	text := prompt
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)

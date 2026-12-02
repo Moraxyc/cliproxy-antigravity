@@ -1,13 +1,16 @@
 package plugin
 
 import (
+	"encoding/json"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -132,5 +135,40 @@ func TestInvalidConversationIDFailsClosed(t *testing.T) {
 	tampered := conversationPrefix + string(replacement) + id[len(conversationPrefix)+1:]
 	if _, _, err := ResolveConversation(tampered, nil, ref); pluginabi.AsError(err).HTTPStatus != http.StatusBadRequest {
 		t.Fatalf("modified ID must fail closed: %v", err)
+	}
+}
+
+func TestConversationRoutingHeadersSingleDecodeWithAffinityAndNativeID(t *testing.T) {
+	setTestConversationConfig(t)
+	acp.ResetSessionIndexForTest(t.TempDir())
+	prevCfg := config.Current()
+	cfg := prevCfg
+	cfg.Mode = config.ModeACPFat
+	SetConfig(cfg)
+	t.Cleanup(func() {
+		acp.ResetSessionIndexForTest("")
+		SetConfig(prevCfg)
+	})
+
+	history := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hello"`)},
+		{Role: "assistant", Content: json.RawMessage(`"world"`)},
+	}
+	tKey := acp.TranscriptKey(nil, history)
+	acp.SaveAffinity(tKey, "home-hash-1")
+
+	ref := ConversationRef{NativeID: "native-1", Home: "home-hash-1", Managed: true}
+	nativeOnly := []byte(`{"conversation_id":"` + ref.ClientID() + `"}`)
+	if got := ConversationRoutingHeaders(nativeOnly).Get(agytypes.ConversationHeader); got != ref.ClientID() {
+		t.Fatalf("expected native conversation header even when messages is empty under acp-fat affinity, got %q", got)
+	}
+
+	follow := []byte(`{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"world"},{"role":"user","content":"next"}]}`)
+	if got := ConversationRoutingHeaders(follow).Get(agytypes.ACPAffinityHeader); got != tKey {
+		t.Fatalf("expected affinity header %q, got %q", tKey, got)
+	}
+
+	if got := ConversationRoutingHeaders([]byte(`{bad json`)); got != nil {
+		t.Fatalf("expected nil headers for invalid JSON, got %v", got)
 	}
 }

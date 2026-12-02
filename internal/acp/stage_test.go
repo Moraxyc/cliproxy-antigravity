@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,5 +219,48 @@ func TestACPSessionIndexCoalescesWritesUntilFlush(t *testing.T) {
 	FlushSessionIndexes()
 	if _, err := os.Stat(filepath.Join(dir2, "acp-sessions.json")); !os.IsNotExist(err) {
 		t.Fatalf("stale dirty entry leaked into new dir: err=%v", err)
+	}
+}
+
+func TestACPSystemPromptAppendBudgetUnderErrorAndStage(t *testing.T) {
+	bigDev := strings.Repeat("d", 600)
+	req, err := openai.DecodeRequest([]byte(`{
+		"model": "agy/gemini-4-hydrogen",
+		"messages": [
+			{"role": "developer", "content": "` + bigDev + `"},
+			{"role": "user", "content": "hi"}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
+
+	// max_prompt_action=error must reject when systemPrompt.append + user prompt exceeds max_prompt_bytes.
+	errCfg := config.Config{
+		Workdir:         t.TempDir(),
+		AccountHome:     "/run/agy/alice",
+		MaxPromptBytes:  512,
+		MaxPromptAction: config.PromptActionError,
+	}
+	_, _, _, _, err = BuildBlocksFor(req, opts, errCfg, true)
+	if pe := pluginabi.AsError(err); pe.HTTPStatus != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected HTTP 413 for oversized systemPrompt.append under error mode, got %#v (err=%v)", pe, err)
+	}
+
+	// max_prompt_action=stage keeps small user prompts inline when only systemPrompt.append exceeds max_prompt_bytes.
+	stageCfg := errCfg
+	stageCfg.MaxPromptAction = config.PromptActionStage
+	blocks, sysPrompt, mediaPaths, stagedPath, err := BuildBlocksFor(req, opts, stageCfg, true)
+	if err != nil {
+		t.Fatalf("expected stage mode with small user prompt to succeed, got %v", err)
+	}
+	media.ReleaseRefs(mediaPaths)
+	if stagedPath != "" {
+		RemoveStagedPrompt(stageCfg, stagedPath)
+		t.Fatalf("expected small user prompt not to stage, got %q", stagedPath)
+	}
+	if !strings.Contains(sysPrompt, bigDev) || blocks[0]["text"] != "hi" {
+		t.Fatalf("unexpected split output: sysLen=%d user=%v", len(sysPrompt), blocks[0]["text"])
 	}
 }

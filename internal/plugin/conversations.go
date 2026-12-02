@@ -208,19 +208,29 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 // ConversationRoutingHeaders copies routing hints from the request body into headers
 // because the scheduler sees headers and metadata, not the JSON body.
 func ConversationRoutingHeaders(body []byte) http.Header {
+	if len(body) == 0 {
+		return nil
+	}
+	if config.Current().IsACPFat() && acp.HasAffinity() {
+		var chatReq openai.CompletionRequest
+		if json.Unmarshal(body, &chatReq) != nil {
+			return nil
+		}
+		id := agytypes.RequestConversationID(chatReq.ConversationFields, nil, nil)
+		if strings.HasPrefix(id, conversationPrefix) {
+			return http.Header{http.CanonicalHeaderKey(agytypes.ConversationHeader): []string{id}}
+		}
+		if last := openai.LastAssistantIndex(chatReq.Messages); last >= 0 && last < len(chatReq.Messages)-1 {
+			tKey := acp.TranscriptKey(chatReq.Tools, chatReq.Messages[:last+1])
+			if acp.LookupAffinity(tKey) != "" {
+				return http.Header{http.CanonicalHeaderKey(agytypes.ACPAffinityHeader): []string{tKey}}
+			}
+		}
+		return nil
+	}
 	id := agytypes.RequestConversationID(agytypes.ReadConversationFields(body), nil, nil)
 	if strings.HasPrefix(id, conversationPrefix) {
 		return http.Header{http.CanonicalHeaderKey(agytypes.ConversationHeader): []string{id}}
-	}
-	if config.Current().IsACPFat() && len(body) > 0 && acp.HasAffinity() {
-		if chatReq, err := openai.DecodeRequest(body); err == nil {
-			if last := openai.LastAssistantIndex(chatReq.Messages); last >= 0 && last < len(chatReq.Messages)-1 {
-				tKey := acp.TranscriptKey(chatReq.Tools, chatReq.Messages[:last+1])
-				if acp.LookupAffinity(tKey) != "" {
-					return http.Header{http.CanonicalHeaderKey(agytypes.ACPAffinityHeader): []string{tKey}}
-				}
-			}
-		}
 	}
 	return nil
 }
