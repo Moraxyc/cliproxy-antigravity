@@ -140,16 +140,74 @@ func handoffNeedsID() error {
 func schedulerReject(err error) pluginabi.SchedulerResponse {
 	pe := pluginabi.AsError(err)
 	return pluginabi.SchedulerResponse{
-		Handled:          true,
-		Reject:           true,
-		RejectCode:       pe.Code,
-		RejectReason:     pe.Message,
-		RejectHTTPStatus: pe.HTTPStatus,
+		Handled:                 true,
+		Reject:                  true,
+		RejectCode:              pe.Code,
+		RejectReason:            pe.Message,
+		RejectHTTPStatus:        pe.HTTPStatus,
+		RejectRetryAfterSeconds: pe.RetryAfterSeconds,
 	}
 }
 
-// PickConversationAccount overrides CLIProxyAPI's candidate selection only for native resumes,
-// explicit handoffs, and warm ACP transcript affinity.
+type cachedExhaustedCandidates struct {
+	byID         map[string]*pluginabi.Error
+	excludedIDs  []string
+	earliestErr  *pluginabi.Error
+	hasRemaining bool
+}
+
+func earlierRetryError(a, b *pluginabi.Error) *pluginabi.Error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	if b.RetryAfterSeconds > 0 && (a.RetryAfterSeconds <= 0 || b.RetryAfterSeconds < a.RetryAfterSeconds) {
+		return b
+	}
+	return a
+}
+
+func findCachedExhaustedCandidates(cfg config.Config, req pluginabi.SchedulerRequest) cachedExhaustedCandidates {
+	var out cachedExhaustedCandidates
+	if !cfg.LimitsTracking || strings.TrimSpace(req.Model) == "" || len(req.Candidates) == 0 {
+		return out
+	}
+	for _, candidate := range req.Candidates {
+		if candidate.ID == "" {
+			continue
+		}
+		if !strings.EqualFold(candidate.Provider, config.ProviderID) {
+			out.hasRemaining = true
+			continue
+		}
+		if out.byID[candidate.ID] != nil {
+			continue
+		}
+		if pe := agy.CachedExhaustedModelError(cfg, candidate.Attributes[agytypes.SessionHomeAttr], req.Model); pe != nil {
+			if out.byID == nil {
+				out.byID = make(map[string]*pluginabi.Error, len(req.Candidates))
+			}
+			out.byID[candidate.ID] = pe
+			out.excludedIDs = append(out.excludedIDs, candidate.ID)
+			out.earliestErr = earlierRetryError(out.earliestErr, pe)
+			continue
+		}
+		out.hasRemaining = true
+	}
+	return out
+}
+
+func pickHigherPriorityCandidate(best *pluginabi.SchedulerResponse, bestPriority *int, candidate pluginabi.SchedulerCandidate) {
+	if !best.Handled || candidate.Priority > *bestPriority || (candidate.Priority == *bestPriority && candidate.ID < best.AuthID) {
+		*best = pluginabi.SchedulerResponse{Handled: true, AuthID: candidate.ID}
+		*bestPriority = candidate.Priority
+	}
+}
+
+// PickConversationAccount overrides CLIProxyAPI's candidate selection for native resumes,
+// explicit handoffs, warm ACP transcript affinity, and cached quota-exhausted exclusions.
 func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.SchedulerResponse, error) {
 	if !agy.ContainsFold(req.Providers, config.ProviderID) && !strings.EqualFold(req.Provider, config.ProviderID) {
 		return pluginabi.SchedulerResponse{}, nil
@@ -159,11 +217,13 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	if err != nil {
 		return schedulerReject(err), nil
 	}
+	cfg := config.Current()
+	exhausted := findCachedExhaustedCandidates(cfg, req)
 	if !strings.HasPrefix(id, conversationPrefix) {
 		if handoff {
 			return schedulerReject(handoffNeedsID()), nil
 		}
-		if config.Current().IsACPFat() {
+		if cfg.IsACPFat() {
 			if tKey := strings.TrimSpace(req.Options.Headers.Get(agytypes.ACPAffinityHeader)); tKey != "" {
 				if homeHash := acp.LookupAffinity(tKey); homeHash != "" {
 					var best pluginabi.SchedulerResponse
@@ -172,17 +232,24 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 						if candidate.ID == "" || !strings.EqualFold(candidate.Provider, config.ProviderID) {
 							continue
 						}
-						if candidate.Attributes[agytypes.SessionHomeAttr] != homeHash {
+						if candidate.Attributes[agytypes.SessionHomeAttr] != homeHash || exhausted.byID[candidate.ID] != nil {
 							continue
 						}
-						if !best.Handled || candidate.Priority > priority || (candidate.Priority == priority && candidate.ID < best.AuthID) {
-							best = pluginabi.SchedulerResponse{Handled: true, AuthID: candidate.ID}
-							priority = candidate.Priority
-						}
+						pickHigherPriorityCandidate(&best, &priority, candidate)
 					}
-					// Soft affinity: fall back to CLIProxyAPI strategy when the warm account is unavailable.
-					return best, nil
+					if best.Handled {
+						return best, nil
+					}
+					// Soft affinity: fall back to CLIProxyAPI strategy when the warm account is unavailable or exhausted.
 				}
+			}
+		}
+		if len(exhausted.excludedIDs) > 0 {
+			if exhausted.hasRemaining {
+				return pluginabi.SchedulerResponse{Handled: false, ExcludeCandidates: exhausted.excludedIDs}, nil
+			}
+			if cfg.EnforceLimits && exhausted.earliestErr != nil {
+				return schedulerReject(exhausted.earliestErr), nil
 			}
 		}
 		return pluginabi.SchedulerResponse{}, nil
@@ -191,8 +258,13 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	if err != nil {
 		return schedulerReject(err), nil
 	}
-	var best pluginabi.SchedulerResponse
-	var priority int
+	var (
+		best             pluginabi.SchedulerResponse
+		priority         int
+		fallback         pluginabi.SchedulerResponse
+		fallbackPriority int
+		fallbackErr      *pluginabi.Error
+	)
 	for _, candidate := range req.Candidates {
 		home := candidate.Attributes[agytypes.SessionHomeAttr]
 		if candidate.ID == "" || !strings.EqualFold(candidate.Provider, config.ProviderID) || home == "" {
@@ -202,13 +274,23 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 		if (sameHome && handoff) || (!sameHome && !handoff) {
 			continue
 		}
-		if !best.Handled || candidate.Priority > priority || (candidate.Priority == priority && candidate.ID < best.AuthID) {
-			best = pluginabi.SchedulerResponse{Handled: true, AuthID: candidate.ID}
-			priority = candidate.Priority
+		if handoff {
+			if pe := exhausted.byID[candidate.ID]; pe != nil {
+				fallbackErr = earlierRetryError(fallbackErr, pe)
+				pickHigherPriorityCandidate(&fallback, &fallbackPriority, candidate)
+				continue
+			}
 		}
+		pickHigherPriorityCandidate(&best, &priority, candidate)
 	}
 	if !best.Handled {
 		if handoff {
+			if fallback.Handled {
+				if cfg.EnforceLimits && fallbackErr != nil {
+					return schedulerReject(fallbackErr), nil
+				}
+				return fallback, nil
+			}
 			return schedulerReject(alternateUnavailable()), nil
 		}
 		return schedulerReject(ownerUnavailable()), nil

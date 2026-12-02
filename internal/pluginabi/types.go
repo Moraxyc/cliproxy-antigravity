@@ -433,6 +433,8 @@ type HostAuthSaveResponse struct {
 type SchedulerRequest struct {
 	Provider  string
 	Providers []string
+	Model     string
+	Stream    bool
 	Options   struct {
 		Headers  http.Header
 		Metadata map[string]any
@@ -447,6 +449,7 @@ type SchedulerCandidate struct {
 	Priority   int
 	Status     string
 	Attributes map[string]string
+	Metadata   map[string]any
 }
 
 type SchedulerResponse struct {

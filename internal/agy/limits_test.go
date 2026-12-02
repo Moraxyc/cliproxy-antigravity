@@ -364,4 +364,82 @@ func TestConcurrentCurrentLimitsShareOneFetch(t *testing.T) {
 	}
 }
 
+func TestCachedExhaustedModelError(t *testing.T) {
+	calls := stubLimits(t, fixtureLimits(t), nil)
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	cfgA := config.Default()
+	cfgA.AccountHome = homeA
+	cfgB := config.Default()
+	cfgB.AccountHome = homeB
+
+	// Empty cache must never trigger /usage.
+	if pe := CachedExhaustedModelError(cfgA, config.SessionHome(homeA), "agy/claude-sonnet-4-6"); pe != nil {
+		t.Fatalf("empty cache must return nil, got %#v", pe)
+	}
+	if *calls != 0 {
+		t.Fatalf("CachedExhaustedModelError triggered FetchLimitsFunc %d times", *calls)
+	}
+
+	// Populate homeA and default process HOME caches, leaving homeB uncached.
+	if _, _, err := CurrentLimits(cfgA); err != nil {
+		t.Fatalf("CurrentLimits(cfgA): %v", err)
+	}
+	if _, _, err := CurrentLimits(config.Default()); err != nil {
+		t.Fatalf("CurrentLimits(default): %v", err)
+	}
+	callsAfterWarm := *calls
+
+	if pe := CachedExhaustedModelError(config.Default(), config.SessionHome(homeA), "agy/claude-sonnet-4-6(high)"); pe == nil || pe.HTTPStatus != http.StatusTooManyRequests || pe.Code != "agy_quota_exhausted" || pe.RetryAfterSeconds <= 0 {
+		t.Fatalf("expected 429 for exhausted cached group, got %#v", pe)
+	}
+	if pe := CachedExhaustedModelError(config.Default(), "", "agy/claude-opus-4-6-thinking"); pe == nil || pe.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for exhausted default HOME cache, got %#v", pe)
+	}
+	if pe := CachedExhaustedModelError(config.Default(), config.SessionHome(homeA), "agy/gemini-3.8-flash"); pe != nil {
+		t.Fatalf("non-exhausted group must return nil, got %#v", pe)
+	}
+	if pe := CachedExhaustedModelError(config.Default(), config.SessionHome(homeB), "agy/claude-sonnet-4-6"); pe != nil {
+		t.Fatalf("uncached homeB must return nil, got %#v", pe)
+	}
+
+	// Expired or stale /usage cache must not be used for bucket exhaustion.
+	cA := limitsCacheFor(cfgA)
+	cA.Lock()
+	cA.fetchedAt = time.Now().Add(-2 * time.Minute)
+	cA.Unlock()
+	if pe := CachedExhaustedModelError(config.Default(), config.SessionHome(homeA), "agy/claude-sonnet-4-6"); pe != nil {
+		t.Fatalf("expired /usage cache must return nil, got %#v", pe)
+	}
+
+	// Failed refresh must not keep treating an older snapshot as fresh.
+	cA.Lock()
+	cA.fetchedAt = time.Now()
+	cA.lastErr = errors.New("usage failed")
+	cA.Unlock()
+	if pe := CachedExhaustedModelError(config.Default(), config.SessionHome(homeA), "agy/claude-sonnet-4-6"); pe != nil {
+		t.Fatalf("failed /usage cache must return nil, got %#v", pe)
+	}
+
+	// Stale /usage + unexpired runtime exhaustion must still exclude the group without fetching.
+	cA.Lock()
+	cA.lastErr = nil
+	cA.Unlock()
+	MarkAccountLimitsStale(cfgA)
+	orig := ClassifyError(errors.New("Individual quota reached. Resets in 4h55m0s."), "")
+	_ = HandleExecutionError(cfgA, "gemini-3.8-flash", orig)
+	if pe := CachedExhaustedModelError(config.Default(), config.SessionHome(homeA), "agy/gemini-4-hydrogen"); pe == nil || pe.HTTPStatus != http.StatusTooManyRequests || pe.RetryAfterSeconds <= 4*3600 {
+		t.Fatalf("expected runtime group exhaustion while stale, got %#v", pe)
+	}
+
+	disabledCfg := config.Default()
+	disabledCfg.LimitsTracking = false
+	if pe := CachedExhaustedModelError(disabledCfg, config.SessionHome(homeA), "agy/gemini-4-hydrogen"); pe != nil {
+		t.Fatalf("limits_tracking=false must return nil, got %#v", pe)
+	}
+	if *calls != callsAfterWarm {
+		t.Fatalf("CachedExhaustedModelError started /usage %d extra times", *calls-callsAfterWarm)
+	}
+}
+
 func float64Ptr(v float64) *float64 { return &v }

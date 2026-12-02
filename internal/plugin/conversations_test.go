@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -209,5 +212,161 @@ func TestConversationRoutingHeadersSingleDecodeWithAffinityAndNativeID(t *testin
 
 	if got := ConversationRoutingHeaders([]byte(`{bad json`)); got != nil {
 		t.Fatalf("expected nil headers for invalid JSON, got %v", got)
+	}
+}
+
+func TestConversationSchedulerExcludesCachedExhaustedCandidates(t *testing.T) {
+	setTestConversationConfig(t)
+	acp.ResetSessionIndexForTest(t.TempDir())
+	prevCfg := config.Current()
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPFat
+	SetConfig(cfg)
+	t.Cleanup(func() {
+		acp.ResetSessionIndexForTest("")
+		SetConfig(prevCfg)
+	})
+
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	exhaustedClaude := fixtureLimits(t)
+	healthyAll := agy.Limits{
+		Groups: []agy.LimitGroup{{
+			Name:        "Claude and GPT models",
+			Description: "Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B",
+			Buckets: []agy.LimitBucket{{
+				ID:                "3p-weekly",
+				Window:            "weekly",
+				RemainingFraction: float64Ptr(0.5),
+				ResetTime:         time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+			}},
+		}},
+	}
+
+	var fetchCalls int
+	prevFetch := agy.FetchLimitsFunc
+	agy.FetchLimitsFunc = func(c config.Config) (agy.Limits, error) {
+		fetchCalls++
+		if c.AccountHome == homeA || c.AccountHome == "" {
+			return exhaustedClaude, nil
+		}
+		return healthyAll, nil
+	}
+	agy.InvalidateLimits()
+	t.Cleanup(func() {
+		agy.FetchLimitsFunc = prevFetch
+		agy.InvalidateLimits()
+	})
+
+	cfgA := cfg
+	cfgA.AccountHome = homeA
+	cfgB := cfg
+	cfgB.AccountHome = homeB
+	if _, _, err := agy.CurrentLimits(cfgA); err != nil {
+		t.Fatalf("warm homeA limits: %v", err)
+	}
+	if _, _, err := agy.CurrentLimits(cfgB); err != nil {
+		t.Fatalf("warm homeB limits: %v", err)
+	}
+	if _, _, err := agy.CurrentLimits(cfg); err != nil {
+		t.Fatalf("warm default home limits: %v", err)
+	}
+	callsAfterWarm := fetchCalls
+
+	sessionA := config.SessionHome(homeA)
+	sessionB := config.SessionHome(homeB)
+
+	// Exhausted acct-a is excluded while healthy acct-b remains; never invokes agy /usage.
+	pickReq := pluginabi.SchedulerRequest{
+		Provider:  "agy",
+		Providers: []string{"agy"},
+		Model:     "agy/claude-sonnet-4-6",
+		Candidates: []pluginabi.SchedulerCandidate{
+			{ID: "acct-a", Provider: "agy", Priority: 10, Attributes: map[string]string{agytypes.SessionHomeAttr: sessionA}},
+			{ID: "acct-b", Provider: "agy", Priority: 0, Attributes: map[string]string{agytypes.SessionHomeAttr: sessionB}},
+		},
+	}
+	rawPick, err := HandleMethod(pluginabi.MethodSchedulerPick, mustJSON(t, pickReq))
+	if err != nil {
+		t.Fatalf("MethodSchedulerPick: %v", err)
+	}
+	var pickEnv struct {
+		OK     bool                        `json:"ok"`
+		Result pluginabi.SchedulerResponse `json:"result"`
+	}
+	if err := json.Unmarshal(rawPick, &pickEnv); err != nil || !pickEnv.OK || pickEnv.Result.Handled || !reflect.DeepEqual(pickEnv.Result.ExcludeCandidates, []string{"acct-a"}) {
+		t.Fatalf("unexpected MethodSchedulerPick result: %s (%v)", rawPick, err)
+	}
+
+	// Healthy model produces no exclusions.
+	geminiReq := pickReq
+	geminiReq.Model = "agy/gemini-3.8-flash"
+	if pick, err := PickConversationAccount(geminiReq); err != nil || pick.Handled || len(pick.ExcludeCandidates) != 0 {
+		t.Fatalf("healthy gemini model should not exclude candidates: %+v, %v", pick, err)
+	}
+
+	// Default-HOME candidate (no SessionHomeAttr) uses the default cache too.
+	defaultReq := pickReq
+	defaultReq.Candidates = []pluginabi.SchedulerCandidate{
+		{ID: "acct-default", Provider: "agy"},
+		{ID: "acct-b", Provider: "agy", Attributes: map[string]string{agytypes.SessionHomeAttr: sessionB}},
+	}
+	if pick, err := PickConversationAccount(defaultReq); err != nil || pick.Handled || !reflect.DeepEqual(pick.ExcludeCandidates, []string{"acct-default"}) {
+		t.Fatalf("expected default-HOME candidate excluded, got %+v, %v", pick, err)
+	}
+
+	// Mixed providers still exclude exhausted agy candidates when non-agy alternatives exist.
+	mixedReq := pickReq
+	mixedReq.Candidates = []pluginabi.SchedulerCandidate{
+		{ID: "acct-a", Provider: "agy", Attributes: map[string]string{agytypes.SessionHomeAttr: sessionA}},
+		{ID: "openai-1", Provider: "openai"},
+	}
+	if pick, err := PickConversationAccount(mixedReq); err != nil || pick.Handled || !reflect.DeepEqual(pick.ExcludeCandidates, []string{"acct-a"}) {
+		t.Fatalf("mixed provider request should exclude exhausted agy candidate: %+v, %v", pick, err)
+	}
+
+	// All candidates exhausted with EnforceLimits=false leaves ExcludeCandidates empty so CPA does not return auth_not_found.
+	allExhaustedReq := pickReq
+	allExhaustedReq.Candidates = pickReq.Candidates[:1]
+	if pick, err := PickConversationAccount(allExhaustedReq); err != nil || pick.Handled || pick.Reject || len(pick.ExcludeCandidates) != 0 {
+		t.Fatalf("all exhausted with EnforceLimits=false must not exclude all candidates: %+v, %v", pick, err)
+	}
+
+	// With EnforceLimits=true and all candidates exhausted, return native 429 reject with Retry-After.
+	enforceCfg := cfg
+	enforceCfg.EnforceLimits = true
+	config.Set(enforceCfg)
+	if pick, err := PickConversationAccount(allExhaustedReq); err != nil || !pick.Handled || !pick.Reject || pick.RejectHTTPStatus != http.StatusTooManyRequests || pick.RejectCode != "agy_quota_exhausted" || pick.RejectRetryAfterSeconds <= 0 {
+		t.Fatalf("all exhausted with EnforceLimits=true should return native 429 reject: %+v, %v", pick, err)
+	}
+	config.Set(cfg)
+
+	// acp-fat soft affinity skips an exhausted warm account and excludes it so CPA routes to acct-b.
+	history := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"there"`)},
+	}
+	tKey := acp.TranscriptKey(nil, history)
+	acp.SaveAffinity(tKey, sessionA)
+	affinityReq := pickReq
+	affinityReq.Options.Headers = http.Header{http.CanonicalHeaderKey(agytypes.ACPAffinityHeader): []string{tKey}}
+	if pick, err := PickConversationAccount(affinityReq); err != nil || pick.Handled || !reflect.DeepEqual(pick.ExcludeCandidates, []string{"acct-a"}) {
+		t.Fatalf("exhausted soft affinity target should be skipped and excluded: %+v, %v", pick, err)
+	}
+
+	// Explicit handoff prefers non-exhausted alternate over higher-priority exhausted alternate.
+	ownerHome := config.SessionHome(t.TempDir())
+	ref := ConversationRef{NativeID: "native-1", Home: ownerHome, Managed: true}
+	handoffReq := pickReq
+	handoffReq.Options.Headers = http.Header{
+		http.CanonicalHeaderKey(agytypes.ConversationHeader): []string{ref.ClientID()},
+		http.CanonicalHeaderKey(agytypes.HandoffHeader):      []string{"true"},
+	}
+	if pick, err := PickConversationAccount(handoffReq); err != nil || !pick.Handled || pick.AuthID != "acct-b" {
+		t.Fatalf("handoff should prefer non-exhausted alternate acct-b: %+v, %v", pick, err)
+	}
+
+	if fetchCalls != callsAfterWarm {
+		t.Fatalf("scheduler.pick triggered FetchLimitsFunc %d times, want 0", fetchCalls-callsAfterWarm)
 	}
 }

@@ -193,6 +193,7 @@ type limitsFetchResult struct {
 
 type limitsCache struct {
 	sync.Mutex
+	sessionHome      string
 	limits           *Limits
 	fetchedAt        time.Time
 	binaryPath       string
@@ -224,10 +225,32 @@ func limitsCacheFor(cfg config.Config) *limitsCache {
 	defer limitsState.Unlock()
 	c := limitsState.byHome[cfg.AccountHome]
 	if c == nil {
-		c = &limitsCache{}
+		sessionHome := ""
+		if cfg.AccountHome != "" {
+			sessionHome = config.SessionHome(cfg.AccountHome)
+		}
+		c = &limitsCache{sessionHome: sessionHome}
 		limitsState.byHome[cfg.AccountHome] = c
 	}
 	return c
+}
+
+func limitsCacheForSessionHome(sessionHome string) (*limitsCache, string) {
+	limitsState.Lock()
+	defer limitsState.Unlock()
+	if sessionHome == "" {
+		c := limitsState.byHome[""]
+		if c == nil {
+			return nil, ""
+		}
+		return c, ""
+	}
+	for home, c := range limitsState.byHome {
+		if home != "" && c.sessionHome == sessionHome {
+			return c, home
+		}
+	}
+	return nil, ""
 }
 
 func InvalidateLimits() {
@@ -256,6 +279,11 @@ func MarkAccountLimitsStale(cfg config.Config) {
 
 func (c *limitsCache) needsRefreshLocked(cfg config.Config) bool {
 	return c.stale || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)
+}
+
+func (c *limitsCache) hasFreshLimitsLocked(cfg config.Config, now time.Time) bool {
+	return c.limits != nil && c.lastErr == nil && !c.stale && !c.fetchedAt.IsZero() &&
+		c.binaryPath == cfg.BinaryPath && now.Sub(c.fetchedAt) < limitsRefreshInterval(cfg)
 }
 
 func (c *limitsCache) store(cfg config.Config, limits Limits, err error) {

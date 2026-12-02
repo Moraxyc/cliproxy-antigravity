@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -59,10 +60,7 @@ func recordRuntimeQuotaExhaustion(cfg config.Config, nativeModel string, retryAf
 	}
 }
 
-func activeRuntimeQuotaReset(cfg config.Config, group *LimitGroup, nativeModel string, now time.Time) (time.Time, bool) {
-	c := limitsCacheFor(cfg)
-	c.Lock()
-	defer c.Unlock()
+func (c *limitsCache) activeRuntimeResetLocked(group *LimitGroup, nativeModel string, now time.Time) (time.Time, bool) {
 	var best time.Time
 	checkKey := func(key string) {
 		if key == "" {
@@ -102,19 +100,13 @@ func activeRuntimeQuotaReset(cfg config.Config, group *LimitGroup, nativeModel s
 	return best, !best.IsZero()
 }
 
-// CheckModelLimits rejects a request up front when the model's quota group is known to be exhausted.
-func CheckModelLimits(cfg config.Config, nativeModel string) error {
-	if !cfg.LimitsTracking || !cfg.EnforceLimits {
-		return nil
-	}
-	limits := limitsForCheck(cfg)
+func exhaustedModelErrorLocked(c *limitsCache, limits *Limits, nativeModel string, checkBuckets, checkRuntime bool, now time.Time) *pluginabi.Error {
 	group := limits.GroupForModel(nativeModel)
-	now := time.Now()
 	var (
 		exhaustedBucket *LimitBucket
 		bestReset       time.Time
 	)
-	if group != nil {
+	if checkBuckets && group != nil {
 		for i := range group.Buckets {
 			b := &group.Buckets[i]
 			if !b.Exhausted(now) {
@@ -130,7 +122,13 @@ func CheckModelLimits(cfg config.Config, nativeModel string) error {
 			}
 		}
 	}
-	rtReset, hasRT := activeRuntimeQuotaReset(cfg, group, nativeModel, now)
+	var (
+		rtReset time.Time
+		hasRT   bool
+	)
+	if checkRuntime {
+		rtReset, hasRT = c.activeRuntimeResetLocked(group, nativeModel, now)
+	}
 	if exhaustedBucket == nil && !hasRT {
 		return nil
 	}
@@ -151,6 +149,53 @@ func CheckModelLimits(cfg config.Config, nativeModel string) error {
 		retryAfter = int(math.Ceil(bestReset.Sub(now).Seconds()))
 	}
 	return &pluginabi.Error{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+}
+
+// CheckModelLimits rejects a request up front when the model's quota group is known to be exhausted.
+func CheckModelLimits(cfg config.Config, nativeModel string) error {
+	if !cfg.LimitsTracking || !cfg.EnforceLimits {
+		return nil
+	}
+	limits := limitsForCheck(cfg)
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	if pe := exhaustedModelErrorLocked(c, limits, nativeModel, true, true, time.Now()); pe != nil {
+		return pe
+	}
+	return nil
+}
+
+// CachedExhaustedModelError reports whether already-cached, unexpired limit data for
+// sessionHome shows model is exhausted, without ever starting agy /usage or models.
+func CachedExhaustedModelError(cfg config.Config, sessionHome, model string) *pluginabi.Error {
+	if !cfg.LimitsTracking || strings.TrimSpace(model) == "" {
+		return nil
+	}
+	c, home := limitsCacheForSessionHome(sessionHome)
+	if c == nil {
+		return nil
+	}
+	candCfg := cfg
+	candCfg.AccountHome = home
+	_, requestedModel := ParseExecutionOptions(pluginabi.ExecutorRequest{Model: model}, candCfg)
+	nativeModel := ResolveNativeModelWithContext(context.Background(), requestedModel, candCfg, false)
+	if nativeModel == "" {
+		return nil
+	}
+	now := time.Now()
+	c.Lock()
+	defer c.Unlock()
+	freshUsage := c.hasFreshLimitsLocked(cfg, now)
+	allowRuntime := c.binaryPath == "" || c.binaryPath == cfg.BinaryPath
+	if !freshUsage && (!allowRuntime || len(c.runtimeExhausted) == 0) {
+		return nil
+	}
+	var limits *Limits
+	if c.binaryPath == cfg.BinaryPath {
+		limits = c.limits
+	}
+	return exhaustedModelErrorLocked(c, limits, nativeModel, freshUsage, allowRuntime, now)
 }
 
 // HandleExecutionError enriches 429 quota failures with RetryAfterSeconds from /usage

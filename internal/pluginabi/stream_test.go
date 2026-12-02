@@ -67,6 +67,14 @@ func TestWireTypesDecodeHostFields(t *testing.T) {
 		t.Fatalf("unexpected scheduler response: %#v", sched)
 	}
 
+	var schedReq SchedulerRequest
+	if err := json.Unmarshal([]byte(`{"Provider":"agy","Model":"agy/claude-sonnet-4-6","Stream":true,"Candidates":[{"ID":"acc-1","Provider":"agy","Metadata":{"tier":"pro"}}]}`), &schedReq); err != nil {
+		t.Fatal(err)
+	}
+	if schedReq.Model != "agy/claude-sonnet-4-6" || !schedReq.Stream || len(schedReq.Candidates) != 1 || schedReq.Candidates[0].Metadata["tier"] != "pro" {
+		t.Fatalf("unexpected scheduler request: %#v", schedReq)
+	}
+
 	var loginReq AuthLoginStartRequest
 	if err := json.Unmarshal([]byte(`{"Host":{"AuthDir":"/tmp/auth"},"host_callback_id":"cb-login"}`), &loginReq); err != nil {
 		t.Fatal(err)
