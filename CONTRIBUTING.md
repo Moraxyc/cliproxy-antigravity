@@ -16,8 +16,7 @@ Contributions are welcome. The main constraint is architectural: this project sh
 Requirements:
 
 - Go 1.23+
-- a working C toolchain for `c-shared` builds
-- Python 3 for the ABI smoke test
+- a working C toolchain for `c-shared` builds and the ABI smoke test
 
 Run with Nix:
 
@@ -26,14 +25,15 @@ nix flake check
 nix fmt
 ```
 
-Or directly with Go, Python 3, and Node.js:
+Or directly with Go, a C compiler, and Node.js:
 
 ```bash
-gofmt -w cmd internal scripts
+gofmt -w cmd internal
 CGO_ENABLED=1 go vet ./...
 CGO_ENABLED=1 go test -race ./...
 CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/cliproxy-antigravity.so ./cmd/plugin
-python3 scripts/abi_smoke.py /tmp/cliproxy-antigravity.so
+cc -O2 -Wall -Wextra -Werror scripts/abi_smoke.c -o /tmp/abi_smoke -ldl
+/tmp/abi_smoke /tmp/cliproxy-antigravity.so
 node --test scripts/accounts_page_test.mjs
 ```
 

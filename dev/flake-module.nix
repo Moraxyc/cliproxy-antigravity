@@ -61,7 +61,6 @@
           go
           gopls
           gcc
-          python3
           nodejs
           git
         ];

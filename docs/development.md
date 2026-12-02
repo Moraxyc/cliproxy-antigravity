@@ -12,7 +12,7 @@
 - `internal/acp/` — Shared resident `agy acp` pool (`pool.go`) and JSON-RPC transport (`client.go`), warning guard (`guard.go`), in-memory conversation cache (`conv_cache.go`), turn runner (`turn.go`), mode dispatcher (`dispatch.go`), plus independent `acp-thin` (`thin.go`) and `acp-fat` (`fat_plan.go`, `fat_exec.go`, `sessions.go`, `stage.go`) orchestration.
 - `internal/plugin/` — Method router (`HandleMethod`), conversation routing/scheduler (`conversations.go`), `print` execution (`print.go`), and management routes (`management.go`).
 - `flake.nix`, `dev/`, `nix/` — Nix builds, `treefmt` (`gofmt` + `nixfmt`), Zig CC portable builds, ABI smoke test, Windows `go vet`, and frontend test checks.
-- `scripts/` — `abi_smoke.py` and `accounts_page_test.mjs`.
+- `scripts/` — `abi_smoke.c` and `accounts_page_test.mjs`.
 - `.github/workflows/` — `ci.yml`, `release.yml`, and `codeql.yml`.
 
 ## Building & Testing
@@ -20,7 +20,7 @@
 ### With Nix
 
 ```bash
-nix develop          # Enter dev shell (go, gopls, gcc, python3, nodejs, git)
+nix develop          # Enter dev shell (go, gopls, gcc, nodejs, git)
 nix build            # Build native shared library into ./result
 nix flake check      # Run treefmt, go vet, go test -race, ABI smoke, accounts-page test, Windows vet, and portable builds
 nix fmt              # Format Go and Nix files (gofmt + nixfmt)
@@ -37,15 +37,16 @@ nix build .#portable-windows-arm64
 
 ### Without Nix
 
-Requires Go `1.23+`, a working C toolchain, Python 3 (ABI smoke test), and Node.js (accounts page tests):
+Requires Go `1.23+`, a working C toolchain (plugin build and ABI smoke test), and Node.js (accounts page tests):
 
 ```bash
-gofmt -w cmd internal scripts
+gofmt -w cmd internal
 CGO_ENABLED=1 go vet ./...
 CGO_ENABLED=0 GOOS=windows go vet ./internal/...
 CGO_ENABLED=1 go test -race -v ./...
 CGO_ENABLED=1 go build -buildmode=c-shared -ldflags="-X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=$(tr -d '[:space:]' < VERSION)" -o /tmp/cliproxy-antigravity.so ./cmd/plugin
-EXPECTED_PLUGIN_VERSION="$(tr -d '[:space:]' < VERSION)" python3 scripts/abi_smoke.py /tmp/cliproxy-antigravity.so
+cc -O2 -Wall -Wextra -Werror scripts/abi_smoke.c -o /tmp/abi_smoke -ldl
+EXPECTED_PLUGIN_VERSION="$(tr -d '[:space:]' < VERSION)" /tmp/abi_smoke /tmp/cliproxy-antigravity.so
 node --test scripts/accounts_page_test.mjs
 ```
 

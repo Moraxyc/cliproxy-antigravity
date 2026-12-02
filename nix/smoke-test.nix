@@ -1,7 +1,6 @@
 {
   lib,
   stdenv,
-  python3,
   cliproxy-antigravity,
   pluginPkg ? cliproxy-antigravity,
   name ? "${cliproxy-antigravity.pname}-abi-smoke-${cliproxy-antigravity.version}",
@@ -11,10 +10,17 @@ stdenv.mkDerivation {
 
   src = lib.fileset.toSource {
     root = ./..;
-    fileset = ../scripts/abi_smoke.py;
+    fileset = lib.fileset.unions [
+      ../scripts/abi_smoke.c
+      ../cmd/plugin/abi.h
+    ];
   };
 
-  nativeBuildInputs = [ python3 ];
+  buildPhase = ''
+    runHook preBuild
+    $CC -O2 -Wall -Wextra -Werror scripts/abi_smoke.c -o abi_smoke ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"}
+    runHook postBuild
+  '';
 
   doCheck = true;
 
@@ -23,7 +29,7 @@ stdenv.mkDerivation {
     export HOME="$TMPDIR"
     export XDG_CONFIG_HOME="$TMPDIR"
     EXPECTED_PLUGIN_VERSION=${lib.escapeShellArg cliproxy-antigravity.version} \
-      python3 scripts/abi_smoke.py \
+      ./abi_smoke \
       ${pluginPkg}/lib/cliproxyapi/plugins/${stdenv.hostPlatform.go.GOOS}/${stdenv.hostPlatform.go.GOARCH}/cliproxy-antigravity${stdenv.hostPlatform.extensions.sharedLibrary}
     runHook postCheck
   '';
