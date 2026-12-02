@@ -181,6 +181,9 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		if c := livePooled(cfg); c != nil {
 			return c.supportsSystemPromptAppend
 		}
+		if supported, ok := binarySupportsSystemPromptAppend(cfg); ok {
+			return supported
+		}
 		return true
 	}
 	if last < 0 || last == len(chatReq.Messages)-1 {

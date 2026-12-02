@@ -22,12 +22,18 @@ type acpStart struct {
 
 var acpPool = struct {
 	sync.Mutex
-	generation uint64
-	retired    bool
-	clients    map[string]*acpClient
-	starting   map[string]*acpStart
-	temps      map[*acpClient]struct{}
-}{clients: map[string]*acpClient{}, starting: map[string]*acpStart{}, temps: map[*acpClient]struct{}{}}
+	generation       uint64
+	retired          bool
+	clients          map[string]*acpClient
+	starting         map[string]*acpStart
+	temps            map[*acpClient]struct{}
+	sysAppendSupport map[string]bool
+}{
+	clients:          map[string]*acpClient{},
+	starting:         map[string]*acpStart{},
+	temps:            map[*acpClient]struct{}{},
+	sysAppendSupport: map[string]bool{},
+}
 
 func untrackTempACP(c *acpClient) {
 	if c == nil {
@@ -70,6 +76,7 @@ func ResetQuiesceForTest() {
 	acpPool.Lock()
 	acpPool.retired = false
 	acpPool.temps = map[*acpClient]struct{}{}
+	acpPool.sysAppendSupport = map[string]bool{}
 	acpPool.Unlock()
 }
 
@@ -200,6 +207,23 @@ func PoolGeneration() uint64 {
 	return acpPool.generation
 }
 
+func rememberBinarySystemPromptAppend(binPath string, supported bool) {
+	if binPath == "" {
+		return
+	}
+	acpPool.Lock()
+	acpPool.sysAppendSupport[binPath] = supported
+	acpPool.Unlock()
+}
+
+func binarySupportsSystemPromptAppend(cfg config.Config) (bool, bool) {
+	binPath := config.ResolveBinaryPath(cfg.BinaryPath)
+	acpPool.Lock()
+	supported, ok := acpPool.sysAppendSupport[binPath]
+	acpPool.Unlock()
+	return supported, ok
+}
+
 // DetachGeneration increments the pool generation and returns residents from the
 // previous generation so config reloads never kill residents created for the new config.
 func DetachGeneration() []*acpClient {
@@ -208,6 +232,7 @@ func DetachGeneration() []*acpClient {
 	clients := acpPool.clients
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
+	acpPool.sysAppendSupport = map[string]bool{}
 	acpPool.Unlock()
 	out := make([]*acpClient, 0, len(clients))
 	for _, c := range clients {
@@ -235,6 +260,7 @@ func retirePool() {
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.temps = map[*acpClient]struct{}{}
+	acpPool.sysAppendSupport = map[string]bool{}
 	acpPool.Unlock()
 	for _, c := range clients {
 		c.shutdown(errors.New("agy acp pool retired"))

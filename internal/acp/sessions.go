@@ -21,6 +21,7 @@ import (
 const (
 	acpSessionIndexTTL = 7 * 24 * time.Hour
 	acpSessionIndexMax = 2048
+	acpIndexFlushDelay = time.Second
 )
 
 type savedACPSession struct {
@@ -37,13 +38,16 @@ type savedACPAffinity struct {
 var acpSessionIndexDirOverride string
 
 type persistentIndex[T any] struct {
-	mu      sync.Mutex
-	loaded  bool
-	lru     *simplelru.LRU[string, T]
-	file    string
-	tmpPref string
-	valid   func(T) bool
-	savedAt func(T) time.Time
+	mu         sync.Mutex
+	loaded     bool
+	dirty      bool
+	generation uint64
+	timer      *time.Timer
+	lru        *simplelru.LRU[string, T]
+	file       string
+	tmpPref    string
+	valid      func(T) bool
+	savedAt    func(T) time.Time
 }
 
 var (
@@ -138,6 +142,49 @@ func (idx *persistentIndex[T]) persistLocked() {
 	}
 }
 
+func (idx *persistentIndex[T]) markDirtyLocked() {
+	idx.dirty = true
+	if idx.timer != nil {
+		return
+	}
+	gen := idx.generation
+	idx.timer = time.AfterFunc(acpIndexFlushDelay, func() {
+		idx.flushGeneration(gen)
+	})
+}
+
+func (idx *persistentIndex[T]) flushLocked() {
+	if idx.timer != nil {
+		idx.timer.Stop()
+		idx.timer = nil
+	}
+	if !idx.dirty || !idx.loaded || idx.lru == nil {
+		idx.dirty = false
+		return
+	}
+	idx.dirty = false
+	idx.persistLocked()
+}
+
+func (idx *persistentIndex[T]) flushGeneration(gen uint64) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.generation != gen {
+		return
+	}
+	idx.timer = nil
+	if idx.dirty && idx.loaded && idx.lru != nil {
+		idx.dirty = false
+		idx.persistLocked()
+	}
+}
+
+func (idx *persistentIndex[T]) flush() {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.flushLocked()
+}
+
 func (idx *persistentIndex[T]) put(key string, val T) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -148,7 +195,7 @@ func (idx *persistentIndex[T]) put(key string, val T) {
 		}
 	}
 	idx.lru.Add(key, val)
-	idx.persistLocked()
+	idx.markDirtyLocked()
 }
 
 func (idx *persistentIndex[T]) take(key string) (T, bool) {
@@ -161,7 +208,7 @@ func (idx *persistentIndex[T]) take(key string) (T, bool) {
 		return zero, false
 	}
 	idx.lru.Remove(key)
-	idx.persistLocked()
+	idx.markDirtyLocked()
 	if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
 		var zero T
 		return zero, false
@@ -180,7 +227,7 @@ func (idx *persistentIndex[T]) get(key string) (T, bool) {
 	}
 	if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
 		idx.lru.Remove(key)
-		idx.persistLocked()
+		idx.markDirtyLocked()
 		var zero T
 		return zero, false
 	}
@@ -196,6 +243,12 @@ func (idx *persistentIndex[T]) nonEmpty() bool {
 
 func (idx *persistentIndex[T]) reset() {
 	idx.mu.Lock()
+	idx.generation++
+	idx.dirty = false
+	if idx.timer != nil {
+		idx.timer.Stop()
+		idx.timer = nil
+	}
 	idx.loaded = false
 	idx.lru = nil
 	idx.mu.Unlock()
@@ -203,6 +256,7 @@ func (idx *persistentIndex[T]) reset() {
 
 func (idx *persistentIndex[T]) reload() {
 	idx.mu.Lock()
+	idx.flushLocked()
 	idx.loaded = false
 	idx.mu.Unlock()
 }
@@ -243,7 +297,14 @@ func HasAffinity() bool {
 	return acpAffinityIndex.nonEmpty()
 }
 
+// FlushSessionIndexes persists any dirty ACP session or affinity entries to disk.
+func FlushSessionIndexes() {
+	acpSessionIndex.flush()
+	acpAffinityIndex.flush()
+}
+
 func ReloadSessionIndexForTest() {
+	FlushSessionIndexes()
 	acpSessionIndex.reload()
 }
 
@@ -257,10 +318,20 @@ func SetSavedSessionForTest(key, sessionID string) {
 	} else {
 		acpSessionIndex.lru.Add(key, savedACPSession{SessionID: sessionID, Saved: time.Now()})
 	}
+	acpSessionIndex.markDirtyLocked()
 }
 
 func ResetSessionIndexForTest(dir string) {
+	if dir != "" && dir == acpSessionIndexDirOverride {
+		FlushSessionIndexes()
+	}
 	acpSessionIndex.mu.Lock()
+	acpSessionIndex.generation++
+	acpSessionIndex.dirty = false
+	if acpSessionIndex.timer != nil {
+		acpSessionIndex.timer.Stop()
+		acpSessionIndex.timer = nil
+	}
 	acpSessionIndex.loaded = false
 	acpSessionIndex.lru = nil
 	acpSessionIndexDirOverride = dir

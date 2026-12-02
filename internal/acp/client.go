@@ -245,6 +245,7 @@ func startACP(cfg config.Config, key string, temporary bool) (*acpClient, error)
 	if json.Unmarshal(initRaw, &initRes) == nil {
 		c.supportsSystemPromptAppend = initRes.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
 	}
+	rememberBinarySystemPromptAppend(binPath, c.supportsSystemPromptAppend)
 	_ = temporary
 	return c, nil
 }
@@ -311,7 +312,7 @@ func (c *acpClient) readLoop(out io.Reader) {
 		_ = c.cmd.Wait()
 	}()
 	scan := bufio.NewScanner(out)
-	scan.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scan.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	for scan.Scan() {
 		line := bytes.TrimSpace(scan.Bytes())
 		if len(line) == 0 {

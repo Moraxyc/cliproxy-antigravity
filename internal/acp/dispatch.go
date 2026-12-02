@@ -21,6 +21,7 @@ const acpDiscoverTimeout = 20 * time.Second
 func CloseAll() {
 	detached := DetachGeneration()
 	DropAllConvs()
+	FlushSessionIndexes()
 	CloseDetached(detached)
 }
 
@@ -28,11 +29,15 @@ func CloseAll() {
 func RetireAll() {
 	retirePool()
 	DropAllConvs()
+	FlushSessionIndexes()
 }
 
 // Drain waits up to limit for in-flight ACP work before retiring the pool and dropping cached conversations.
 func Drain(limit time.Duration) {
-	beginDrain(limit, DropAllConvs)
+	beginDrain(limit, func() {
+		DropAllConvs()
+		FlushSessionIndexes()
+	})
 }
 
 func UseACP(cfg config.Config, opts agytypes.Options) bool {

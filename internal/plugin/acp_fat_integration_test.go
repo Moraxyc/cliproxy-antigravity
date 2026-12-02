@@ -716,3 +716,110 @@ func TestACPTagToolCallEndToEnd(t *testing.T) {
 		t.Fatalf("expected session/new count to stay %d (reused), got %d:\n%s", len(newLines1), len(newLines2), string(newBytes2))
 	}
 }
+
+func TestACPFatStreamRetriesAfterHeldPrefixAndCachesNoAppend(t *testing.T) {
+	cfg, newLog, _, _ := setupFakeACPPhase2(t)
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+session_n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    session/new)
+      session_n=$((session_n + 1))
+      printf '%s\n' "$line" >> "$ACP_NEW_LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-retry-%s","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh"}]}}}\n' "$id" "$session_n"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/resume)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ "$sid" = "sess-stale" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ "}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"session not found"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"clean replay"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      fi
+      ;;
+    session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "retry@example.com")
+	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
+	cfgAcct, err := config.WithAccount(cfg, authMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
+	prior := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"ok"`)},
+	}
+	key := acp.ConvKey(acp.ConvScope(cfgAcct, opts), nil, prior)
+	acp.SaveSession(key, "sess-stale")
+
+	var gotText strings.Builder
+	var closeErr error
+	origEmit, origClose := openai.StreamEmitChunk, openai.StreamClose
+	openai.StreamEmitChunk = func(_ string, data []byte) error {
+		var chunk map[string]any
+		if json.Unmarshal(data, &chunk) == nil {
+			if choices, _ := chunk["choices"].([]any); len(choices) > 0 {
+				delta, _ := choices[0].(map[string]any)["delta"].(map[string]any)
+				if c, _ := delta["content"].(string); c != "" {
+					gotText.WriteString(c)
+				}
+			}
+		}
+		return nil
+	}
+	openai.StreamClose = func(_ string, err error) { closeErr = err }
+	t.Cleanup(func() {
+		openai.StreamEmitChunk = origEmit
+		openai.StreamClose = origClose
+	})
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":  "agy/gemini-4-hydrogen:xhigh",
+		"stream": true,
+		"messages": []any{
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": "ok"},
+			map[string]any{"role": "user", "content": "next"},
+		},
+	})
+	req := pluginabi.ExecutorRequest{StreamID: "s-retry", Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Metadata: map[string]any{"request_path": "/v1/chat/completions"}, Payload: payload}
+	acp.ExecuteStream(req, cfgAcct, opts)
+	if closeErr != nil {
+		t.Fatalf("stream retry failed: %v", closeErr)
+	}
+	if gotText.String() != "clean replay" {
+		t.Fatalf("got streamed text %q, want %q (held prefix leaked or retry skipped)", gotText.String(), "clean replay")
+	}
+	newRaw, _ := os.ReadFile(newLog)
+	if strings.Contains(string(newRaw), "systemPrompt") {
+		t.Fatalf("expected no systemPrompt.append when capability is false: %s", string(newRaw))
+	}
+}

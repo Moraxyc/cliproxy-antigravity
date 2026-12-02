@@ -188,3 +188,35 @@ func TestACPStagedAndFollowUpHandoffScopeToolsBoundary(t *testing.T) {
 		t.Fatalf("follow-up with-tools handoff has conflicting boundary:\n%s", followWithTools)
 	}
 }
+
+func TestACPSessionIndexCoalescesWritesUntilFlush(t *testing.T) {
+	dir := t.TempDir()
+	ResetSessionIndexForTest(dir)
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+
+	SaveSession("k1", "sess-1")
+	SaveAffinity("t1", "home-1")
+	if _, err := os.Stat(filepath.Join(dir, "acp-sessions.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected deferred disk write before flush, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "acp-affinity.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected deferred affinity write before flush, got err=%v", err)
+	}
+
+	FlushSessionIndexes()
+	if _, err := os.Stat(filepath.Join(dir, "acp-sessions.json")); err != nil {
+		t.Fatalf("expected acp-sessions.json after FlushSessionIndexes: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "acp-affinity.json")); err != nil {
+		t.Fatalf("expected acp-affinity.json after FlushSessionIndexes: %v", err)
+	}
+
+	// Switching to a fresh dir must not flush stale dirty entries from the old dir.
+	SaveSession("k2", "sess-2")
+	dir2 := t.TempDir()
+	ResetSessionIndexForTest(dir2)
+	FlushSessionIndexes()
+	if _, err := os.Stat(filepath.Join(dir2, "acp-sessions.json")); !os.IsNotExist(err) {
+		t.Fatalf("stale dirty entry leaked into new dir: err=%v", err)
+	}
+}

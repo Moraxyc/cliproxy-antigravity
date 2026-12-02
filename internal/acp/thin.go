@@ -174,16 +174,23 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
+	hasStreamCallbacks := onDelta != nil
 	emitted := false
 	wrappedDelta := func(text string) error {
-		emitted = true
 		if onDelta == nil {
 			return nil
 		}
+		emitted = true
 		return onDelta(text)
 	}
+	canRetryTurn := func() bool {
+		if canRetry != nil {
+			return canRetry()
+		}
+		return !hasStreamCallbacks || !emitted
+	}
 	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, onPromptStart, plan.reuse)
-	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil &&
+	if err != nil && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || (plan.reuse != nil && sessionGone(err))) {
 		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, onPromptStart, nil)
 	}

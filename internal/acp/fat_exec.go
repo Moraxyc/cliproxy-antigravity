@@ -23,12 +23,13 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
+	hasStreamCallbacks := onDelta != nil || onThought != nil
 	emitted := false
 	wrappedDelta := func(text string) error {
-		emitted = true
 		if onDelta == nil {
 			return nil
 		}
+		emitted = true
 		return onDelta(text)
 	}
 	var wrappedThought func(string) error
@@ -38,12 +39,18 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 			return onThought(text)
 		}
 	}
+	canRetryTurn := func() bool {
+		if canRetry != nil {
+			return canRetry()
+		}
+		return !hasStreamCallbacks || !emitted
+	}
 	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse, plan.resumeID)
 	// A reused session that is gone (agy restarted, session evicted) or a saved one that cannot be
 	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
 	// chunk reached the client.
 	continued := plan.reuse != nil || plan.resumeID != ""
-	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil &&
+	if err != nil && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
 		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, "")
 	}

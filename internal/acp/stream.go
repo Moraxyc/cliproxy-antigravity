@@ -59,7 +59,13 @@ func runACPStream(
 		acpCtx,
 		onDelta,
 		onThought,
-		func() { out.StartKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
+		func() {
+			if !out.HasSent() {
+				guard = &StreamGuard{}
+				filter = openai.NewToolStreamFilterForFormat(opts.HasTools, toolFormat)
+			}
+			out.StartKeepalive(keepaliveInterval, func(error) { acpCancel() })
+		},
 		func() bool { return !out.HasSent() },
 	)
 	out.StopKeepalive()
