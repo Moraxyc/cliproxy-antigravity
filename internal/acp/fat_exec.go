@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
@@ -45,6 +46,7 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		}
 		return !hasStreamCallbacks || !emitted
 	}
+	plan.executed = plan.plannedSessionPath()
 	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse, plan.resumeID)
 	// A reused session that is gone (agy restarted, session evicted) or a saved one that cannot be
 	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
@@ -52,7 +54,11 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	continued := plan.reuse != nil || plan.resumeID != ""
 	if err != nil && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
+		plan.executed = "replay"
 		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, "")
+	}
+	if err == nil {
+		result.PromptBytes, result.StagedBytes, result.SessionPath = plan.activeStats()
 	}
 	return result, conv, err
 }
@@ -106,7 +112,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 		}
 	}
 
-	sink := c.register(sessionID)
+	sink := c.registerWithCallback(sessionID, plan.callbackID)
 	if onPromptStart != nil {
 		onPromptStart()
 	}
@@ -147,19 +153,74 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 	return result, nil
 }
 
-func executeFatStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) {
+// FatStream holds a pre-planned acp-fat streaming turn so response headers
+// can report prompt/staging sizes and session path before the stream begins.
+type FatStream struct {
+	req  pluginabi.ExecutorRequest
+	cfg  config.Config
+	opts agytypes.Options
+	plan *Plan
+}
+
+// PrepareFatStream builds the acp-fat execution plan before starting the stream.
+func PrepareFatStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (*FatStream, error) {
 	plan, err := PlanRequest(req, opts, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &FatStream{req: req, cfg: cfg, opts: opts, plan: plan}, nil
+}
+
+// Headers returns observability headers for the planned acp-fat stream.
+func (s *FatStream) Headers() http.Header {
+	if s == nil || s.plan == nil {
+		return nil
+	}
+	promptBytes, stagedBytes, sessionPath := s.plan.activeStats()
+	h := http.Header{}
+	if promptBytes > 0 {
+		h.Set(agytypes.PromptBytesHeader, fmt.Sprintf("%d", promptBytes))
+	}
+	if stagedBytes > 0 {
+		h.Set(agytypes.PromptStagedHeader, fmt.Sprintf("%d", stagedBytes))
+	}
+	if sessionPath != "" {
+		h.Set(agytypes.ACPSessionHeader, sessionPath)
+	}
+	return h
+}
+
+// Release releases any staged prompt files and media references held by the stream plan.
+func (s *FatStream) Release() {
+	if s != nil && s.plan != nil {
+		s.plan.Release()
+	}
+}
+
+// Execute runs the pre-planned acp-fat stream to completion.
+func (s *FatStream) Execute(parentCtx context.Context) {
+	defer s.Release()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	runACPStream(
+		parentCtx, s.req, s.cfg, s.opts, config.EffectiveToolCallFormat(s.cfg), true,
+		func() int {
+			_, stagedBytes, _ := s.plan.activeStats()
+			return stagedBytes
+		},
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
+			return Run(ctx, s.cfg, s.opts, s.plan, onDelta, onThought, onPromptStart, canRetry)
+		},
+		s.plan.retainConv,
+	)
+}
+
+func executeFatStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) {
+	prepared, err := PrepareFatStream(req, cfg, opts)
 	if err != nil {
 		openai.StreamClose(req.StreamID, err)
 		return
 	}
-	defer plan.Release()
-
-	runACPStream(
-		parentCtx, req, cfg, opts, config.EffectiveToolCallFormat(cfg), true,
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
-			return Run(ctx, cfg, opts, plan, onDelta, onThought, onPromptStart, canRetry)
-		},
-		plan.retainConv,
-	)
+	prepared.Execute(parentCtx)
 }

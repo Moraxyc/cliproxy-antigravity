@@ -15,6 +15,7 @@ const (
 	PromptStagedHeader = "X-AGY-Prompt-Staged"
 	HandoffHeader      = "X-AGY-Continue-On-Another-Account"
 	ACPAffinityHeader  = "X-AGY-ACP-Transcript"
+	ACPSessionHeader   = "X-AGY-ACP-Session"
 	SessionHomeAttr    = "agy_session_home"
 )
 
@@ -35,6 +36,9 @@ type Result struct {
 	DurationSeconds float64 `json:"duration_seconds"`
 	NumTurns        int     `json:"num_turns"`
 	Usage           Usage   `json:"usage"`
+	PromptBytes     int     `json:"-"`
+	StagedBytes     int     `json:"-"`
+	SessionPath     string  `json:"-"`
 }
 
 type StreamEvent struct {

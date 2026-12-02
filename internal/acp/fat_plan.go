@@ -24,16 +24,21 @@ import (
 // Plan carries the prompts for an acp-fat request: when a stored session matches the history,
 // only follow is built up front so historical attachment URLs are only fetched on a miss/replay.
 type Plan struct {
-	full         []media.PromptBlock
-	systemPrompt string
-	fullMode     int // 0=unset, 1=inline, 2=split
-	fullMedia    []string
-	fullStaged   string
-	follow       []media.PromptBlock
-	reuse        *Conv
+	full              []media.PromptBlock
+	systemPrompt      string
+	fullMode          int // 0=unset, 1=inline, 2=split
+	fullMedia         []string
+	fullStaged        string
+	fullPromptBytes   int
+	fullStagedBytes   int
+	follow            []media.PromptBlock
+	followPromptBytes int
+	followStagedBytes int
+	reuse             *Conv
 	// resumeID names a saved agy session to continue with session/resume when no live one matched.
 	resumeID    string
 	stagedPaths []string
+	executed    string
 	scope       string
 	tools       []json.RawMessage
 	messages    []openai.Message
@@ -52,10 +57,11 @@ func BuildBlocks(chatReq openai.CompletionRequest, opts agytypes.Options, cfg co
 }
 
 func BuildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
-	return buildBlocksFor(chatReq, opts, cfg, splitSystem, "")
+	blocks, systemPrompt, mediaPaths, stagedPath, _, _, err = buildBlocksFor(chatReq, opts, cfg, splitSystem, "")
+	return blocks, systemPrompt, mediaPaths, stagedPath, err
 }
 
-func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
+func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, promptBytes int, stagedBytes int, err error) {
 	var attachments []media.PromptBlock
 	var prompt string
 	toolFormat := config.EffectiveToolCallFormat(cfg)
@@ -68,8 +74,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		prompt, err = openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, toolFormat)
 	}
 	if err != nil {
-		return nil, "", nil, "", err
+		return nil, "", nil, "", 0, 0, err
 	}
+	promptBytes = len(prompt)
 	text := prompt
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
@@ -79,8 +86,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
-			return nil, "", nil, "", err
+			return nil, "", nil, "", 0, 0, err
 		}
+		stagedBytes = len(staged)
 		if splitSystem {
 			text = openai.FileHandoffPromptSystemSplit(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
 		} else {
@@ -88,7 +96,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
-	return append(blocks, attachments...), systemPrompt, media.PathsFromBlocks(attachments), stagedPath, nil
+	return append(blocks, attachments...), systemPrompt, media.PathsFromBlocks(attachments), stagedPath, promptBytes, stagedBytes, nil
 }
 
 // StagePrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
@@ -130,11 +138,13 @@ func (p *Plan) ensureFullFor(splitSystem bool) ([]media.PromptBlock, string, err
 		return p.full, p.systemPrompt, nil
 	}
 	p.clearFullArtifacts()
-	full, systemPrompt, paths, staged, err := buildBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem, p.callbackID)
+	full, systemPrompt, paths, staged, promptBytes, stagedBytes, err := buildBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem, p.callbackID)
 	if err != nil {
 		p.fullMode = 0
 		p.full = nil
 		p.systemPrompt = ""
+		p.fullPromptBytes = 0
+		p.fullStagedBytes = 0
 		return nil, "", err
 	}
 	p.full = full
@@ -142,6 +152,8 @@ func (p *Plan) ensureFullFor(splitSystem bool) ([]media.PromptBlock, string, err
 	p.fullMode = want
 	p.fullMedia = paths
 	p.fullStaged = staged
+	p.fullPromptBytes = promptBytes
+	p.fullStagedBytes = stagedBytes
 	return p.full, p.systemPrompt, nil
 }
 
@@ -216,11 +228,14 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		hasTools := len(chatReq.Tools) > 0
 		toolFormat := config.EffectiveToolCallFormat(cfg)
 		text, err := openai.BuildFollowUpPrompt(following, hasTools, cfg.Workdir, &attachments, toolFormat)
+		promptBytes := len(text)
+		stagedBytes := 0
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
 			staged := openai.SanitizeStagedPrompt(text)
 			var path string
 			if path, err = stagePrompt(req.HostCallbackID, cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
+				stagedBytes = len(staged)
 				text = FollowUpHandoffPrompt(path, len(staged), hasTools, toolFormat)
 			} else {
 				media.ReleaseRefs(media.PathsFromBlocks(attachments))
@@ -229,6 +244,8 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		if err == nil {
 			plan.reuse = conv
 			plan.resumeID = resumeID
+			plan.followPromptBytes = promptBytes
+			plan.followStagedBytes = stagedBytes
 			plan.follow = append([]media.PromptBlock{{"type": "text", "text": text}}, attachments...)
 			plan.mediaRefs = append(plan.mediaRefs, media.PathsFromBlocks(attachments)...)
 			return plan, nil
@@ -244,6 +261,28 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		return nil, err
 	}
 	return plan, nil
+}
+
+func (p *Plan) plannedSessionPath() string {
+	switch {
+	case p.reuse != nil:
+		return "reuse"
+	case p.resumeID != "":
+		return "resume"
+	default:
+		return "replay"
+	}
+}
+
+func (p *Plan) activeStats() (promptBytes, stagedBytes int, sessionPath string) {
+	sessionPath = p.executed
+	if sessionPath == "" {
+		sessionPath = p.plannedSessionPath()
+	}
+	if sessionPath == "reuse" || sessionPath == "resume" {
+		return p.followPromptBytes, p.followStagedBytes, sessionPath
+	}
+	return p.fullPromptBytes, p.fullStagedBytes, sessionPath
 }
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.

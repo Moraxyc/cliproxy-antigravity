@@ -193,14 +193,29 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			if err := acp.BeginWork(); err != nil {
 				return nil, err
 			}
+			headers := http.Header{"Content-Type": []string{"text/event-stream"}}
+			agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
+			if cfg.IsACPFat() {
+				prepared, err := acp.PrepareFatStream(req, cfg, opts)
+				if err != nil {
+					acp.EndWork()
+					return nil, err
+				}
+				agy.MergeHeaders(headers, prepared.Headers())
+				handoff = true
+				pluginabi.SafeGo("executeStreamACP", func() {
+					defer stopWatch()
+					defer acp.EndWork()
+					prepared.Execute(watchCtx)
+				})
+				return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
+			}
 			handoff = true
 			pluginabi.SafeGo("executeStreamACP", func() {
 				defer stopWatch()
 				defer acp.EndWork()
 				acp.ExecuteStreamContext(watchCtx, req, cfg, opts)
 			})
-			headers := http.Header{"Content-Type": []string{"text/event-stream"}}
-			agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
 			return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
 		}
 		run, err := PrepareAgyExecutionContext(watchCtx, req)

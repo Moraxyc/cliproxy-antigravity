@@ -127,17 +127,34 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		result.ConversationID = ""
 		payload, err := openai.MakeChatCompletionForFormat(req.Model, req.Payload, result, config.EffectiveToolCallFormat(cfg))
 		if err != nil {
+			var pe *pluginabi.Error
+			if result.StagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+				return pluginabi.ExecutorResponse{}, openai.EmptyResponseErrorForStaged(result.StagedBytes)
+			}
 			return pluginabi.ExecutorResponse{}, err
 		}
 		headers := http.Header{"Content-Type": []string{"application/json"}}
 		agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
+		metadata := map[string]any{
+			"agy_status": result.Status,
+			"agy_mode":   cfg.EffectiveMode(),
+		}
+		if result.PromptBytes > 0 {
+			headers.Set(agytypes.PromptBytesHeader, fmt.Sprintf("%d", result.PromptBytes))
+			metadata["agy_prompt_bytes"] = result.PromptBytes
+		}
+		if result.StagedBytes > 0 {
+			headers.Set(agytypes.PromptStagedHeader, fmt.Sprintf("%d", result.StagedBytes))
+			metadata["agy_prompt_staged_bytes"] = result.StagedBytes
+		}
+		if result.SessionPath != "" {
+			headers.Set(agytypes.ACPSessionHeader, result.SessionPath)
+			metadata["agy_acp_session"] = result.SessionPath
+		}
 		return pluginabi.ExecutorResponse{
-			Payload: payload,
-			Headers: headers,
-			Metadata: map[string]any{
-				"agy_status": result.Status,
-				"agy_mode":   cfg.EffectiveMode(),
-			},
+			Payload:  payload,
+			Headers:  headers,
+			Metadata: metadata,
 		}, nil
 	}
 

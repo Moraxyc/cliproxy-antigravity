@@ -823,3 +823,148 @@ done
 		t.Fatalf("expected no systemPrompt.append when capability is false: %s", string(newRaw))
 	}
 }
+
+func TestACPFatObservabilityHeadersMetadataAndStagedEmptyError(t *testing.T) {
+	cfg, _, _, _ := setupFakeACPPhase2(t)
+	cfg.MaxPromptBytes = 4000
+	SetConfig(cfg)
+
+	emptyFlag := filepath.Join(cfg.Workdir, "empty.flag")
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+session_n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    session/new)
+      session_n=$((session_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-obs-%s","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh"}]}}}\n' "$id" "$session_n"
+      ;;
+    session/set_model|session/resume|session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ ! -f "` + emptyFlag + `" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"obs ok"}}}}\n' "$sid"
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "obs@example.com")
+	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
+
+	// 1. Non-stream staged replay exposes prompt/staged headers and session=replay.
+	big1 := strings.Repeat("x", 5000)
+	p1, _ := json.Marshal(map[string]any{
+		"model":    "agy/gemini-4-hydrogen:xhigh",
+		"messages": []any{map[string]any{"role": "user", "content": big1}},
+	})
+	resp1, err := ExecuteNonStream(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Payload: p1})
+	if err != nil {
+		t.Fatalf("staged replay failed: %v", err)
+	}
+	if resp1.Headers.Get(agytypes.ACPSessionHeader) != "replay" {
+		t.Fatalf("got session header %q, want replay", resp1.Headers.Get(agytypes.ACPSessionHeader))
+	}
+	if resp1.Headers.Get(agytypes.PromptBytesHeader) == "" || resp1.Headers.Get(agytypes.PromptStagedHeader) == "" {
+		t.Fatalf("missing prompt/staged headers: %+v", resp1.Headers)
+	}
+	if resp1.Metadata["agy_acp_session"] != "replay" || resp1.Metadata["agy_prompt_staged_bytes"] == nil {
+		t.Fatalf("unexpected observability metadata: %+v", resp1.Metadata)
+	}
+
+	// 2. In-memory reuse exposes session=reuse.
+	p2, _ := json.Marshal(map[string]any{
+		"model": "agy/gemini-4-hydrogen:xhigh",
+		"messages": []any{
+			map[string]any{"role": "user", "content": big1},
+			map[string]any{"role": "assistant", "content": "obs ok"},
+			map[string]any{"role": "user", "content": "short follow"},
+		},
+	})
+	resp2, err := ExecuteNonStream(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Payload: p2})
+	if err != nil {
+		t.Fatalf("reuse failed: %v", err)
+	}
+	if resp2.Headers.Get(agytypes.ACPSessionHeader) != "reuse" || resp2.Headers.Get(agytypes.PromptStagedHeader) != "" {
+		t.Fatalf("unexpected reuse headers: %+v", resp2.Headers)
+	}
+
+	// 3. Stream after restart exposes session=resume + staged header via MethodExecutorExecuteStream.
+	acp.CloseAll()
+	acp.DropAllConvs()
+	acp.ReloadSessionIndexForTest()
+	streamDone := make(chan error, 1)
+	origEmit, origClose := openai.StreamEmitChunk, openai.StreamClose
+	openai.StreamEmitChunk = func(_ string, _ []byte) error { return nil }
+	openai.StreamClose = func(_ string, err error) { streamDone <- err }
+	t.Cleanup(func() {
+		openai.StreamEmitChunk = origEmit
+		openai.StreamClose = origClose
+	})
+	bigFollow := strings.Repeat("y", 5000)
+	p3, _ := json.Marshal(map[string]any{
+		"model":  "agy/gemini-4-hydrogen:xhigh",
+		"stream": true,
+		"messages": []any{
+			map[string]any{"role": "user", "content": big1},
+			map[string]any{"role": "assistant", "content": "obs ok"},
+			map[string]any{"role": "user", "content": "short follow"},
+			map[string]any{"role": "assistant", "content": "obs ok"},
+			map[string]any{"role": "user", "content": bigFollow},
+		},
+	})
+	streamReqBytes, _ := json.Marshal(pluginabi.ExecutorRequest{
+		StreamID:     "s-obs",
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: authMeta,
+		Metadata:     map[string]any{"request_path": "/v1/chat/completions"},
+		Payload:      p3,
+	})
+	envRaw, err := HandleMethod(pluginabi.MethodExecutorExecuteStream, streamReqBytes)
+	if err != nil {
+		t.Fatalf("MethodExecutorExecuteStream failed: %v", err)
+	}
+	var streamResp struct {
+		Result pluginabi.ExecutorStreamResponse `json:"result"`
+	}
+	if err := json.Unmarshal(envRaw, &streamResp); err != nil {
+		t.Fatal(err)
+	}
+	if got := streamResp.Result.Headers.Get(agytypes.ACPSessionHeader); got != "resume" {
+		t.Fatalf("stream header %s = %q, want resume", agytypes.ACPSessionHeader, got)
+	}
+	if streamResp.Result.Headers.Get(agytypes.PromptStagedHeader) == "" || streamResp.Result.Headers.Get(agytypes.PromptBytesHeader) == "" {
+		t.Fatalf("stream missing prompt/staged headers: %+v", streamResp.Result.Headers)
+	}
+	if serr := <-streamDone; serr != nil {
+		t.Fatalf("stream closed with error: %v", serr)
+	}
+
+	// 4. Staged empty response returns EmptyResponseErrorForStaged with diagnostic message.
+	if err := os.WriteFile(emptyFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ExecuteNonStream(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Payload: p1})
+	if err == nil || !strings.Contains(err.Error(), "after staging") {
+		t.Fatalf("expected staged empty response diagnostic, got %v", err)
+	}
+}

@@ -70,12 +70,15 @@ type acpWriteReq struct {
 
 // acpSink queues one session's updates without blocking the shared reader.
 type acpSink struct {
-	mu     sync.Mutex
-	items  []acpUpdate
-	notify chan struct{}
+	mu         sync.Mutex
+	callbackID string
+	items      []acpUpdate
+	notify     chan struct{}
 }
 
-func newACPSink() *acpSink { return &acpSink{notify: make(chan struct{}, 1)} }
+func newACPSink(callbackID string) *acpSink {
+	return &acpSink{callbackID: callbackID, notify: make(chan struct{}, 1)}
+}
 
 func (s *acpSink) push(u acpUpdate) {
 	s.mu.Lock()
@@ -389,6 +392,8 @@ func (c *acpClient) answerAgentRequest(msg acpMessage) {
 			if id := firstAllowOption(msg.Params); id != "" {
 				outcome = map[string]any{"outcome": "selected", "optionId": id}
 			}
+		} else {
+			c.logPermissionDenied(msg.Params)
 		}
 		_ = c.writeWithTimeout(context.Background(), map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"outcome": outcome}}, acpCancelGrace)
 		return
@@ -501,8 +506,36 @@ func (c *acpClient) forget(id int64) {
 	c.mu.Unlock()
 }
 
+func (c *acpClient) logPermissionDenied(params json.RawMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
+			Title string `json:"title"`
+			Kind  string `json:"kind"`
+		} `json:"toolCall"`
+	}
+	_ = json.Unmarshal(params, &p)
+	var callbackID string
+	if p.SessionID != "" {
+		c.mu.Lock()
+		if sink := c.sessions[p.SessionID]; sink != nil {
+			callbackID = sink.callbackID
+		}
+		c.mu.Unlock()
+	}
+	pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("acp denied session/request_permission (session=%s, kind=%s, title=%q); enable dangerously_skip_permissions if agy needs access to cpa-stage", p.SessionID, p.ToolCall.Kind, p.ToolCall.Title), map[string]any{
+		"session_id": p.SessionID,
+		"kind":       p.ToolCall.Kind,
+		"title":      p.ToolCall.Title,
+	})
+}
+
 func (c *acpClient) register(sessionID string) *acpSink {
-	sink := newACPSink()
+	return c.registerWithCallback(sessionID, "")
+}
+
+func (c *acpClient) registerWithCallback(sessionID, callbackID string) *acpSink {
+	sink := newACPSink(callbackID)
 	c.mu.Lock()
 	c.sessions[sessionID] = sink
 	c.mu.Unlock()

@@ -279,7 +279,7 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 	defer plan.Release()
 
 	runACPStream(
-		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false,
+		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false, nil,
 		func(ctx context.Context, onDelta, _ func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 			return runThin(ctx, cfg, opts, plan, onDelta, onPromptStart, canRetry)
 		},

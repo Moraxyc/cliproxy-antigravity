@@ -30,6 +30,7 @@ func runACPStream(
 	opts agytypes.Options,
 	toolFormat string,
 	forwardThought bool,
+	stagedBytes func() int,
 	run acpStreamRunner,
 	retain acpRetainFunc,
 ) {
@@ -112,6 +113,12 @@ func runACPStream(
 	isToolCall = isToolCall && opts.HasTools
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		closeConvSession(conv)
+		if stagedBytes != nil {
+			if n := stagedBytes(); n > 0 {
+				out.CloseError(openai.EmptyResponseErrorForStaged(n))
+				return
+			}
+		}
 		out.CloseError(openai.EmptyResponseError())
 		return
 	}
