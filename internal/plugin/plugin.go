@@ -164,7 +164,17 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		opts, isACP := ResolveExecutionOptionsForRequest(req, cfg)
+		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+		handoff := false
+		defer func() {
+			if !handoff {
+				stopWatch()
+			}
+		}()
+		opts, isACP := ResolveExecutionOptionsForRequestContext(watchCtx, req, cfg)
+		if ctxErr := pluginabi.ContextErr(watchCtx); ctxErr != nil {
+			return nil, agy.ClassifyError(ctxErr, "")
+		}
 		if isACP {
 			if err := agy.CheckModelLimits(cfg, opts.NativeModel); err != nil {
 				return nil, err
@@ -172,17 +182,25 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			if err := acp.BeginWork(); err != nil {
 				return nil, err
 			}
+			handoff = true
 			pluginabi.SafeGo("executeStreamACP", func() {
+				defer stopWatch()
 				defer acp.EndWork()
-				acp.ExecuteStream(req, cfg, opts)
+				acp.ExecuteStreamContext(watchCtx, req, cfg, opts)
 			})
 			headers := http.Header{"Content-Type": []string{"text/event-stream"}}
 			agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
 			return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
 		}
-		run, err := PrepareAgyExecution(req)
+		run, err := PrepareAgyExecutionContext(watchCtx, req)
 		if err != nil {
 			return nil, err
+		}
+		if ctxErr := pluginabi.ContextErr(watchCtx); ctxErr != nil {
+			if run.cleanup != nil {
+				run.cleanup()
+			}
+			return nil, agy.ClassifyError(ctxErr, "")
 		}
 		if err := agy.CheckModelLimits(run.cfg, run.opts.NativeModel); err != nil {
 			if run.cleanup != nil {
@@ -191,7 +209,11 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			return nil, err
 		}
 		run.opts.OutputFormat = "stream-json"
-		pluginabi.SafeGo("executeStream", func() { ExecuteStream(req, run) })
+		handoff = true
+		pluginabi.SafeGo("executeStream", func() {
+			defer stopWatch()
+			ExecuteStreamContext(watchCtx, req, run)
+		})
 		headers := http.Header{"Content-Type": []string{"text/event-stream"}}
 		if run.session.NativeID != "" {
 			if id := run.session.ClientID(); id != "" {

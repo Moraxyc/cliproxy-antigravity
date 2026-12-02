@@ -140,7 +140,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 	return result, nil
 }
 
-func executeFatStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+func executeFatStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
 	streamID := req.StreamID
 	plan, err := PlanRequest(req, opts, cfg)
 	if err != nil {
@@ -167,9 +167,7 @@ func executeFatStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy
 		return out.Emit(map[string]any{"reasoning_content": thought}, nil, nil)
 	}
 
-	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
-	defer stopWatch()
-	acpCtx, acpCancel := context.WithCancel(watchCtx)
+	acpCtx, acpCancel := context.WithCancel(parentCtx)
 	defer acpCancel()
 	result, conv, err := Run(
 		acpCtx,

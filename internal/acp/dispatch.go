@@ -32,11 +32,20 @@ func ExecuteNonStreamContext(ctx context.Context, req pluginabi.ExecutorRequest,
 }
 
 func ExecuteStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	ExecuteStreamContext(watchCtx, req, cfg, opts)
+}
+
+func ExecuteStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg.IsACPFat() {
-		executeFatStream(req, cfg, opts)
+		executeFatStreamContext(ctx, req, cfg, opts)
 		return
 	}
-	executeThinStream(req, cfg, opts)
+	executeThinStreamContext(ctx, req, cfg, opts)
 }
 
 // DiscoverModelsContext lists the models of cfg's account while honoring ctx cancellation.

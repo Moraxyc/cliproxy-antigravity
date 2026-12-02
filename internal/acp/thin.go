@@ -262,7 +262,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 	return result, nil
 }
 
-func executeThinStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
+func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agy.Options) {
 	streamID := req.StreamID
 	plan, err := planThinRequest(req, opts, cfg)
 	if err != nil {
@@ -285,9 +285,7 @@ func executeThinStream(req pluginabi.ExecutorRequest, cfg config.Config, opts ag
 		return nil
 	}
 
-	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
-	defer stopWatch()
-	acpCtx, acpCancel := context.WithCancel(watchCtx)
+	acpCtx, acpCancel := context.WithCancel(parentCtx)
 	defer acpCancel()
 	result, conv, err := runThin(
 		acpCtx,

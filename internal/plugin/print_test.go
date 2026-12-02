@@ -508,3 +508,59 @@ func TestExecuteStreamCancelsSilentAgyOnHostContextWait(t *testing.T) {
 		t.Fatalf("expected host.log for staged prompt with callback ID, got %#v", logged)
 	}
 }
+
+func TestMethodExecutorExecuteStreamCancelsDiscoveryOnHostContextWait(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\n  sleep 10\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prevCache := agy.ModelCacheDirOverride
+	agy.ModelCacheDirOverride = t.TempDir()
+	t.Cleanup(func() { agy.ModelCacheDirOverride = prevCache })
+
+	triggerCancel := make(chan struct{})
+	var cancelOnce sync.Once
+	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, _ any) (json.RawMessage, error) {
+		if method == pluginabi.MethodHostContextWait {
+			<-triggerCancel
+			return json.Marshal(pluginabi.HostContextWaitResponse{Done: true, Reason: "canceled"})
+		}
+		return json.RawMessage(`{}`), nil
+	}))
+	t.Cleanup(func() {
+		cancelOnce.Do(func() { close(triggerCancel) })
+		pluginabi.RegisterHostCaller(nil)
+	})
+
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.Workdir = dir
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(config.Default()) })
+	agy.InvalidateModels()
+	t.Cleanup(agy.InvalidateModels)
+
+	reqBytes, _ := json.Marshal(pluginabi.ExecutorRequest{
+		StreamID:       "s-discovery-cancel",
+		HostCallbackID: "cb-discovery-cancel",
+		Model:          "agy/gemini-4-hydrogen",
+		Payload:        []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"}]}`),
+	})
+
+	time.AfterFunc(40*time.Millisecond, func() { cancelOnce.Do(func() { close(triggerCancel) }) })
+	start := time.Now()
+	_, err := HandleMethod(pluginabi.MethodExecutorExecuteStream, reqBytes)
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("MethodExecutorExecuteStream waited %v instead of canceling discovery", elapsed)
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != pluginabi.ErrorCodeConnectionLifecycle || pe.HTTPStatus != pluginabi.StatusClientClosedRequest {
+		t.Fatalf("got %#v, want %s/%d", pe, pluginabi.ErrorCodeConnectionLifecycle, pluginabi.StatusClientClosedRequest)
+	}
+}

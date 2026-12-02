@@ -197,15 +197,22 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 }
 
 func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	ExecuteStreamContext(watchCtx, req, run)
+}
+
+func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorRequest, run AgyExecution) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if run.cleanup != nil {
 		defer run.cleanup()
 	}
 	streamID := req.StreamID
 	cfg, opts := run.cfg, run.opts
 
-	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
-	defer stopWatch()
-	ctx, cancel := context.WithTimeout(watchCtx, agy.CommandTimeout(cfg))
+	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 	cmd, err := agy.NewCommand(ctx, cfg, opts, run.prompt)
 	if err != nil {
