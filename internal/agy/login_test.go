@@ -3,7 +3,9 @@
 package agy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,5 +149,30 @@ func TestFindLoginURLPrefersHyperlinkTarget(t *testing.T) {
 	}
 	if got := FindLoginURL([]byte("open " + full + "\n")); got != full {
 		t.Fatalf("FindLoginURL without hyperlink = %q, want %q", got, full)
+	}
+}
+
+func TestStartLoginContextCancelsAndCleansUp(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.AccountsDir = t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(80*time.Millisecond, cancel)
+
+	start := time.Now()
+	_, err := StartLoginContext(ctx, cfg)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartLoginContext err = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("StartLoginContext took %s after cancel", elapsed)
+	}
+	if entries, err := os.ReadDir(cfg.AccountsDir); err != nil || len(entries) != 0 {
+		t.Fatalf("canceled sign-in should clean up account home, got %d entries (err=%v)", len(entries), err)
 	}
 }

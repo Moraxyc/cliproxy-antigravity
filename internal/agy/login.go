@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -152,6 +153,16 @@ func AccountsDirFor(cfg config.Config) (string, error) {
 }
 
 func StartLogin(cfg config.Config) (pluginabi.AuthLoginStartResponse, error) {
+	return StartLoginContext(context.Background(), cfg)
+}
+
+func StartLoginContext(ctx context.Context, cfg config.Config) (pluginabi.AuthLoginStartResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+		return pluginabi.AuthLoginStartResponse{}, ctxErr
+	}
 	if err := config.ValidateBinaryPath(cfg.BinaryPath); err != nil {
 		return pluginabi.AuthLoginStartResponse{}, err
 	}
@@ -211,7 +222,7 @@ func StartLogin(cfg config.Config) (pluginabi.AuthLoginStartResponse, error) {
 		close(s.exited)
 	}()
 
-	loginURL, err := s.waitForURL(urlFile)
+	loginURL, err := s.waitForURL(ctx, urlFile)
 	if err != nil {
 		s.cleanup(true)
 		return pluginabi.AuthLoginStartResponse{}, err
@@ -224,6 +235,10 @@ func StartLogin(cfg config.Config) (pluginabi.AuthLoginStartResponse, error) {
 	if !oauthStateChars.MatchString(state) {
 		s.cleanup(true)
 		return pluginabi.AuthLoginStartResponse{}, errors.New("agy sign-in URL has no usable state parameter")
+	}
+	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+		s.cleanup(true)
+		return pluginabi.AuthLoginStartResponse{}, ctxErr
 	}
 	s.state = state
 	s.expiresAt = time.Now().Add(loginTTL)
@@ -262,11 +277,14 @@ func (s *loginSession) readOutput() {
 	}
 }
 
-func (s *loginSession) waitForURL(urlFile string) (string, error) {
+func (s *loginSession) waitForURL(ctx context.Context, urlFile string) (string, error) {
 	deadline := time.After(loginStartTimeout)
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+			return "", ctxErr
+		}
 		if data, err := os.ReadFile(urlFile); err == nil && loginURLPattern.Match(data) {
 			return loginURLPattern.FindString(string(data)), nil
 		}
@@ -277,6 +295,8 @@ func (s *loginSession) waitForURL(urlFile string) (string, error) {
 			return found, nil
 		}
 		select {
+		case <-ctx.Done():
+			return "", pluginabi.ContextErr(ctx)
 		case <-s.exited:
 			return "", fmt.Errorf("agy exited before showing a sign-in link: %s", s.screenTail())
 		case <-deadline:

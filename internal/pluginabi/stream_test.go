@@ -44,10 +44,14 @@ func TestWireTypesDecodeHostFields(t *testing.T) {
 	}
 
 	rawSched, err := json.Marshal(SchedulerResponse{
-		Handled:      true,
-		Reject:       true,
-		RejectCode:   "owner_unavailable",
-		RejectReason: "account cooling",
+		Handled:                 true,
+		Reject:                  true,
+		RejectCode:              "owner_unavailable",
+		RejectReason:            "account cooling",
+		RejectHTTPStatus:        http.StatusConflict,
+		RejectRetryAfterSeconds: 30,
+		RejectBody:              json.RawMessage(`{"error":{"code":"owner_unavailable"}}`),
+		ExcludeCandidates:       []string{"acc-1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -56,8 +60,19 @@ func TestWireTypesDecodeHostFields(t *testing.T) {
 	if err := json.Unmarshal(rawSched, &sched); err != nil {
 		t.Fatal(err)
 	}
-	if !sched.Handled || !sched.Reject || sched.RejectCode != "owner_unavailable" || sched.RejectReason != "account cooling" {
+	if !sched.Handled || !sched.Reject || sched.RejectCode != "owner_unavailable" || sched.RejectReason != "account cooling" ||
+		sched.RejectHTTPStatus != http.StatusConflict || sched.RejectRetryAfterSeconds != 30 ||
+		string(sched.RejectBody) != `{"error":{"code":"owner_unavailable"}}` ||
+		len(sched.ExcludeCandidates) != 1 || sched.ExcludeCandidates[0] != "acc-1" {
 		t.Fatalf("unexpected scheduler response: %#v", sched)
+	}
+
+	var loginReq AuthLoginStartRequest
+	if err := json.Unmarshal([]byte(`{"Host":{"AuthDir":"/tmp/auth"},"host_callback_id":"cb-login"}`), &loginReq); err != nil {
+		t.Fatal(err)
+	}
+	if loginReq.Host.AuthDir != "/tmp/auth" || loginReq.HostCallbackID != "cb-login" {
+		t.Fatalf("unexpected login start request: %#v", loginReq)
 	}
 }
 

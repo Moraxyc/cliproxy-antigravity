@@ -14,6 +14,15 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func setTestConversationConfig(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -46,17 +55,47 @@ func TestConversationSchedulerOnlyOverridesNativeRequests(t *testing.T) {
 		t.Fatalf("resume selected %+v, error %v", pick, err)
 	}
 	pickReq.Candidates = pickReq.Candidates[:1]
-	if _, err := PickConversationAccount(pickReq); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
-		t.Fatalf("unavailable original should return a conflict: %v", err)
+	if pick, err := PickConversationAccount(pickReq); err != nil || !pick.Handled || !pick.Reject || pick.RejectHTTPStatus != http.StatusConflict || pick.RejectCode != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("unavailable original should return native scheduler 409 reject: %+v, %v", pick, err)
+	}
+	rawPick, err := HandleMethod(pluginabi.MethodSchedulerPick, mustJSON(t, pickReq))
+	if err != nil {
+		t.Fatalf("HandleMethod(MethodSchedulerPick) returned RPC error: %v", err)
+	}
+	var pickEnv struct {
+		OK     bool                        `json:"ok"`
+		Result pluginabi.SchedulerResponse `json:"result"`
+	}
+	if err := json.Unmarshal(rawPick, &pickEnv); err != nil || !pickEnv.OK || !pickEnv.Result.Reject || pickEnv.Result.RejectHTTPStatus != http.StatusConflict {
+		t.Fatalf("unexpected MethodSchedulerPick envelope: %s (%v)", rawPick, err)
 	}
 	pickReq.Options.Headers.Set(agytypes.HandoffHeader, "true")
 	if pick, err := PickConversationAccount(pickReq); err != nil || pick.AuthID != "second" {
 		t.Fatalf("handoff selected %+v, error %v", pick, err)
 	}
 	pickReq.Candidates[0].Attributes[agytypes.SessionHomeAttr] = owner
-	if _, err := PickConversationAccount(pickReq); pluginabi.AsError(err).HTTPStatus != http.StatusConflict {
-		t.Fatalf("same-home duplicate should not count as an alternate: %v", err)
+	if pick, err := PickConversationAccount(pickReq); err != nil || !pick.Handled || !pick.Reject || pick.RejectHTTPStatus != http.StatusConflict || pick.RejectCode != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("same-home duplicate should return native scheduler 409 reject: %+v, %v", pick, err)
 	}
+
+	badHeaderReq := pickReq
+	badHeaderReq.Options.Headers = http.Header{http.CanonicalHeaderKey(agytypes.HandoffHeader): []string{"maybe"}}
+	if pick, err := PickConversationAccount(badHeaderReq); err != nil || !pick.Handled || !pick.Reject || pick.RejectHTTPStatus != http.StatusBadRequest || pick.RejectCode != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("invalid handoff header should return native 400 reject: %+v, %v", pick, err)
+	}
+
+	noIDHandoffReq := pickReq
+	noIDHandoffReq.Options.Headers = http.Header{http.CanonicalHeaderKey(agytypes.HandoffHeader): []string{"true"}}
+	if pick, err := PickConversationAccount(noIDHandoffReq); err != nil || !pick.Handled || !pick.Reject || pick.RejectHTTPStatus != http.StatusBadRequest || pick.RejectCode != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("handoff without conversation ID should return native 400 reject: %+v, %v", pick, err)
+	}
+
+	tamperedReq := pickReq
+	tamperedReq.Options.Headers = http.Header{http.CanonicalHeaderKey(agytypes.ConversationHeader): []string{conversationPrefix + "tampered"}}
+	if pick, err := PickConversationAccount(tamperedReq); err != nil || !pick.Handled || !pick.Reject || pick.RejectHTTPStatus != http.StatusBadRequest || pick.RejectCode != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("tampered conversation ID should return native 400 reject: %+v, %v", pick, err)
+	}
+
 	pickReq.Providers = []string{"openai"}
 	if pick, err := PickConversationAccount(pickReq); err != nil || pick.Handled {
 		t.Fatalf("unrelated providers must not be affected: %+v, %v", pick, err)

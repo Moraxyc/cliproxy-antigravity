@@ -137,6 +137,17 @@ func handoffNeedsID() error {
 	return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "Continuing on another account requires a conversation ID returned by this proxy.", http.StatusBadRequest)
 }
 
+func schedulerReject(err error) pluginabi.SchedulerResponse {
+	pe := pluginabi.AsError(err)
+	return pluginabi.SchedulerResponse{
+		Handled:          true,
+		Reject:           true,
+		RejectCode:       pe.Code,
+		RejectReason:     pe.Message,
+		RejectHTTPStatus: pe.HTTPStatus,
+	}
+}
+
 // PickConversationAccount overrides CLIProxyAPI's candidate selection only for native resumes,
 // explicit handoffs, and warm ACP transcript affinity.
 func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.SchedulerResponse, error) {
@@ -146,11 +157,11 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	id := agytypes.RequestConversationID(agytypes.ConversationFields{}, req.Options.Headers, req.Options.Metadata)
 	handoff, err := ParseHandoff(req.Options.Headers)
 	if err != nil {
-		return pluginabi.SchedulerResponse{}, err
+		return schedulerReject(err), nil
 	}
 	if !strings.HasPrefix(id, conversationPrefix) {
 		if handoff {
-			return pluginabi.SchedulerResponse{}, handoffNeedsID()
+			return schedulerReject(handoffNeedsID()), nil
 		}
 		if config.Current().IsACPFat() {
 			if tKey := strings.TrimSpace(req.Options.Headers.Get(agytypes.ACPAffinityHeader)); tKey != "" {
@@ -178,7 +189,7 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	}
 	ref, err := ParseConversation(id)
 	if err != nil {
-		return pluginabi.SchedulerResponse{}, err
+		return schedulerReject(err), nil
 	}
 	var best pluginabi.SchedulerResponse
 	var priority int
@@ -198,9 +209,9 @@ func PickConversationAccount(req pluginabi.SchedulerRequest) (pluginabi.Schedule
 	}
 	if !best.Handled {
 		if handoff {
-			return best, alternateUnavailable()
+			return schedulerReject(alternateUnavailable()), nil
 		}
-		return best, ownerUnavailable()
+		return schedulerReject(ownerUnavailable()), nil
 	}
 	return best, nil
 }

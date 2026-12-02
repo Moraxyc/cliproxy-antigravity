@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -479,5 +480,50 @@ func TestAccountsRouteUsesHostAuthAndAuthDir(t *testing.T) {
 	}
 	if got := accountsFromRoute(t); len(got) != 1 || got[0].Email != "b@example.com" {
 		t.Fatalf("after host reported its auth-dir, accounts = %#v", got)
+	}
+}
+
+func TestAuthLoginStartPropagatesHostCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stub agy binary is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	accountsDir := t.TempDir()
+	prevCfg := config.Current()
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.AccountsDir = accountsDir
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(prevCfg) })
+
+	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostContextWait:
+			time.Sleep(80 * time.Millisecond)
+			return json.Marshal(pluginabi.HostContextWaitResponse{Done: true, Reason: "canceled"})
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}))
+	t.Cleanup(func() { pluginabi.RegisterHostCaller(nil) })
+
+	req, _ := json.Marshal(map[string]any{
+		"Host":             map[string]any{"AuthDir": t.TempDir()},
+		"host_callback_id": "cb-login-cancel",
+	})
+	start := time.Now()
+	_, err := HandleMethod(pluginabi.MethodAuthLoginStart, req)
+	pe := pluginabi.AsError(err)
+	if pe.Code != pluginabi.ErrorCodeConnectionLifecycle || pe.HTTPStatus != pluginabi.StatusClientClosedRequest {
+		t.Fatalf("got %#v, want %s/%d", pe, pluginabi.ErrorCodeConnectionLifecycle, pluginabi.StatusClientClosedRequest)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("MethodAuthLoginStart took %s after host cancel", elapsed)
+	}
+	if entries, err := os.ReadDir(accountsDir); err != nil || len(entries) != 0 {
+		t.Fatalf("canceled login start should clean up account home, got %d entries (err=%v)", len(entries), err)
 	}
 }

@@ -382,8 +382,13 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		resp, err := agy.StartLogin(loginCfg)
+		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+		defer stopWatch()
+		resp, err := agy.StartLoginContext(watchCtx, loginCfg)
 		if err != nil {
+			if ctxErr := pluginabi.ContextErr(watchCtx); ctxErr != nil {
+				return nil, agy.ClassifyError(ctxErr, "")
+			}
 			return nil, pluginabi.NewError("agy_login_failed", err.Error(), http.StatusBadGateway)
 		}
 		return pluginabi.OKEnvelope(resp)

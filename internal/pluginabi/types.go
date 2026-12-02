@@ -363,9 +363,9 @@ type HostLogRequest struct {
 }
 
 type HostRecentRequestEntry struct {
-	Time    time.Time `json:"time,omitempty"`
-	Success int64     `json:"success,omitempty"`
-	Failed  int64     `json:"failed,omitempty"`
+	Time    string `json:"time,omitempty"`
+	Success int64  `json:"success,omitempty"`
+	Failed  int64  `json:"failed,omitempty"`
 }
 
 type HostAuthFileEntry struct {
@@ -450,13 +450,16 @@ type SchedulerCandidate struct {
 }
 
 type SchedulerResponse struct {
-	AuthID            string `json:",omitempty"`
-	DelegateBuiltin   string `json:",omitempty"`
-	Handled           bool
-	Reject            bool     `json:",omitempty"`
-	RejectReason      string   `json:",omitempty"`
-	RejectCode        string   `json:",omitempty"`
-	ExcludeCandidates []string `json:",omitempty"`
+	AuthID                  string `json:",omitempty"`
+	DelegateBuiltin         string `json:",omitempty"`
+	Handled                 bool
+	Reject                  bool            `json:",omitempty"`
+	RejectReason            string          `json:",omitempty"`
+	RejectCode              string          `json:",omitempty"`
+	RejectHTTPStatus        int             `json:",omitempty"`
+	RejectRetryAfterSeconds int             `json:",omitempty"`
+	RejectBody              json.RawMessage `json:",omitempty"`
+	ExcludeCandidates       []string        `json:",omitempty"`
 }
 
 // Management API wire types. The host's structs carry no json tags, so Go field names are the keys.
@@ -578,8 +581,9 @@ type AuthParseResponse struct {
 }
 
 type AuthLoginStartRequest struct {
-	Host     HostConfigSummary
-	Metadata map[string]any
+	Host           HostConfigSummary
+	Metadata       map[string]any
+	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
 type AuthLoginStartResponse struct {
@@ -590,8 +594,9 @@ type AuthLoginStartResponse struct {
 }
 
 type AuthLoginPollRequest struct {
-	State string
-	Host  HostConfigSummary
+	State          string
+	Host           HostConfigSummary
+	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
 type AuthLoginPollResponse struct {
@@ -601,8 +606,9 @@ type AuthLoginPollResponse struct {
 }
 
 type AuthRefreshRequest struct {
-	StorageJSON []byte
-	Metadata    map[string]any
+	StorageJSON    []byte
+	Metadata       map[string]any
+	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
 type AuthRefreshResponse struct {

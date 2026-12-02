@@ -122,13 +122,26 @@ func TestHostAuthCallbacks(t *testing.T) {
 	installStubHostCaller(t, func(method string, payload any) (json.RawMessage, error) {
 		switch method {
 		case MethodHostAuthList:
-			return json.Marshal(HostAuthListResponse{Files: []HostAuthFileEntry{{AuthIndex: "idx-1", Name: "antigravity-a.json", Provider: "agy", Email: "a@example.com", Unavailable: true}}})
+			return json.Marshal(HostAuthListResponse{Files: []HostAuthFileEntry{{
+				AuthIndex:      "idx-1",
+				Name:           "antigravity-a.json",
+				Provider:       "agy",
+				Email:          "a@example.com",
+				Unavailable:    true,
+				RecentRequests: []HostRecentRequestEntry{{Time: "15:00-15:10", Success: 3, Failed: 1}},
+			}}})
 		case MethodHostAuthGet:
 			req := payload.(HostAuthGetRequest)
 			return json.Marshal(HostAuthGetResponse{AuthIndex: req.AuthIndex, Name: "antigravity-a.json", JSON: json.RawMessage(`{"type":"agy","home":"/accounts/a"}`)})
 		case MethodHostAuthGetRuntime:
 			req := payload.(HostAuthGetRequest)
-			return json.Marshal(HostAuthGetRuntimeResponse{Auth: HostAuthFileEntry{AuthIndex: req.AuthIndex, Name: "antigravity-a.json", Status: "cooldown", Unavailable: true}})
+			return json.Marshal(HostAuthGetRuntimeResponse{Auth: HostAuthFileEntry{
+				AuthIndex:      req.AuthIndex,
+				Name:           "antigravity-a.json",
+				Status:         "cooldown",
+				Unavailable:    true,
+				RecentRequests: []HostRecentRequestEntry{{Time: "15:00-15:10", Success: 3, Failed: 1}},
+			}})
 		case MethodHostAuthSave:
 			req := payload.(HostAuthSaveRequest)
 			return json.Marshal(HostAuthSaveResponse{Name: req.Name, Path: "/auth/" + req.Name})
@@ -138,7 +151,8 @@ func TestHostAuthCallbacks(t *testing.T) {
 	})
 
 	files, err := HostAuthList()
-	if err != nil || len(files) != 1 || files[0].AuthIndex != "idx-1" || !files[0].Unavailable {
+	if err != nil || len(files) != 1 || files[0].AuthIndex != "idx-1" || !files[0].Unavailable ||
+		len(files[0].RecentRequests) != 1 || files[0].RecentRequests[0].Time != "15:00-15:10" || files[0].RecentRequests[0].Success != 3 {
 		t.Fatalf("HostAuthList = (%#v, %v)", files, err)
 	}
 	got, err := HostAuthGet("idx-1")
@@ -146,7 +160,8 @@ func TestHostAuthCallbacks(t *testing.T) {
 		t.Fatalf("HostAuthGet = (%#v, %v)", got, err)
 	}
 	rt, err := HostAuthGetRuntime("idx-1")
-	if err != nil || rt.Status != "cooldown" || !rt.Unavailable {
+	if err != nil || rt.Status != "cooldown" || !rt.Unavailable ||
+		len(rt.RecentRequests) != 1 || rt.RecentRequests[0].Time != "15:00-15:10" || rt.RecentRequests[0].Failed != 1 {
 		t.Fatalf("HostAuthGetRuntime = (%#v, %v)", rt, err)
 	}
 	saved, err := HostAuthSave("antigravity-b.json", json.RawMessage(`{"type":"agy"}`))
