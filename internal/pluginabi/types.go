@@ -41,10 +41,24 @@ const (
 
 // Error codes CLIProxyAPI's routing and cooldown pipeline recognizes (pluginabi.ErrorCode*).
 const (
+	// ErrorCodeCredentialQuota marks a 429 refusal as applying to the entire credential across all models.
+	ErrorCodeCredentialQuota = "credential_quota"
+	// ErrorCodeTransientRateLimit cools only the reporting model until RetryAfterSeconds without quota backoff.
+	ErrorCodeTransientRateLimit = "transient_rate_limit"
 	// ErrorCodeRequestScoped marks a failure caused by the request itself: no cooldown, no credential rotation.
 	ErrorCodeRequestScoped = "request_scoped"
+	// ErrorCodeForceCooldown enforces cooldown even when cooling is disabled for the credential.
+	ErrorCodeForceCooldown = "force_cooldown"
+	// ErrorCodeStreamTruncated marks an accepted upstream stream that ended without a completion frame.
+	ErrorCodeStreamTruncated = "stream_truncated"
+	// ErrorCodeConnectionLifecycle marks client disconnect or session-close failures that must skip cooldown.
+	ErrorCodeConnectionLifecycle = "connection_lifecycle"
+	// ErrorCodeTransientTransport marks a pre-HTTP dial/TLS/DNS/reset failure that skips cooldown.
+	ErrorCodeTransientTransport = "transient_transport"
 	// ErrorCodeModelNotFound cools only the requested model as unsupported.
 	ErrorCodeModelNotFound = "model_not_found"
+	// ErrorCodeNotImplemented keeps optional capability refusals availability-neutral.
+	ErrorCodeNotImplemented = "not_implemented"
 )
 
 type Envelope struct {
@@ -59,7 +73,8 @@ type EnvelopeError struct {
 	Retryable  bool   `json:"retryable,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 	// RetryAfterSeconds feeds CLIProxyAPI's cooldown and the client Retry-After header.
-	RetryAfterSeconds int `json:"retry_after_seconds,omitempty"`
+	RetryAfterSeconds int  `json:"retry_after_seconds,omitempty"`
+	CredentialScoped  bool `json:"credential_scoped,omitempty"`
 }
 
 type Error struct {
@@ -68,6 +83,7 @@ type Error struct {
 	HTTPStatus        int
 	Retryable         bool
 	RetryAfterSeconds int
+	CredentialScoped  bool
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -79,6 +95,7 @@ func (e *Error) EnvelopeError() *EnvelopeError {
 		Retryable:         e.Retryable,
 		HTTPStatus:        e.HTTPStatus,
 		RetryAfterSeconds: e.RetryAfterSeconds,
+		CredentialScoped:  e.CredentialScoped,
 	}
 }
 
@@ -143,19 +160,21 @@ type ConfigField struct {
 }
 
 type RegistrationCapability struct {
-	Scheduler                 bool     `json:"scheduler"`
-	SchedulerAcrossPriorities bool     `json:"scheduler_across_priorities"`
-	RequestInterceptor        bool     `json:"request_interceptor"`
-	ModelRegistrar            bool     `json:"model_registrar"`
-	ModelProvider             bool     `json:"model_provider"`
-	ModelRouter               bool     `json:"model_router"`
-	Executor                  bool     `json:"executor"`
-	ExecutorModelScope        string   `json:"executor_model_scope"`
-	ExecutorInputFormats      []string `json:"executor_input_formats"`
-	ExecutorOutputFormats     []string `json:"executor_output_formats"`
-	ManagementAPI             bool     `json:"management_api"`
-	QuotaProvider             bool     `json:"quota_provider"`
-	AuthProvider              bool     `json:"auth_provider"`
+	Scheduler                        bool     `json:"scheduler"`
+	SchedulerAcrossPriorities        bool     `json:"scheduler_across_priorities"`
+	RequestInterceptor               bool     `json:"request_interceptor"`
+	RequestInterceptorOmitBodyBefore bool     `json:"request_interceptor_omit_body_before,omitempty"`
+	RequestInterceptorOmitBodyAfter  bool     `json:"request_interceptor_omit_body_after,omitempty"`
+	ModelRegistrar                   bool     `json:"model_registrar"`
+	ModelProvider                    bool     `json:"model_provider"`
+	ModelRouter                      bool     `json:"model_router"`
+	Executor                         bool     `json:"executor"`
+	ExecutorModelScope               string   `json:"executor_model_scope"`
+	ExecutorInputFormats             []string `json:"executor_input_formats"`
+	ExecutorOutputFormats            []string `json:"executor_output_formats"`
+	ManagementAPI                    bool     `json:"management_api"`
+	QuotaProvider                    bool     `json:"quota_provider"`
+	AuthProvider                     bool     `json:"auth_provider"`
 }
 
 type IdentifierResponse struct {
@@ -172,8 +191,17 @@ type ModelResponse struct {
 	Models   []ModelInfo `json:"Models"`
 }
 
+type ModelAlias struct {
+	Name  string
+	Alias string
+}
+
 type HostConfigSummary struct {
-	AuthDir string
+	AuthDir          string
+	ProxyURL         string
+	ForceModelPrefix bool
+	OAuthModelAlias  map[string][]ModelAlias
+	ExcludedModels   map[string][]string
 }
 
 type AuthModelRequest struct {
@@ -183,17 +211,33 @@ type AuthModelRequest struct {
 	Host         HostConfigSummary
 }
 
+type ThinkingSupport struct {
+	Min            int      `json:"Min,omitempty"`
+	Max            int      `json:"Max,omitempty"`
+	ZeroAllowed    bool     `json:"ZeroAllowed,omitempty"`
+	DynamicAllowed bool     `json:"DynamicAllowed,omitempty"`
+	DisableType    string   `json:"DisableType,omitempty"`
+	Levels         []string `json:"Levels,omitempty"`
+}
+
 type ModelInfo struct {
-	ID                         string   `json:"ID"`
-	Object                     string   `json:"Object"`
-	OwnedBy                    string   `json:"OwnedBy"`
-	DisplayName                string   `json:"DisplayName"`
-	Name                       string   `json:"Name"`
-	Description                string   `json:"Description"`
-	SupportedGenerationMethods []string `json:"SupportedGenerationMethods"`
-	ContextLength              int      `json:"ContextLength,omitempty"`
-	MaxCompletionTokens        int      `json:"MaxCompletionTokens,omitempty"`
-	UserDefined                bool     `json:"UserDefined"`
+	ID                         string           `json:"ID"`
+	Object                     string           `json:"Object"`
+	OwnedBy                    string           `json:"OwnedBy"`
+	Type                       string           `json:"Type,omitempty"`
+	DisplayName                string           `json:"DisplayName"`
+	Name                       string           `json:"Name"`
+	Description                string           `json:"Description"`
+	InputTokenLimit            int64            `json:"InputTokenLimit,omitempty"`
+	OutputTokenLimit           int64            `json:"OutputTokenLimit,omitempty"`
+	SupportedGenerationMethods []string         `json:"SupportedGenerationMethods"`
+	ContextLength              int              `json:"ContextLength,omitempty"`
+	MaxCompletionTokens        int              `json:"MaxCompletionTokens,omitempty"`
+	SupportedParameters        []string         `json:"SupportedParameters,omitempty"`
+	SupportedInputModalities   []string         `json:"SupportedInputModalities,omitempty"`
+	SupportedOutputModalities  []string         `json:"SupportedOutputModalities,omitempty"`
+	Thinking                   *ThinkingSupport `json:"Thinking,omitempty"`
+	UserDefined                bool             `json:"UserDefined"`
 }
 
 type ExecutorRequest struct {
@@ -279,12 +323,18 @@ type SchedulerCandidate struct {
 	ID         string
 	Provider   string
 	Priority   int
+	Status     string
 	Attributes map[string]string
 }
 
 type SchedulerResponse struct {
-	Handled bool
-	AuthID  string `json:",omitempty"`
+	AuthID            string `json:",omitempty"`
+	DelegateBuiltin   string `json:",omitempty"`
+	Handled           bool
+	Reject            bool     `json:",omitempty"`
+	RejectReason      string   `json:",omitempty"`
+	RejectCode        string   `json:",omitempty"`
+	ExcludeCandidates []string `json:",omitempty"`
 }
 
 // Management API wire types. The host's structs carry no json tags, so Go field names are the keys.
@@ -327,13 +377,36 @@ type QuotaDescribeResponse struct {
 	SupportsReset      bool     `json:"supports_reset,omitempty"`
 }
 
-// QuotaFetchRequest is the subset of pluginapi.QuotaFetchRequest needed to pick the account.
 type QuotaFetchRequest struct {
-	Metadata map[string]any `json:"metadata,omitempty"`
+	AuthIndex   string            `json:"auth_index,omitempty"`
+	AuthID      string            `json:"auth_id,omitempty"`
+	Provider    string            `json:"provider,omitempty"`
+	StorageJSON []byte            `json:"storage_json,omitempty"`
+	Metadata    map[string]any    `json:"metadata,omitempty"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
+	Host        HostConfigSummary `json:"host,omitempty"`
+}
+
+type QuotaSubscription struct {
+	Plan     string `json:"plan,omitempty"`
+	TierName string `json:"tierName,omitempty"`
+	TierID   string `json:"tierId,omitempty"`
+}
+
+type QuotaMetric struct {
+	Key      string  `json:"key"`
+	Label    string  `json:"label"`
+	Value    float64 `json:"value"`
+	Unit     string  `json:"unit,omitempty"`
+	Format   string  `json:"format,omitempty"`
+	Currency string  `json:"currency,omitempty"`
 }
 
 type QuotaFetchResponse struct {
-	Groups []QuotaGroup `json:"groups,omitempty"`
+	Subscription       *QuotaSubscription `json:"subscription,omitempty"`
+	Summary            []QuotaMetric      `json:"summary,omitempty"`
+	ServerTimeOffsetMs int64              `json:"serverTimeOffsetMs,omitempty"`
+	Groups             []QuotaGroup       `json:"groups,omitempty"`
 }
 
 type QuotaGroup struct {
@@ -359,6 +432,8 @@ type AuthData struct {
 	ID               string `json:",omitempty"`
 	FileName         string
 	Label            string
+	Prefix           string `json:",omitempty"`
+	ProxyURL         string `json:",omitempty"`
 	Disabled         bool
 	StorageJSON      []byte
 	Metadata         map[string]any

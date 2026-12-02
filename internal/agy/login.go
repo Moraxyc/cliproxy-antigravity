@@ -52,6 +52,8 @@ func AuthData(fileName string, meta map[string]any) pluginabi.AuthData {
 	if label == "" {
 		label, _ = meta["email"].(string)
 	}
+	prefix, _ := meta["prefix"].(string)
+	proxyURL, _ := meta["proxy_url"].(string)
 	disabled, _ := meta["disabled"].(bool)
 	var attributes map[string]string
 	rawHome, _ := meta["home"].(string)
@@ -64,6 +66,8 @@ func AuthData(fileName string, meta map[string]any) pluginabi.AuthData {
 		Provider:    config.ProviderID,
 		FileName:    fileName,
 		Label:       label,
+		Prefix:      prefix,
+		ProxyURL:    proxyURL,
 		Disabled:    disabled,
 		StorageJSON: raw,
 		Metadata:    meta,

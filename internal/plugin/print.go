@@ -307,6 +307,8 @@ func ExecuteStream(req pluginabi.ExecutorRequest, run AgyExecution) {
 	if terminal == nil {
 		if waitErr != nil {
 			out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+		} else if out.HasSent() {
+			out.CloseError(pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, "agy stream ended without a result event", http.StatusBadGateway))
 		} else {
 			out.CloseError(pluginabi.NewError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
 		}

@@ -97,6 +97,14 @@ func ExtractRetryAfterSeconds(msg string, now time.Time) int {
 	return 0
 }
 
+func isAccountCreditExhaustion(msg string) bool {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "context") || strings.Contains(lower, "token") {
+		return false
+	}
+	return strings.Contains(lower, "credits balance") || strings.Contains(lower, "credit balance") || strings.Contains(lower, "spend cap") || strings.Contains(lower, "prepaid balance")
+}
+
 func IsQuotaExhaustionMessage(msg string) bool {
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") {
@@ -105,7 +113,7 @@ func IsQuotaExhaustionMessage(msg string) bool {
 	if strings.Contains(lower, "exhausted") && (strings.Contains(lower, "capacity") || (!strings.Contains(lower, "context") && !strings.Contains(lower, "token") && strings.Contains(lower, "limit"))) {
 		return true
 	}
-	return !strings.Contains(lower, "context") && !strings.Contains(lower, "token") && (strings.Contains(lower, "usage limit") || strings.Contains(lower, "limit reached") || strings.Contains(lower, "limit exceeded") || strings.Contains(lower, "credits balance") || strings.Contains(lower, "credit balance") || strings.Contains(lower, "spend cap") || strings.Contains(lower, "prepaid balance"))
+	return isAccountCreditExhaustion(msg) || (!strings.Contains(lower, "context") && !strings.Contains(lower, "token") && (strings.Contains(lower, "usage limit") || strings.Contains(lower, "limit reached") || strings.Contains(lower, "limit exceeded")))
 }
 
 const agyErrorPrefix = "AGY_ERROR:"
@@ -164,7 +172,7 @@ func ClassifyError(err error, stderr string) error {
 		switch {
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			MarkLimitsStale()
-			return &pluginabi.Error{Code: "agy_rate_limit", Message: NonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable, RetryAfterSeconds: retryAfter}
+			return &pluginabi.Error{Code: "agy_rate_limit", Message: NonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable, RetryAfterSeconds: retryAfter, CredentialScoped: isAccountCreditExhaustion(msg)}
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
@@ -179,7 +187,7 @@ func ClassifyError(err error, stderr string) error {
 	switch {
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
 		MarkLimitsStale()
-		return &pluginabi.Error{Code: "agy_rate_limit", Message: NonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		return &pluginabi.Error{Code: "agy_rate_limit", Message: NonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter, CredentialScoped: isAccountCreditExhaustion(msg)}
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):

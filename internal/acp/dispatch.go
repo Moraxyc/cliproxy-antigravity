@@ -84,7 +84,7 @@ func DiscoverModels(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string
 		}
 		seen[id] = true
 		label := agy.NonEmpty(o.Name, agy.HumanizeModelName(o.ID))
-		models = append(models, pluginabi.ModelInfo{
+		model := pluginabi.ModelInfo{
 			ID:                         id,
 			Object:                     "model",
 			OwnedBy:                    "google-antigravity-cli",
@@ -93,7 +93,9 @@ func DiscoverModels(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string
 			Description:                description,
 			SupportedGenerationMethods: []string{"chat"},
 			UserDefined:                true,
-		})
+		}
+		agy.EnrichModelInfo(&model)
+		models = append(models, model)
 		mapping[id] = o.ID
 		mapping[label] = o.ID
 	}

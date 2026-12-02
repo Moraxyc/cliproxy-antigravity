@@ -537,6 +537,40 @@ func TestClassifyAgyErrorModelNotFoundUsesHostCode(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorCreditExhaustionSetsCredentialScoped(t *testing.T) {
+	creditErr := pluginabi.AsError(ClassifyError(errors.New("credits balance is too low"), ""))
+	if !creditErr.CredentialScoped || creditErr.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected CredentialScoped 429 for credit exhaustion, got %#v", creditErr)
+	}
+	quotaErr := pluginabi.AsError(ClassifyError(errors.New("model quota reached, resets in 5m"), ""))
+	if quotaErr.CredentialScoped || quotaErr.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("model-group quota must stay model-scoped, got %#v", quotaErr)
+	}
+}
+
+func TestEnrichModelInfoPopulatesThinkingAndModalities(t *testing.T) {
+	models := CloneModels([]pluginabi.ModelInfo{
+		{ID: "agy/gemini-4-hydrogen"},
+		{ID: "agy/claude-sonnet-4-6"},
+		{ID: "agy/gemini-pro-orchestrator"},
+	})
+	if models[0].InputTokenLimit != 1048576 || models[0].OutputTokenLimit != 65536 {
+		t.Fatalf("gemini token limits = (%d, %d)", models[0].InputTokenLimit, models[0].OutputTokenLimit)
+	}
+	if models[0].Thinking == nil || !reflect.DeepEqual(models[0].Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max"}) {
+		t.Fatalf("gemini thinking = %#v", models[0].Thinking)
+	}
+	if !reflect.DeepEqual(models[0].SupportedInputModalities, []string{"text", "image"}) {
+		t.Fatalf("modalities = %#v", models[0].SupportedInputModalities)
+	}
+	if models[1].Thinking != nil || models[1].InputTokenLimit != 1000000 || models[1].OutputTokenLimit != 128000 {
+		t.Fatalf("claude model = %#v", models[1])
+	}
+	if models[2].Thinking != nil {
+		t.Fatalf("orchestrator should not advertise effort levels: %#v", models[2].Thinking)
+	}
+}
+
 func TestClassifyAgyErrorUnsupportedEffortIsRequestScoped(t *testing.T) {
 	cases := []string{
 		`invalid model selection (--model "gemini-4-hydrogen" --effort "max"): gemini-4-hydrogen has no "max" effort (available: low, medium, high, xhigh)`,

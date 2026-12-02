@@ -407,6 +407,40 @@ func TestRegistrationAdvertisesAuthProvider(t *testing.T) {
 	}
 }
 
+func TestRegistrationNegotiatesSchemaVersionAndOmitBodyAfter(t *testing.T) {
+	cases := []struct {
+		hostSchema uint32
+		wantSchema uint32
+		wantOmit   bool
+	}{
+		{hostSchema: 0, wantSchema: config.LegacySchemaVersion, wantOmit: false},
+		{hostSchema: 6, wantSchema: 6, wantOmit: false},
+		{hostSchema: 7, wantSchema: 7, wantOmit: true},
+		{hostSchema: config.SchemaVersion, wantSchema: config.SchemaVersion, wantOmit: true},
+		{hostSchema: 99, wantSchema: config.SchemaVersion, wantOmit: true},
+	}
+	for _, tc := range cases {
+		regReq, _ := json.Marshal(pluginabi.LifecycleRequest{ConfigYAML: []byte("enabled: true\n"), SchemaVersion: tc.hostSchema})
+		raw, err := HandleMethod(pluginabi.MethodPluginRegister, regReq)
+		if err != nil {
+			t.Fatalf("hostSchema=%d: %v", tc.hostSchema, err)
+		}
+		var env struct {
+			OK     bool                   `json:"ok"`
+			Result pluginabi.Registration `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("hostSchema=%d decode: %v", tc.hostSchema, err)
+		}
+		if env.Result.SchemaVersion != tc.wantSchema {
+			t.Fatalf("hostSchema=%d schema_version = %d, want %d", tc.hostSchema, env.Result.SchemaVersion, tc.wantSchema)
+		}
+		if env.Result.Capabilities.RequestInterceptorOmitBodyAfter != tc.wantOmit {
+			t.Fatalf("hostSchema=%d RequestInterceptorOmitBodyAfter = %v, want %v", tc.hostSchema, env.Result.Capabilities.RequestInterceptorOmitBodyAfter, tc.wantOmit)
+		}
+	}
+}
+
 func accountsFromRoute(t *testing.T) []agy.AccountReport {
 	t.Helper()
 	resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/accounts"})

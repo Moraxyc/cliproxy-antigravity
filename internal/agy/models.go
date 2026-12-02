@@ -327,13 +327,15 @@ func ParseModelLines(output string) ([]pluginabi.ModelInfo, map[string]string) {
 	sort.Strings(ids)
 	models := make([]pluginabi.ModelInfo, 0, len(ids))
 	for _, id := range ids {
-		models = append(models, byID[id])
+		m := byID[id]
+		EnrichModelInfo(&m)
+		models = append(models, m)
 	}
 	return models, nativeByID
 }
 
 func StandardBuiltinModels() []pluginabi.ModelInfo {
-	return []pluginabi.ModelInfo{
+	models := []pluginabi.ModelInfo{
 		{
 			ID:                         "agy/default",
 			Object:                     "model",
@@ -385,6 +387,10 @@ func StandardBuiltinModels() []pluginabi.ModelInfo {
 			UserDefined:                true,
 		},
 	}
+	for i := range models {
+		EnrichModelInfo(&models[i])
+	}
+	return models
 }
 
 func BuiltinCatalog() ([]pluginabi.ModelInfo, map[string]string) {
@@ -425,14 +431,60 @@ func NormalizeCachedModelNames(models []pluginabi.ModelInfo) []pluginabi.ModelIn
 	return out
 }
 
+var supportedThinkingLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+// EnrichModelInfo fills context limits, token limits, modalities, and reasoning
+// capability metadata so CLIProxyAPI's /v1/models and thinking pipeline see
+// complete model capabilities.
+func EnrichModelInfo(m *pluginabi.ModelInfo) {
+	if m == nil {
+		return
+	}
+	if m.ContextLength == 0 || m.MaxCompletionTokens == 0 {
+		ctxLen, maxComp := ModelLimits(m.ID)
+		if m.ContextLength == 0 {
+			m.ContextLength = ctxLen
+		}
+		if m.MaxCompletionTokens == 0 {
+			m.MaxCompletionTokens = maxComp
+		}
+	}
+	if m.InputTokenLimit == 0 && m.ContextLength > 0 {
+		m.InputTokenLimit = int64(m.ContextLength)
+	}
+	if m.OutputTokenLimit == 0 && m.MaxCompletionTokens > 0 {
+		m.OutputTokenLimit = int64(m.MaxCompletionTokens)
+	}
+	if len(m.SupportedInputModalities) == 0 {
+		m.SupportedInputModalities = []string{"text", "image"}
+	}
+	if len(m.SupportedOutputModalities) == 0 {
+		m.SupportedOutputModalities = []string{"text"}
+	}
+	if m.Thinking == nil && SupportsEffort(m.ID) {
+		m.Thinking = &pluginabi.ThinkingSupport{
+			Levels: append([]string(nil), supportedThinkingLevels...),
+		}
+	}
+	if m.Thinking != nil && len(m.SupportedParameters) == 0 {
+		m.SupportedParameters = []string{"reasoning_effort"}
+	}
+}
+
 func CloneModels(in []pluginabi.ModelInfo) []pluginabi.ModelInfo {
 	out := make([]pluginabi.ModelInfo, len(in))
 	copy(out, in)
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
-		if out[i].ContextLength == 0 {
-			out[i].ContextLength, out[i].MaxCompletionTokens = ModelLimits(out[i].ID)
+		out[i].SupportedParameters = append([]string(nil), out[i].SupportedParameters...)
+		out[i].SupportedInputModalities = append([]string(nil), out[i].SupportedInputModalities...)
+		out[i].SupportedOutputModalities = append([]string(nil), out[i].SupportedOutputModalities...)
+		if out[i].Thinking != nil {
+			thinkingCopy := *out[i].Thinking
+			thinkingCopy.Levels = append([]string(nil), out[i].Thinking.Levels...)
+			out[i].Thinking = &thinkingCopy
 		}
+		EnrichModelInfo(&out[i])
 	}
 	return out
 }

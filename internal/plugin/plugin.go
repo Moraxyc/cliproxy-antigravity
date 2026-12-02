@@ -73,7 +73,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			agy.SetAuthDir(agy.ResolveAuthDir(req.ConfigYAML))
 		}
 		agy.EnsureAuthFile(req.ConfigYAML, cfg)
-		return pluginabi.OKEnvelope(PluginRegistration())
+		return pluginabi.OKEnvelope(PluginRegistrationForSchema(req.SchemaVersion))
 
 	case pluginabi.MethodModelRegister:
 		return pluginabi.OKEnvelope(pluginabi.ModelRegistrationResponse{
@@ -280,6 +280,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 				return nil, pluginabi.NewError("invalid_request", "could not decode quota fetch request: "+err.Error(), http.StatusBadRequest)
 			}
 		}
+		agy.RememberAuthDir(req.Host.AuthDir)
 		cfg, err := config.WithAccount(config.Current(), req.Metadata)
 		if err != nil {
 			return nil, err
@@ -361,10 +362,27 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
+// NegotiateSchemaVersion caps the plugin schema version to the host's supported
+// ceiling so newer plugin builds remain compatible with older CLIProxyAPI hosts.
+func NegotiateSchemaVersion(hostSchemaVersion uint32) uint32 {
+	if hostSchemaVersion == 0 {
+		return config.LegacySchemaVersion
+	}
+	if hostSchemaVersion < config.SchemaVersion {
+		return hostSchemaVersion
+	}
+	return config.SchemaVersion
+}
+
 func PluginRegistration() pluginabi.Registration {
+	return PluginRegistrationForSchema(config.SchemaVersion)
+}
+
+func PluginRegistrationForSchema(hostSchemaVersion uint32) pluginabi.Registration {
+	schemaVersion := NegotiateSchemaVersion(hostSchemaVersion)
 	defaults := config.Default()
 	return pluginabi.Registration{
-		SchemaVersion: config.SchemaVersion,
+		SchemaVersion: schemaVersion,
 		Metadata: pluginabi.Metadata{
 			Name:             "CLIProxy Antigravity",
 			Version:          config.Version,
@@ -389,19 +407,20 @@ func PluginRegistration() pluginabi.Registration {
 			},
 		},
 		Capabilities: pluginabi.RegistrationCapability{
-			Scheduler:                 true,
-			SchedulerAcrossPriorities: true,
-			RequestInterceptor:        true,
-			ModelRegistrar:            true,
-			ModelProvider:             true,
-			ModelRouter:               false,
-			Executor:                  true,
-			ExecutorModelScope:        "oauth",
-			ExecutorInputFormats:      []string{"chat-completions"},
-			ExecutorOutputFormats:     []string{"chat-completions"},
-			ManagementAPI:             true,
-			QuotaProvider:             true,
-			AuthProvider:              true,
+			Scheduler:                       true,
+			SchedulerAcrossPriorities:       true,
+			RequestInterceptor:              true,
+			RequestInterceptorOmitBodyAfter: schemaVersion >= config.SchemaVersionRequestInterceptorOmitBody,
+			ModelRegistrar:                  true,
+			ModelProvider:                   true,
+			ModelRouter:                     false,
+			Executor:                        true,
+			ExecutorModelScope:              "oauth",
+			ExecutorInputFormats:            []string{"chat-completions"},
+			ExecutorOutputFormats:           []string{"chat-completions"},
+			ManagementAPI:                   true,
+			QuotaProvider:                   true,
+			AuthProvider:                    true,
 		},
 	}
 }

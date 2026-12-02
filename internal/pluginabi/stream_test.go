@@ -7,13 +7,14 @@ import (
 	"testing"
 )
 
-func TestErrorEnvelopeCarriesRetryAfter(t *testing.T) {
+func TestErrorEnvelopeCarriesRetryAfterAndCredentialScope(t *testing.T) {
 	raw := MustErrorEnvelope(&Error{
 		Code:              "agy_quota_exhausted",
 		Message:           "exhausted",
 		HTTPStatus:        http.StatusTooManyRequests,
 		Retryable:         true,
 		RetryAfterSeconds: 90,
+		CredentialScoped:  true,
 	})
 	var env struct {
 		OK    bool `json:"ok"`
@@ -22,13 +23,41 @@ func TestErrorEnvelopeCarriesRetryAfter(t *testing.T) {
 			HTTPStatus        int    `json:"http_status"`
 			Retryable         bool   `json:"retryable"`
 			RetryAfterSeconds int    `json:"retry_after_seconds"`
+			CredentialScoped  bool   `json:"credential_scoped"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		t.Fatal(err)
 	}
-	if env.OK || env.Error.Code != "agy_quota_exhausted" || env.Error.HTTPStatus != 429 || !env.Error.Retryable || env.Error.RetryAfterSeconds != 90 {
+	if env.OK || env.Error.Code != "agy_quota_exhausted" || env.Error.HTTPStatus != 429 || !env.Error.Retryable || env.Error.RetryAfterSeconds != 90 || !env.Error.CredentialScoped {
 		t.Fatalf("unexpected envelope: %s", raw)
+	}
+}
+
+func TestWireTypesDecodeHostFields(t *testing.T) {
+	var quotaReq QuotaFetchRequest
+	if err := json.Unmarshal([]byte(`{"auth_index":"1","auth_id":"a.json","provider":"agy","host":{"AuthDir":"/tmp/auth"}}`), &quotaReq); err != nil {
+		t.Fatal(err)
+	}
+	if quotaReq.AuthIndex != "1" || quotaReq.AuthID != "a.json" || quotaReq.Provider != "agy" || quotaReq.Host.AuthDir != "/tmp/auth" {
+		t.Fatalf("unexpected quota request: %#v", quotaReq)
+	}
+
+	rawSched, err := json.Marshal(SchedulerResponse{
+		Handled:      true,
+		Reject:       true,
+		RejectCode:   "owner_unavailable",
+		RejectReason: "account cooling",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sched SchedulerResponse
+	if err := json.Unmarshal(rawSched, &sched); err != nil {
+		t.Fatal(err)
+	}
+	if !sched.Handled || !sched.Reject || sched.RejectCode != "owner_unavailable" || sched.RejectReason != "account cooling" {
+		t.Fatalf("unexpected scheduler response: %#v", sched)
 	}
 }
 
