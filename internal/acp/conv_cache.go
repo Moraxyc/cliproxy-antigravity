@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
+
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
@@ -31,10 +33,18 @@ type Conv struct {
 	lastUsed  time.Time
 }
 
+func newConvLRU() *simplelru.LRU[string, *Conv] {
+	lru, err := simplelru.NewLRU[string, *Conv](acpConvMax+1, nil)
+	if err != nil {
+		panic(err)
+	}
+	return lru
+}
+
 var acpConvs = struct {
 	sync.Mutex
-	m map[string]*Conv
-}{m: map[string]*Conv{}}
+	lru *simplelru.LRU[string, *Conv]
+}{lru: newConvLRU()}
 
 func convAlive(c *Conv, poolGen uint64) bool {
 	if c == nil || c.client == nil || !c.client.alive() {
@@ -43,11 +53,18 @@ func convAlive(c *Conv, poolGen uint64) bool {
 	return !c.client.pooled || c.client.generation == poolGen
 }
 
+func closeEvictedConvs(evict []*Conv) {
+	for _, v := range evict {
+		v := v
+		pluginabi.SafeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+	}
+}
+
 // TakeConv removes the conversation stored under key, so two requests never share a live turn.
 func TakeConv(key string) *Conv {
 	acpConvs.Lock()
-	c := acpConvs.m[key]
-	delete(acpConvs.m, key)
+	c, _ := acpConvs.lru.Peek(key)
+	acpConvs.lru.Remove(key)
 	acpConvs.Unlock()
 	if !convAlive(c, PoolGeneration()) {
 		return nil
@@ -60,32 +77,27 @@ func PutConv(key string, c *Conv) {
 	c.lastUsed = time.Now()
 	var evict []*Conv
 	acpConvs.Lock()
-	if old := acpConvs.m[key]; old != nil && old != c {
+	if old, ok := acpConvs.lru.Peek(key); ok && old != nil && old != c {
 		evict = append(evict, old)
 	}
-	acpConvs.m[key] = c
-	for k, v := range acpConvs.m {
-		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !convAlive(v, poolGen)) {
+	acpConvs.lru.Add(key, c)
+	for _, k := range acpConvs.lru.Keys() {
+		v, ok := acpConvs.lru.Peek(k)
+		if !ok || v == c {
+			continue
+		}
+		if time.Since(v.lastUsed) > acpConvIdleTTL || !convAlive(v, poolGen) {
+			acpConvs.lru.Remove(k)
 			evict = append(evict, v)
-			delete(acpConvs.m, k)
 		}
 	}
-	for len(acpConvs.m) > acpConvMax {
-		oldestKey := ""
-		var oldest *Conv
-		for k, v := range acpConvs.m {
-			if oldest == nil || v.lastUsed.Before(oldest.lastUsed) {
-				oldestKey, oldest = k, v
-			}
+	for acpConvs.lru.Len() > acpConvMax {
+		if _, oldest, ok := acpConvs.lru.RemoveOldest(); ok {
+			evict = append(evict, oldest)
 		}
-		delete(acpConvs.m, oldestKey)
-		evict = append(evict, oldest)
 	}
 	acpConvs.Unlock()
-	for _, v := range evict {
-		v := v
-		pluginabi.SafeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
-	}
+	closeEvictedConvs(evict)
 }
 
 // RestoreConv puts an unused conversation back unless a newer entry already replaced key.
@@ -93,31 +105,34 @@ func RestoreConv(key string, c *Conv) {
 	if !convAlive(c, PoolGeneration()) {
 		return
 	}
-	closeUnused := false
+	var evict []*Conv
 	acpConvs.Lock()
-	if existing := acpConvs.m[key]; existing == nil {
+	if existing, ok := acpConvs.lru.Peek(key); !ok || existing == nil {
 		c.lastUsed = time.Now()
-		acpConvs.m[key] = c
+		acpConvs.lru.Add(key, c)
+		for acpConvs.lru.Len() > acpConvMax {
+			if _, oldest, ok := acpConvs.lru.RemoveOldest(); ok {
+				evict = append(evict, oldest)
+			}
+		}
 	} else if existing != c {
-		closeUnused = true
+		evict = append(evict, c)
 	}
 	acpConvs.Unlock()
-	if closeUnused {
-		pluginabi.SafeGo("closeConv", func() { c.client.closeSession(c.sessionID) })
-	}
+	closeEvictedConvs(evict)
 }
 
 func DropAllConvs() {
 	acpConvs.Lock()
-	acpConvs.m = map[string]*Conv{}
+	acpConvs.lru = newConvLRU()
 	acpConvs.Unlock()
 }
 
 // CloseAllConvs clears the in-memory session cache and closes live sessions without stopping residents.
 func CloseAllConvs() {
 	acpConvs.Lock()
-	old := acpConvs.m
-	acpConvs.m = map[string]*Conv{}
+	old := acpConvs.lru.Values()
+	acpConvs.lru = newConvLRU()
 	acpConvs.Unlock()
 	for _, v := range old {
 		v := v

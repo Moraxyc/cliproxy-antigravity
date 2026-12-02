@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
+
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 )
@@ -36,7 +39,7 @@ var acpSessionIndexDirOverride string
 type persistentIndex[T any] struct {
 	mu      sync.Mutex
 	loaded  bool
-	m       map[string]T
+	lru     *simplelru.LRU[string, T]
 	file    string
 	tmpPref string
 	valid   func(T) bool
@@ -76,7 +79,7 @@ func (idx *persistentIndex[T]) loadLocked() {
 		return
 	}
 	idx.loaded = true
-	idx.m = map[string]T{}
+	idx.lru, _ = simplelru.NewLRU[string, T](acpSessionIndexMax, nil)
 	path := idx.path()
 	if path == "" {
 		return
@@ -87,10 +90,21 @@ func (idx *persistentIndex[T]) loadLocked() {
 	}
 	var m map[string]T
 	if json.Unmarshal(raw, &m) == nil {
+		type entry struct {
+			key string
+			val T
+		}
+		valid := make([]entry, 0, len(m))
 		for k, v := range m {
 			if idx.valid(v) && time.Since(idx.savedAt(v)) < acpSessionIndexTTL {
-				idx.m[k] = v
+				valid = append(valid, entry{key: k, val: v})
 			}
+		}
+		sort.Slice(valid, func(i, j int) bool {
+			return idx.savedAt(valid[i].val).Before(idx.savedAt(valid[j].val))
+		})
+		for _, item := range valid {
+			idx.lru.Add(item.key, item.val)
 		}
 	}
 }
@@ -100,7 +114,13 @@ func (idx *persistentIndex[T]) persistLocked() {
 	if path == "" {
 		return
 	}
-	raw, err := json.Marshal(idx.m)
+	m := make(map[string]T, idx.lru.Len())
+	for _, k := range idx.lru.Keys() {
+		if v, ok := idx.lru.Peek(k); ok {
+			m[k] = v
+		}
+	}
+	raw, err := json.Marshal(m)
 	if err != nil {
 		return
 	}
@@ -122,23 +142,12 @@ func (idx *persistentIndex[T]) put(key string, val T) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.loadLocked()
-	idx.m[key] = val
-	for k, v := range idx.m {
-		if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
-			delete(idx.m, k)
+	for _, k := range idx.lru.Keys() {
+		if v, ok := idx.lru.Peek(k); ok && time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
+			idx.lru.Remove(k)
 		}
 	}
-	for len(idx.m) > acpSessionIndexMax {
-		oldestKey := ""
-		var oldest time.Time
-		for k, v := range idx.m {
-			ts := idx.savedAt(v)
-			if oldestKey == "" || ts.Before(oldest) {
-				oldestKey, oldest = k, ts
-			}
-		}
-		delete(idx.m, oldestKey)
-	}
+	idx.lru.Add(key, val)
 	idx.persistLocked()
 }
 
@@ -146,12 +155,12 @@ func (idx *persistentIndex[T]) take(key string) (T, bool) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.loadLocked()
-	v, ok := idx.m[key]
+	v, ok := idx.lru.Peek(key)
 	if !ok {
 		var zero T
 		return zero, false
 	}
-	delete(idx.m, key)
+	idx.lru.Remove(key)
 	idx.persistLocked()
 	if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
 		var zero T
@@ -164,13 +173,13 @@ func (idx *persistentIndex[T]) get(key string) (T, bool) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.loadLocked()
-	v, ok := idx.m[key]
+	v, ok := idx.lru.Get(key)
 	if !ok {
 		var zero T
 		return zero, false
 	}
 	if time.Since(idx.savedAt(v)) >= acpSessionIndexTTL {
-		delete(idx.m, key)
+		idx.lru.Remove(key)
 		idx.persistLocked()
 		var zero T
 		return zero, false
@@ -182,13 +191,13 @@ func (idx *persistentIndex[T]) nonEmpty() bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.loadLocked()
-	return len(idx.m) > 0
+	return idx.lru.Len() > 0
 }
 
 func (idx *persistentIndex[T]) reset() {
 	idx.mu.Lock()
 	idx.loaded = false
-	idx.m = nil
+	idx.lru = nil
 	idx.mu.Unlock()
 }
 
@@ -242,18 +251,18 @@ func SetSavedSessionForTest(key, sessionID string) {
 	acpSessionIndex.mu.Lock()
 	defer acpSessionIndex.mu.Unlock()
 	acpSessionIndex.loadLocked()
-	if entry, ok := acpSessionIndex.m[key]; ok {
+	if entry, ok := acpSessionIndex.lru.Peek(key); ok {
 		entry.SessionID = sessionID
-		acpSessionIndex.m[key] = entry
+		acpSessionIndex.lru.Add(key, entry)
 	} else {
-		acpSessionIndex.m[key] = savedACPSession{SessionID: sessionID, Saved: time.Now()}
+		acpSessionIndex.lru.Add(key, savedACPSession{SessionID: sessionID, Saved: time.Now()})
 	}
 }
 
 func ResetSessionIndexForTest(dir string) {
 	acpSessionIndex.mu.Lock()
 	acpSessionIndex.loaded = false
-	acpSessionIndex.m = nil
+	acpSessionIndex.lru = nil
 	acpSessionIndexDirOverride = dir
 	acpSessionIndex.mu.Unlock()
 	acpAffinityIndex.reset()
