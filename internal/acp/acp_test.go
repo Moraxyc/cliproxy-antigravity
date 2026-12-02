@@ -447,6 +447,15 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	if twoLine.HTTPStatus != http.StatusTooManyRequests || twoLine.RetryAfterSeconds != 600 {
 		t.Fatalf("unexpected two-line warning classification: %#v", twoLine)
 	}
+	tosBanner := "⚠ This service has been disabled in this account for violation\n of Terms of Service. Please submit an appeal to continue using\n this product."
+	tosErr := pluginabi.AsError(ClassifyWarningReply(tosBanner))
+	if tosErr.Code != "tos_violation" || tosErr.HTTPStatus != http.StatusForbidden || !tosErr.Retryable || !tosErr.CredentialScoped {
+		t.Fatalf("unexpected ToS warning classification: %#v", tosErr)
+	}
+	midTurnTOS := pluginabi.AsError(ClassifyWarningReply("Partial response.\n\n" + tosBanner + "\n"))
+	if midTurnTOS.Code != "tos_violation" || midTurnTOS.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("unexpected mid-turn ToS warning classification: %#v", midTurnTOS)
+	}
 
 	g1 := &StreamGuard{}
 	if got := g1.Feed("\n"); got != "" {
@@ -460,11 +469,22 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	}
 
 	g2 := &StreamGuard{}
-	if got := g2.Feed("⚠ Note: "); got != "" {
-		t.Fatalf("expected single-line ⚠ to hold, got %q", got)
+	if got := g2.Feed("⚠ This service has been disabled in this account for violation\n"); got != "" {
+		t.Fatalf("expected multi-line ⚠ within guard cap to hold, got %q", got)
 	}
-	if got := g2.Feed("careful\nSecond line"); got != "⚠ Note: careful\nSecond line" {
-		t.Fatalf("expected release on second line of prose, got %q", got)
+	if got := g2.Feed(" of Terms of Service. Please submit an appeal to continue using\n this product."); got != "" {
+		t.Fatalf("expected ToS warning lines within guard cap to keep holding, got %q", got)
+	}
+	if flushed := g2.Flush(); flushed != tosBanner {
+		t.Fatalf("Flush() = %q, want %q", flushed, tosBanner)
+	}
+
+	g3 := &StreamGuard{}
+	if got := g3.Feed("⚠ Note: "); got != "" {
+		t.Fatalf("expected leading ⚠ to hold, got %q", got)
+	}
+	if got := g3.Feed(strings.Repeat("x", acpWarningGuardMaxBytes)); !strings.HasPrefix(got, "⚠ Note: ") {
+		t.Fatalf("expected guard to release once buffer exceeds cap, got %q", got)
 	}
 }
 

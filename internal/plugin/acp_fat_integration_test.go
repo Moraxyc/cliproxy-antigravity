@@ -1085,3 +1085,97 @@ done
 		t.Fatalf("expected HTTP 400 for unknown tool_choice function, got %#v", pe)
 	}
 }
+
+func TestACPFatTOSWarningClosesPreStreamAndSkipsSessionCache(t *testing.T) {
+	cfg, _, _, _ := setupFakeACPPhase2(t)
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-tos","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh"}]}}}\n' "$id"
+      ;;
+    session/set_model|session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ This service has been disabled in this account for violation\\n"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" of Terms of Service. Please submit an appeal to continue using\\n this product."}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":0,"outputTokens":0}}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "tos@example.com")
+	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
+	SetConfig(cfg)
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "agy/gemini-4-hydrogen:xhigh",
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+
+	emittedChunks := 0
+	streamDone := make(chan error, 1)
+	origEmit, origClose := openai.StreamEmitChunk, openai.StreamClose
+	openai.StreamEmitChunk = func(_ string, _ []byte) error {
+		emittedChunks++
+		return nil
+	}
+	openai.StreamClose = func(_ string, err error) { streamDone <- err }
+	t.Cleanup(func() {
+		openai.StreamEmitChunk = origEmit
+		openai.StreamClose = origClose
+	})
+
+	streamReqBytes, _ := json.Marshal(pluginabi.ExecutorRequest{
+		StreamID:     "s-tos",
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: authMeta,
+		Metadata:     map[string]any{"request_path": "/v1/chat/completions"},
+		Payload:      payload,
+	})
+	if _, err := HandleMethod(pluginabi.MethodExecutorExecuteStream, streamReqBytes); err != nil {
+		t.Fatalf("MethodExecutorExecuteStream failed: %v", err)
+	}
+	pe := pluginabi.AsError(<-streamDone)
+	if pe.Code != "tos_violation" || pe.HTTPStatus != 403 || !pe.Retryable || !pe.CredentialScoped {
+		t.Fatalf("expected 403 tos_violation stream close, got %#v", pe)
+	}
+	if emittedChunks != 0 {
+		t.Fatalf("expected 0 SSE chunks before tos_violation close, got %d", emittedChunks)
+	}
+	if acp.HasAffinity() {
+		t.Fatal("tos_violation must not save conversation affinity")
+	}
+
+	_, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: authMeta,
+		Payload:      payload,
+	})
+	peNonStream := pluginabi.AsError(err)
+	if peNonStream.Code != "tos_violation" || peNonStream.HTTPStatus != 403 || !peNonStream.Retryable || !peNonStream.CredentialScoped {
+		t.Fatalf("expected 403 tos_violation non-stream error, got %#v", peNonStream)
+	}
+	if acp.HasAffinity() {
+		t.Fatal("tos_violation non-stream must not save conversation affinity")
+	}
+}

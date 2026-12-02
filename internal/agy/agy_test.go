@@ -543,6 +543,24 @@ func TestClassifyAgyErrorModelNotFoundUsesHostCode(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorPermissionDeniedAndTOSViolation(t *testing.T) {
+	tosMsg := "This service has been disabled in this account for violation\n of Terms of Service. Please submit an appeal to continue using\n this product."
+	tosErr := pluginabi.AsError(ClassifyError(errors.New(tosMsg), ""))
+	if tosErr.Code != "tos_violation" || tosErr.HTTPStatus != http.StatusForbidden || !tosErr.Retryable || !tosErr.CredentialScoped {
+		t.Fatalf("unexpected TOS classification: %#v", tosErr)
+	}
+
+	structuredTOS := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), "AGY_ERROR: {\"short_error\":\"access denied\",\"status\":\"PERMISSION_DENIED\",\"error_code\":403,\"reason\":\"TOS_VIOLATION\"}\n"))
+	if structuredTOS.Code != "tos_violation" || structuredTOS.HTTPStatus != http.StatusForbidden || !structuredTOS.CredentialScoped {
+		t.Fatalf("unexpected structured TOS classification: %#v", structuredTOS)
+	}
+
+	permErr := pluginabi.AsError(ClassifyError(errors.New("PERMISSION_DENIED: missing scope"), ""))
+	if permErr.Code != "agy_permission_denied" || permErr.HTTPStatus != http.StatusForbidden || permErr.CredentialScoped {
+		t.Fatalf("unexpected permission denied classification: %#v", permErr)
+	}
+}
+
 func TestClassifyAgyErrorCreditExhaustionSetsCredentialScoped(t *testing.T) {
 	creditErr := pluginabi.AsError(ClassifyError(errors.New("credits balance is too low"), ""))
 	if !creditErr.CredentialScoped || creditErr.HTTPStatus != http.StatusTooManyRequests {

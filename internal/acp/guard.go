@@ -49,10 +49,6 @@ func (g *StreamGuard) Feed(delta string) string {
 		g.decided = true
 		return full
 	}
-	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 && strings.TrimSpace(trimmed[nl+1:]) != "" {
-		g.decided = true
-		return full
-	}
 	return ""
 }
 
@@ -64,14 +60,16 @@ func (g *StreamGuard) Flush() string {
 	return g.buf.String()
 }
 
-func lastNonEmptyLine(s string) string {
-	lines := strings.Split(s, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if trimmed := strings.TrimSpace(lines[i]); trimmed != "" {
-			return trimmed
-		}
+func trailingWarningBanner(trimmed string) string {
+	idx := strings.LastIndex(trimmed, "⚠")
+	if idx < 0 || len(trimmed)-idx > acpWarningGuardMaxBytes {
+		return ""
 	}
-	return ""
+	lineStart := strings.LastIndexByte(trimmed[:idx], '\n') + 1
+	if strings.TrimSpace(trimmed[lineStart:idx]) != "" {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(trimmed[idx:], "⚠"))
 }
 
 func classifyACPBanner(banner string, strict bool) error {
@@ -82,7 +80,9 @@ func classifyACPBanner(banner string, strict bool) error {
 	if strings.Contains(lower, "agent execution terminated due to error") {
 		return pluginabi.NewRetryableError("agy_execution_error", banner, http.StatusBadGateway)
 	}
-	if strings.Contains(lower, "individual quota reached") ||
+	if agy.IsTOSViolationMessage(banner) ||
+		strings.Contains(lower, "permission_denied") ||
+		strings.Contains(lower, "individual quota reached") ||
 		strings.Contains(lower, "exhausted your capacity") ||
 		strings.Contains(lower, "credits balance is too low") ||
 		strings.Contains(lower, "authentication expired") ||
@@ -94,12 +94,12 @@ func classifyACPBanner(banner string, strict bool) error {
 		return nil
 	}
 	if agy.IsQuotaExhaustionMessage(banner) ||
+		agy.IsPermissionDeniedMessage(banner) ||
 		strings.Contains(lower, "rate limit") ||
 		strings.Contains(lower, "rate_limit") ||
 		strings.Contains(lower, "too many requests") ||
 		strings.Contains(lower, "not authenticated") ||
-		strings.Contains(lower, "unauthenticated") ||
-		strings.Contains(lower, "permission denied") {
+		strings.Contains(lower, "unauthenticated") {
 		return agy.ClassifyError(errors.New(banner), "")
 	}
 	if agy.ExtractRetryAfterSeconds(banner, time.Now()) > 0 &&
@@ -129,9 +129,7 @@ func ClassifyWarningReply(text string) error {
 		}
 		return classifyACPBanner(banner, false)
 	}
-	lastLine := lastNonEmptyLine(trimmed)
-	if strings.HasPrefix(lastLine, "⚠") {
-		banner := strings.TrimSpace(strings.TrimPrefix(lastLine, "⚠"))
+	if banner := trailingWarningBanner(trimmed); banner != "" {
 		return classifyACPBanner(banner, true)
 	}
 	return nil
