@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -184,6 +186,11 @@ func fetchLimitsWithContext(ctx context.Context, cfg config.Config) (Limits, err
 	return fetchLimitsContext(ctx, cfg)
 }
 
+type limitsFetchResult struct {
+	err      error
+	canceled bool
+}
+
 type limitsCache struct {
 	sync.Mutex
 	limits           *Limits
@@ -191,8 +198,7 @@ type limitsCache struct {
 	binaryPath       string
 	lastErr          error
 	stale            bool
-	refreshing       bool
-	refreshDone      chan struct{}
+	flight           singleflight.Group
 	runtimeExhausted map[string]time.Time
 }
 
@@ -257,11 +263,6 @@ func (c *limitsCache) store(cfg config.Config, limits Limits, err error) {
 	defer c.Unlock()
 	now := time.Now()
 	binaryChanged := c.binaryPath != cfg.BinaryPath
-	c.refreshing = false
-	if c.refreshDone != nil {
-		close(c.refreshDone)
-		c.refreshDone = nil
-	}
 	c.fetchedAt = now
 	c.binaryPath = cfg.BinaryPath
 	c.stale = false
@@ -278,16 +279,16 @@ func (c *limitsCache) store(cfg config.Config, limits Limits, err error) {
 	}
 }
 
-func (c *limitsCache) startRefreshLocked(cfg config.Config) chan struct{} {
-	if !c.refreshing {
-		c.refreshing = true
-		c.refreshDone = make(chan struct{})
-		go func() {
-			limits, err := FetchLimitsFunc(cfg)
-			c.store(cfg, limits, err)
-		}()
-	}
-	return c.refreshDone
+func (c *limitsCache) startFlight(ctx context.Context, cfg config.Config) <-chan singleflight.Result {
+	return c.flight.DoChan(cfg.BinaryPath, func() (any, error) {
+		limits, err := fetchLimitsWithContext(ctx, cfg)
+		if err != nil && pluginabi.ContextErr(ctx) != nil {
+			// Preserve cached/stale state when the caller canceled rather than caching a failure.
+			return limitsFetchResult{err: err, canceled: true}, nil
+		}
+		c.store(cfg, limits, err)
+		return limitsFetchResult{err: err}, nil
+	})
 }
 
 // CurrentLimits returns the cached limits, refreshing synchronously when they are stale.
@@ -300,74 +301,95 @@ func CurrentLimitsContext(ctx context.Context, cfg config.Config) (*Limits, time
 		ctx = context.Background()
 	}
 	c := limitsCacheFor(cfg)
-	c.Lock()
-	if !c.needsRefreshLocked(cfg) {
-		limits, fetchedAt, lastErr := c.limits, c.fetchedAt, c.lastErr
-		c.Unlock()
-		return limits, fetchedAt, lastErr
-	}
-	if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
-		c.Unlock()
-		return nil, time.Time{}, ClassifyError(ctxErr, "")
-	}
-	c.refreshing = true
-	c.Unlock()
-
-	limits, err := fetchLimitsWithContext(ctx, cfg)
-	if err != nil && pluginabi.ContextErr(ctx) != nil {
-		// Preserve cached/stale state when the caller canceled rather than caching a failure.
+	for {
 		c.Lock()
-		c.refreshing = false
+		if !c.needsRefreshLocked(cfg) {
+			limits, fetchedAt, lastErr := c.limits, c.fetchedAt, c.lastErr
+			c.Unlock()
+			return limits, fetchedAt, lastErr
+		}
+		if ctxErr := pluginabi.ContextErr(ctx); ctxErr != nil {
+			c.Unlock()
+			return nil, time.Time{}, ClassifyError(ctxErr, "")
+		}
 		c.Unlock()
-		return nil, time.Time{}, err
-	}
-	c.store(cfg, limits, err)
 
-	c.Lock()
-	defer c.Unlock()
-	return c.limits, c.fetchedAt, c.lastErr
+		ch := c.startFlight(ctx, cfg)
+		select {
+		case sfRes := <-ch:
+			res := sfRes.Val.(limitsFetchResult)
+			if res.canceled {
+				if pluginabi.ContextErr(ctx) == nil {
+					continue
+				}
+				return nil, time.Time{}, res.err
+			}
+			c.Lock()
+			limits, fetchedAt, lastErr := c.limits, c.fetchedAt, c.lastErr
+			c.Unlock()
+			return limits, fetchedAt, lastErr
+		case <-ctx.Done():
+			return nil, time.Time{}, ClassifyError(pluginabi.ContextErr(ctx), "")
+		}
+	}
 }
 
 // CachedLimits never blocks on agy: it returns what is cached and refreshes in the background.
 func CachedLimits(cfg config.Config) *Limits {
 	c := limitsCacheFor(cfg)
 	c.Lock()
-	defer c.Unlock()
-	if c.needsRefreshLocked(cfg) {
-		c.startRefreshLocked(cfg)
+	needs := c.needsRefreshLocked(cfg)
+	var cached *Limits
+	if c.binaryPath == cfg.BinaryPath {
+		cached = c.limits
 	}
-	if c.binaryPath != cfg.BinaryPath {
-		return nil
+	c.Unlock()
+	if needs {
+		_ = c.startFlight(context.Background(), cfg)
 	}
-	return c.limits
+	return cached
 }
 
 const staleLimitsWait = 2 * time.Second
 
 func refreshLimitsBounded(cfg config.Config, maxWait time.Duration) *Limits {
 	c := limitsCacheFor(cfg)
-	c.Lock()
-	var done chan struct{}
-	if c.needsRefreshLocked(cfg) {
-		done = c.startRefreshLocked(cfg)
-	} else if c.refreshing {
-		done = c.refreshDone
-	}
-	c.Unlock()
-	if done != nil && maxWait > 0 {
-		timer := time.NewTimer(maxWait)
-		select {
-		case <-done:
-			timer.Stop()
-		case <-timer.C:
+	deadline := time.Now().Add(maxWait)
+	for {
+		c.Lock()
+		needs := c.needsRefreshLocked(cfg)
+		var cached *Limits
+		if c.binaryPath == cfg.BinaryPath {
+			cached = c.limits
 		}
+		c.Unlock()
+		if !needs {
+			return cached
+		}
+		ch := c.startFlight(context.Background(), cfg)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return cached
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case sfRes := <-ch:
+			timer.Stop()
+			if res, ok := sfRes.Val.(limitsFetchResult); ok && res.canceled {
+				continue
+			}
+		case <-timer.C:
+			return cached
+		}
+		c.Lock()
+		if c.binaryPath == cfg.BinaryPath {
+			cached = c.limits
+		} else {
+			cached = nil
+		}
+		c.Unlock()
+		return cached
 	}
-	c.Lock()
-	defer c.Unlock()
-	if c.binaryPath != cfg.BinaryPath {
-		return nil
-	}
-	return c.limits
 }
 
 func LimitHeaders(cfg config.Config, nativeModel string) http.Header {

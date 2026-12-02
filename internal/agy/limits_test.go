@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -326,6 +328,39 @@ func TestHandleExecutionErrorRecordsRuntime5hWhenUsageLagging(t *testing.T) {
 	blocked := pluginabi.AsError(CheckModelLimits(cfg, "claude-opus-4-6-thinking"))
 	if blocked.HTTPStatus != http.StatusTooManyRequests || blocked.Code != "agy_quota_exhausted" || blocked.RetryAfterSeconds <= 4*3600 {
 		t.Fatalf("expected runtime 5h cooldown for sibling model, got %#v", blocked)
+	}
+}
+
+func TestConcurrentCurrentLimitsShareOneFetch(t *testing.T) {
+	var calls atomic.Int32
+	prev := FetchLimitsFunc
+	limits := fixtureLimits(t)
+	FetchLimitsFunc = func(config.Config) (Limits, error) {
+		calls.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		return limits, nil
+	}
+	InvalidateLimits()
+	t.Cleanup(func() {
+		FetchLimitsFunc = prev
+		InvalidateLimits()
+	})
+
+	cfg := config.Default()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, _, err := CurrentLimits(cfg)
+			if err != nil || got == nil || len(got.Groups) != 2 {
+				t.Errorf("CurrentLimits = (%#v, %v)", got, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("FetchLimitsFunc ran %d times for 8 concurrent callers, want 1", got)
 	}
 }
 

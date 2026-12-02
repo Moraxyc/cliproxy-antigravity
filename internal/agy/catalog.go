@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -28,12 +31,21 @@ type catalogEntry struct {
 	failedAt   time.Time
 	models     []pluginabi.ModelInfo
 	nativeByID map[string]string
-	loading    chan struct{}
+	inFlight   bool
+}
+
+type catalogLoadResult struct {
+	models     []pluginabi.ModelInfo
+	nativeByID map[string]string
+	ok         bool
+	canceled   bool
 }
 
 type catalogState struct {
 	sync.Mutex
+	gen     uint64
 	entries map[string]*catalogEntry
+	flight  singleflight.Group
 }
 
 var modelCatalog = catalogState{entries: map[string]*catalogEntry{}}
@@ -48,6 +60,7 @@ func CatalogKey(cfg config.Config) string {
 
 func InvalidateModels() {
 	modelCatalog.Lock()
+	modelCatalog.gen++
 	modelCatalog.entries = map[string]*catalogEntry{}
 	modelCatalog.Unlock()
 }
@@ -151,21 +164,11 @@ func LoadCatalogWithDiscovererContext(ctx context.Context, cfg config.Config, di
 		}
 		cached := len(entry.models) > 0
 		switch {
-		case cached && (time.Since(entry.fetchedAt) < CatalogTTL || entry.loading != nil || time.Since(entry.failedAt) < CatalogRetryAfter):
+		case cached && (time.Since(entry.fetchedAt) < CatalogTTL || entry.inFlight || time.Since(entry.failedAt) < CatalogRetryAfter):
 			models, nativeByID = entry.models, entry.nativeByID
 			modelCatalog.Unlock()
 			return models, nativeByID, true
-		case entry.loading != nil:
-			wait := entry.loading
-			modelCatalog.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				models, nativeByID = BuiltinCatalog()
-				return models, nativeByID, false
-			}
-		case time.Since(entry.failedAt) < CatalogRetryAfter:
+		case !entry.inFlight && time.Since(entry.failedAt) < CatalogRetryAfter:
 			if cachedModels, cachedMapping := ReadModelCatalogCache(cfg); len(cachedModels) > 0 {
 				cachedModels = NormalizeCachedModelNames(cachedModels)
 				if modelCatalog.entries[key] == entry {
@@ -183,43 +186,56 @@ func LoadCatalogWithDiscovererContext(ctx context.Context, cfg config.Config, di
 			models, nativeByID = BuiltinCatalog()
 			return models, nativeByID, false
 		}
-		loading := make(chan struct{})
-		entry.loading = loading
+		sfKey := strconv.FormatUint(modelCatalog.gen, 10) + "\x00" + key
+		entry.inFlight = true
 		modelCatalog.Unlock()
 
-		models, nativeByID, ok = DiscoverCatalogWithDiscovererContext(ctx, cfg, discoverer)
-
-		modelCatalog.Lock()
-		entry.loading = nil
-		if ok {
-			if modelCatalog.entries[key] == entry {
-				entry.fetchedAt, entry.failedAt = time.Now(), time.Time{}
-				entry.models, entry.nativeByID = models, nativeByID
-			}
-		} else if pluginabi.ContextErr(ctx) != nil {
-			// Do not enter failure backoff when a single caller canceled.
-			if cached {
-				models, nativeByID, ok = entry.models, entry.nativeByID, true
+		ch := modelCatalog.flight.DoChan(sfKey, func() (any, error) {
+			m, n, ok := DiscoverCatalogWithDiscovererContext(ctx, cfg, discoverer)
+			modelCatalog.Lock()
+			entry.inFlight = false
+			if ok {
+				if modelCatalog.entries[key] == entry {
+					entry.fetchedAt, entry.failedAt = time.Now(), time.Time{}
+					entry.models, entry.nativeByID = m, n
+				}
+			} else if pluginabi.ContextErr(ctx) != nil {
+				// Do not enter failure backoff when a single caller canceled.
+				if cached && modelCatalog.entries[key] == entry {
+					m, n, ok = entry.models, entry.nativeByID, true
+				}
+				modelCatalog.Unlock()
+				return catalogLoadResult{models: m, nativeByID: n, ok: ok, canceled: true}, nil
+			} else {
+				if modelCatalog.entries[key] == entry {
+					entry.failedAt = time.Now()
+				}
+				if cached && modelCatalog.entries[key] == entry {
+					m, n, ok = entry.models, entry.nativeByID, true
+				} else if cachedModels, cachedMapping := ReadModelCatalogCache(cfg); len(cachedModels) > 0 {
+					m = MergeCatalogModels(m, NormalizeCachedModelNames(cachedModels))
+					n = MergeCatalogMapping(n, cachedMapping)
+					if modelCatalog.entries[key] == entry {
+						entry.models, entry.nativeByID = m, n
+					}
+					ok = true
+				}
 			}
 			modelCatalog.Unlock()
-			close(loading)
-			return models, nativeByID, ok
-		} else {
-			entry.failedAt = time.Now()
-			if cached {
-				models, nativeByID, ok = entry.models, entry.nativeByID, true
-			} else if cachedModels, cachedMapping := ReadModelCatalogCache(cfg); len(cachedModels) > 0 {
-				models = MergeCatalogModels(models, NormalizeCachedModelNames(cachedModels))
-				nativeByID = MergeCatalogMapping(nativeByID, cachedMapping)
-				if modelCatalog.entries[key] == entry {
-					entry.models, entry.nativeByID = models, nativeByID
-				}
-				ok = true
+			return catalogLoadResult{models: m, nativeByID: n, ok: ok}, nil
+		})
+
+		select {
+		case sfRes := <-ch:
+			res := sfRes.Val.(catalogLoadResult)
+			if res.canceled && ctx.Err() == nil {
+				continue
 			}
+			return res.models, res.nativeByID, res.ok
+		case <-ctx.Done():
+			models, nativeByID = BuiltinCatalog()
+			return models, nativeByID, false
 		}
-		modelCatalog.Unlock()
-		close(loading)
-		return models, nativeByID, ok
 	}
 }
 
