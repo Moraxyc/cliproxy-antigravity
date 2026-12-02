@@ -332,7 +332,12 @@ func EstimateTokens(text string) int {
 }
 
 func MakeChatCompletionForFormat(requestedModel string, payload []byte, result agytypes.Result, toolFormat string) ([]byte, error) {
-	return MakeChatCompletionWithFormat(requestedModel, DeclaredToolNames(payload), DeclaredToolSchemas(payload), result, toolFormat)
+	declared, schemas, allowTools := EffectiveDeclaredTools(payload)
+	if !allowTools {
+		declared = nil
+		schemas = nil
+	}
+	return MakeChatCompletionWithFormat(requestedModel, declared, schemas, result, toolFormat)
 }
 
 func MakeChatCompletion(requestedModel string, declared []string, schemas ToolSchemaMap, result agytypes.Result) ([]byte, error) {

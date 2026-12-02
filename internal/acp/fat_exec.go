@@ -146,8 +146,8 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 		}
 		return agytypes.Result{}, acpErr
 	}
-	declared := openai.DeclaredToolNames(req.Payload)
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, openai.DeclaredToolSchemas(req.Payload), config.EffectiveToolCallFormat(cfg))
+	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)
+	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(result.Response, allowTools && len(declared) > 0, declared, schemas, config.EffectiveToolCallFormat(cfg))
 	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
 	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
 	return result, nil

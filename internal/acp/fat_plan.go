@@ -76,12 +76,14 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 	if err != nil {
 		return nil, "", nil, "", 0, 0, err
 	}
+	tc, _ := openai.ParseToolChoice(chatReq.ToolChoice, chatReq.Tools)
+	hasTools := len(chatReq.Tools) > 0 && tc.Mode != "none"
 	promptBytes = len(prompt)
 	text := prompt
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
 		if !splitSystem {
-			staged = openai.SanitizeStagedPrompt(openai.ApplyStagedReadPolicy(prompt, len(chatReq.Tools) > 0))
+			staged = openai.SanitizeStagedPrompt(openai.ApplyStagedReadPolicy(prompt, hasTools))
 		}
 		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
@@ -90,9 +92,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 		stagedBytes = len(staged)
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplit(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
+			text = openai.FileHandoffPromptSystemSplit(stagedPath, len(staged), hasTools, toolFormat)
 		} else {
-			text = openai.FileHandoffPrompt(stagedPath, len(staged), len(chatReq.Tools) > 0, toolFormat)
+			text = openai.FileHandoffPrompt(stagedPath, len(staged), hasTools, toolFormat)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
@@ -175,6 +177,10 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 	if err != nil {
 		return nil, err
 	}
+	tc, err := openai.ParseToolChoice(chatReq.ToolChoice, chatReq.Tools)
+	if err != nil {
+		return nil, err
+	}
 	plan := &Plan{
 		scope:      fatConvScope(cfg, opts),
 		tools:      chatReq.Tools,
@@ -199,6 +205,9 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		return true
 	}
 	if last < 0 || last == len(chatReq.Messages)-1 {
+		if tc.Mode == "none" {
+			plan.tools = nil
+		}
 		convDebug(plan.debug, map[string]any{"event": "lookup", "profile": config.ModeACPFat, "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if _, _, err := plan.ensureFullFor(preferSplit()); err != nil {
 			return nil, err
@@ -226,8 +235,9 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		var attachments []media.PromptBlock
 		following := chatReq.Messages[last+1:]
 		hasTools := len(chatReq.Tools) > 0
+		allowToolsFollow := hasTools && tc.Mode != "none"
 		toolFormat := config.EffectiveToolCallFormat(cfg)
-		text, err := openai.BuildFollowUpPrompt(following, hasTools, cfg.Workdir, &attachments, toolFormat)
+		text, err := openai.BuildFollowUpPromptWithChoice(following, hasTools, cfg.Workdir, &attachments, toolFormat, tc)
 		promptBytes := len(text)
 		stagedBytes := 0
 		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
@@ -236,7 +246,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 			if path, err = stagePrompt(req.HostCallbackID, cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
 				stagedBytes = len(staged)
-				text = FollowUpHandoffPrompt(path, len(staged), hasTools, toolFormat)
+				text = FollowUpHandoffPrompt(path, len(staged), allowToolsFollow, toolFormat)
 			} else {
 				media.ReleaseRefs(media.PathsFromBlocks(attachments))
 			}
@@ -256,6 +266,9 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 			SaveSession(key, resumeID)
 		}
 		return nil, err
+	}
+	if tc.Mode == "none" {
+		plan.tools = nil
 	}
 	if _, _, err := plan.ensureFullFor(preferSplit()); err != nil {
 		return nil, err

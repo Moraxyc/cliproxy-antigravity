@@ -374,6 +374,7 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (ag
 	var chatReq struct {
 		Model           string            `json:"model"`
 		Tools           []json.RawMessage `json:"tools,omitempty"`
+		ToolChoice      any               `json:"tool_choice,omitempty"`
 		ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 		agytypes.ConversationFields
 	}
@@ -448,10 +449,16 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (ag
 		effort = ""
 	}
 
+	hasTools := len(chatReq.Tools) > 0
+	if hasTools {
+		if tcStr, ok := chatReq.ToolChoice.(string); ok && strings.EqualFold(strings.TrimSpace(tcStr), "none") {
+			hasTools = false
+		}
+	}
 	return agytypes.Options{
 		ConversationID:  agytypes.RequestConversationID(chatReq.ConversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
-		HasTools:        len(chatReq.Tools) > 0,
+		HasTools:        hasTools,
 	}, requestedModel
 }
 

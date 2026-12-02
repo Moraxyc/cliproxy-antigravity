@@ -78,7 +78,15 @@ func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir strin
 		return content, nil
 	}
 
-	hasTools := len(req.Tools) > 0
+	tc, err := ParseToolChoice(req.ToolChoice, req.Tools)
+	if err != nil {
+		return "", err
+	}
+	tools := req.Tools
+	if tc.Mode == "none" {
+		tools = nil
+	}
+	hasTools := len(tools) > 0
 	var b strings.Builder
 	if convID == "" {
 		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
@@ -88,8 +96,8 @@ func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir strin
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
-	if len(req.Tools) > 0 {
-		WriteToolInstruction(&b, req.Tools, toolFormat)
+	if len(tools) > 0 {
+		WriteToolInstruction(&b, tools, toolFormat)
 	}
 
 	for i, msg := range messages {
@@ -126,6 +134,10 @@ func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir strin
 			b.WriteString(CompactJSON(string(msg.ToolCalls)))
 			b.WriteByte('\n')
 		}
+	}
+	if directive := ToolChoiceInstruction(tc, hasTools); directive != "" {
+		b.WriteByte('\n')
+		b.WriteString(directive)
 	}
 
 	return b.String(), nil
@@ -172,13 +184,21 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		splitIdx = 0
 	}
 
-	hasTools := len(req.Tools) > 0
+	tc, err := ParseToolChoice(req.ToolChoice, req.Tools)
+	if err != nil {
+		return "", "", err
+	}
+	tools := req.Tools
+	if tc.Mode == "none" {
+		tools = nil
+	}
+	hasTools := len(tools) > 0
 	var sysB strings.Builder
 	sysB.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
 	sysB.WriteString(HybridReadPolicy(hasTools))
 	if hasTools {
-		WriteToolInstruction(&sysB, req.Tools, toolFormat)
+		WriteToolInstruction(&sysB, tools, toolFormat)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := MessageContent(msg.Content, workdir, nil)
@@ -196,12 +216,16 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 	}
 
 	remaining := req.Messages[splitIdx:]
+	directive := ToolChoiceInstruction(tc, hasTools)
 	if len(remaining) == 1 && CanonRole(remaining[0].Role) == "user" && remaining[0].ToolCallID == "" && (len(remaining[0].ToolCalls) == 0 || string(remaining[0].ToolCalls) == "null" || string(remaining[0].ToolCalls) == "[]") {
 		content, err := MessageContent(remaining[0].Content, workdir, attachments)
 		if err != nil {
 			return "", "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", splitIdx+1, err), http.StatusBadRequest)
 		}
 		if !StartsWithSlash(content) {
+			if directive != "" {
+				content = strings.TrimRight(content, "\n") + "\n\n" + directive
+			}
 			return strings.TrimRight(sysB.String(), "\n"), content, nil
 		}
 		var wrapped strings.Builder
@@ -209,6 +233,10 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		wrapped.WriteString(content)
 		if !strings.HasSuffix(content, "\n") {
 			wrapped.WriteByte('\n')
+		}
+		if directive != "" {
+			wrapped.WriteByte('\n')
+			wrapped.WriteString(directive)
 		}
 		return strings.TrimRight(sysB.String(), "\n"), wrapped.String(), nil
 	}
@@ -248,11 +276,21 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 			userB.WriteByte('\n')
 		}
 	}
+	if directive != "" {
+		userB.WriteByte('\n')
+		userB.WriteString(directive)
+	}
 	return strings.TrimRight(sysB.String(), "\n"), userB.String(), nil
 }
 
 func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
-	if !hasTools && len(messages) == 1 && CanonRole(messages[0].Role) == "user" {
+	return BuildFollowUpPromptWithChoice(messages, hasTools, workdir, attachments, toolFormat, ToolChoiceDirective{})
+}
+
+func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, toolFormat string, tc ToolChoiceDirective) (string, error) {
+	directive := ToolChoiceInstruction(tc, hasTools)
+	allowToolsThisTurn := hasTools && tc.Mode != "none"
+	if !hasTools && directive == "" && len(messages) == 1 && CanonRole(messages[0].Role) == "user" {
 		content, err := MessageContent(messages[0].Content, workdir, attachments)
 		if err != nil {
 			return "", err
@@ -280,12 +318,18 @@ func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, atta
 			b.WriteString(strings.TrimRight(content, "\n") + "\n")
 		}
 	}
-	if hasTools {
+	if allowToolsThisTurn {
 		if toolFormat == config.ToolCallFormatJSON {
 			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block (no preamble, status line, or outer wrapper fence) as instructed earlier.]\n")
 		} else {
 			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with <tool_call name=\"...\"><arg name=\"...\">...</arg></tool_call> blocks (no markdown fence, preamble, or status line) as instructed earlier.]\n")
 		}
+	}
+	if directive != "" {
+		if !allowToolsThisTurn {
+			b.WriteByte('\n')
+		}
+		b.WriteString(directive)
 	}
 	return b.String(), nil
 }

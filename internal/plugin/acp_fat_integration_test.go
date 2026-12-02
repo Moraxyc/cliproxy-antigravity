@@ -968,3 +968,120 @@ done
 		t.Fatalf("expected staged empty response diagnostic, got %v", err)
 	}
 }
+
+func TestACPFatToolChoiceModesAndSessionReuse(t *testing.T) {
+	cfg, newLog, promptLog, _ := setupFakeACPPhase2(t)
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n'
+    exit 0
+  fi
+  exit 1
+fi
+session_n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    session/new)
+      session_n=$((session_n + 1))
+      printf '%s\n' "$line" >> "$ACP_NEW_LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-tc-%s","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh"}]}}}\n' "$id" "$session_n"
+      ;;
+    session/set_model|session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<tool_call name=\\"alpha\\"><arg name=\\"x\\">1</arg></tool_call>"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":4}}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "tc@example.com")
+	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
+	tools := []any{
+		map[string]any{"type": "function", "function": map[string]any{"name": "alpha", "parameters": map[string]any{"type": "object"}}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "beta", "parameters": map[string]any{"type": "object"}}},
+	}
+
+	// Turn 1: tool_choice=required injects directive in prompt and extracts alpha tool_call.
+	p1, _ := json.Marshal(map[string]any{
+		"model":       "agy/gemini-4-hydrogen:xhigh",
+		"tools":       tools,
+		"tool_choice": "required",
+		"messages":    []any{map[string]any{"role": "user", "content": "start"}},
+	})
+	resp1, err := ExecuteNonStream(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Payload: p1})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	var body1 map[string]any
+	_ = json.Unmarshal(resp1.Payload, &body1)
+	choice1 := body1["choices"].([]any)[0].(map[string]any)
+	if choice1["finish_reason"] != "tool_calls" {
+		t.Fatalf("turn 1 finish_reason = %v, want tool_calls", choice1["finish_reason"])
+	}
+	tc1 := choice1["message"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	callID, _ := tc1["id"].(string)
+	callArgs, _ := tc1["function"].(map[string]any)["arguments"].(string)
+	if !strings.Contains(lastPromptLine(t, promptLog), "Tool choice for this turn: required") {
+		t.Fatalf("turn 1 prompt missing required directive")
+	}
+	newRaw1, _ := os.ReadFile(newLog)
+	newCount1 := len(strings.Split(strings.TrimSpace(string(newRaw1)), "\n"))
+
+	// Turn 2: tool_choice=none reuses the warm session, forbids tools in follow-up, and ignores tool_call output.
+	p2, _ := json.Marshal(map[string]any{
+		"model":       "agy/gemini-4-hydrogen:xhigh",
+		"tools":       tools,
+		"tool_choice": "none",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "start"},
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": callID, "type": "function", "function": map[string]any{"name": "alpha", "arguments": callArgs}}}},
+			map[string]any{"role": "tool", "tool_call_id": callID, "content": "done"},
+		},
+	})
+	resp2, err := ExecuteNonStream(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Payload: p2})
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if resp2.Headers.Get(agytypes.ACPSessionHeader) != "reuse" {
+		t.Fatalf("expected session reuse across tool_choice change, got %q", resp2.Headers.Get(agytypes.ACPSessionHeader))
+	}
+	var body2 map[string]any
+	_ = json.Unmarshal(resp2.Payload, &body2)
+	choice2 := body2["choices"].([]any)[0].(map[string]any)
+	if choice2["finish_reason"] != "stop" {
+		t.Fatalf("turn 2 with tool_choice=none finish_reason = %v, want stop", choice2["finish_reason"])
+	}
+	if !strings.Contains(lastPromptLine(t, promptLog), "Tool choice for this turn: none") {
+		t.Fatalf("turn 2 prompt missing none directive")
+	}
+	newRaw2, _ := os.ReadFile(newLog)
+	if lines := strings.Split(strings.TrimSpace(string(newRaw2)), "\n"); len(lines) != newCount1 {
+		t.Fatalf("expected session/new count to stay %d across reuse, got %d", newCount1, len(lines))
+	}
+
+	// Invalid tool_choice returns 400.
+	pBad, _ := json.Marshal(map[string]any{
+		"model":       "agy/gemini-4-hydrogen:xhigh",
+		"tools":       tools,
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "missing"}},
+		"messages":    []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	_, err = ExecuteNonStream(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:xhigh", AuthMetadata: authMeta, Payload: pBad})
+	if pe := pluginabi.AsError(err); pe.HTTPStatus != 400 {
+		t.Fatalf("expected HTTP 400 for unknown tool_choice function, got %#v", pe)
+	}
+}

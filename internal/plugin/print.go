@@ -366,8 +366,9 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		fullResponse = filter.Text()
 	}
 
-	declared := openai.DeclaredToolNames(req.Payload)
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, opts.HasTools, declared, openai.DeclaredToolSchemas(req.Payload), config.EffectiveToolCallFormat(cfg))
+	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)
+	allowTools = allowTools && opts.HasTools
+	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, allowTools, declared, schemas, config.EffectiveToolCallFormat(cfg))
 	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.

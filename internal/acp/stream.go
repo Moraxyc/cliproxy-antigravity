@@ -103,14 +103,14 @@ func runACPStream(
 		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, acpErr))
 		return
 	}
-	declared := openai.DeclaredToolNames(req.Payload)
-	schemas := openai.DeclaredToolSchemas(req.Payload)
+	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)
+	allowTools = allowTools && opts.HasTools
 	if toolFormat != config.ToolCallFormatTag {
 		schemas = nil
 	}
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, opts.HasTools, declared, schemas, toolFormat)
+	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, allowTools, declared, schemas, toolFormat)
 	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
-	isToolCall = isToolCall && opts.HasTools
+	isToolCall = isToolCall && allowTools
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		closeConvSession(conv)
 		if stagedBytes != nil {
