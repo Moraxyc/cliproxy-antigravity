@@ -43,6 +43,13 @@ func ResolveExecutionOptionsForRequest(req pluginabi.ExecutorRequest, cfg config
 	return ResolveExecutionOptionsForRequestContext(context.Background(), req, cfg)
 }
 
+func acpDiscovererFor(cfg config.Config) agy.CatalogDiscoverFunc {
+	if cfg.IsACP() {
+		return acp.DiscoverModelsContext
+	}
+	return nil
+}
+
 func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config) (agytypes.Options, bool) {
 	opts, requestedModel := agy.ParseExecutionOptions(req, cfg)
 	isACP := acp.UseACP(cfg, opts)
@@ -50,7 +57,7 @@ func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi
 	if !isACP {
 		modelCfg.Mode = config.ModePrint
 	}
-	opts.NativeModel = agy.ResolveNativeModelWithContext(ctx, requestedModel, modelCfg, true)
+	opts.NativeModel = agy.ResolveNativeModelWithDiscovererContext(ctx, requestedModel, modelCfg, true, acpDiscovererFor(modelCfg))
 	return opts, isACP
 }
 
@@ -101,7 +108,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		}
 		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 		defer stopWatch()
-		models, _, ok := agy.LoadCatalogContext(watchCtx, cfg)
+		models, _, ok := agy.LoadCatalogWithDiscovererContext(watchCtx, cfg, acpDiscovererFor(cfg))
 		if !ok {
 			if watchCtx.Err() != nil {
 				return nil, agy.ClassifyError(watchCtx.Err(), "")

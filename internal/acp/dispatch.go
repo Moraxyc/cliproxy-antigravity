@@ -13,10 +13,6 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
-func init() {
-	agy.SetACPDiscovererContext(DiscoverModelsContext)
-}
-
 const acpDiscoverTimeout = 20 * time.Second
 
 // UseACP reports whether a request runs on the resident agy. Requests carrying a

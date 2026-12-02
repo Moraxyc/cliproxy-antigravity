@@ -19,25 +19,8 @@ const CatalogTTL = time.Minute
 
 var CatalogRetryAfter = 10 * time.Second
 
-type ACPDiscoverContextFunc func(ctx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error)
-
-var (
-	acpDiscoverMu        sync.RWMutex
-	acpDiscoverContextFn ACPDiscoverContextFunc
-)
-
-// SetACPDiscovererContext wires context-aware ACP-mode model discovery without introducing a package cycle.
-func SetACPDiscovererContext(fn ACPDiscoverContextFunc) {
-	acpDiscoverMu.Lock()
-	acpDiscoverContextFn = fn
-	acpDiscoverMu.Unlock()
-}
-
-func currentACPDiscoverer() ACPDiscoverContextFunc {
-	acpDiscoverMu.RLock()
-	defer acpDiscoverMu.RUnlock()
-	return acpDiscoverContextFn
-}
+// CatalogDiscoverFunc optionally supplies mode-specific model discovery before falling back to `agy models`.
+type CatalogDiscoverFunc func(ctx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error)
 
 type catalogEntry struct {
 	home       string
@@ -151,6 +134,10 @@ func LoadCatalog(cfg config.Config) (models []pluginabi.ModelInfo, nativeByID ma
 }
 
 func LoadCatalogContext(ctx context.Context, cfg config.Config) (models []pluginabi.ModelInfo, nativeByID map[string]string, ok bool) {
+	return LoadCatalogWithDiscovererContext(ctx, cfg, nil)
+}
+
+func LoadCatalogWithDiscovererContext(ctx context.Context, cfg config.Config, discoverer CatalogDiscoverFunc) (models []pluginabi.ModelInfo, nativeByID map[string]string, ok bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -200,7 +187,7 @@ func LoadCatalogContext(ctx context.Context, cfg config.Config) (models []plugin
 		entry.loading = loading
 		modelCatalog.Unlock()
 
-		models, nativeByID, ok = DiscoverCatalogContext(ctx, cfg)
+		models, nativeByID, ok = DiscoverCatalogWithDiscovererContext(ctx, cfg, discoverer)
 
 		modelCatalog.Lock()
 		entry.loading = nil
@@ -237,19 +224,21 @@ func LoadCatalogContext(ctx context.Context, cfg config.Config) (models []plugin
 }
 
 func DiscoverCatalogContext(parentCtx context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, bool) {
+	return DiscoverCatalogWithDiscovererContext(parentCtx, cfg, nil)
+}
+
+func DiscoverCatalogWithDiscovererContext(parentCtx context.Context, cfg config.Config, discoverer CatalogDiscoverFunc) ([]pluginabi.ModelInfo, map[string]string, bool) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	models, nativeByID := BuiltinCatalog()
 	discoveryComplete := false
 
-	if cfg.IsACP() {
-		if discoverACP := currentACPDiscoverer(); discoverACP != nil {
-			if discovered, mapping, err := discoverACP(parentCtx, cfg); err == nil {
-				models = append(models, discovered...)
-				MergeDiscoveredNativeMap(nativeByID, mapping)
-				discoveryComplete = true
-			}
+	if discoverer != nil {
+		if discovered, mapping, err := discoverer(parentCtx, cfg); err == nil {
+			models = append(models, discovered...)
+			MergeDiscoveredNativeMap(nativeByID, mapping)
+			discoveryComplete = true
 		}
 	}
 
@@ -318,6 +307,10 @@ func ResolveNativeModel(model string, cfg config.Config) string {
 }
 
 func ResolveNativeModelWithContext(ctx context.Context, model string, cfg config.Config, discover bool) string {
+	return ResolveNativeModelWithDiscovererContext(ctx, model, cfg, discover, nil)
+}
+
+func ResolveNativeModelWithDiscovererContext(ctx context.Context, model string, cfg config.Config, discover bool, discoverer CatalogDiscoverFunc) string {
 	cleanModel := strings.TrimSpace(model)
 	cleanModel = strings.TrimPrefix(cleanModel, "antigravity/")
 	cleanModel = strings.TrimPrefix(cleanModel, "agy/")
@@ -328,7 +321,7 @@ func ResolveNativeModelWithContext(ctx context.Context, model string, cfg config
 
 	var nativeByID map[string]string
 	if discover {
-		_, nativeByID, _ = LoadCatalogContext(ctx, cfg)
+		_, nativeByID, _ = LoadCatalogWithDiscovererContext(ctx, cfg, discoverer)
 	} else {
 		nativeByID = CachedNativeMapping(cfg)
 	}
