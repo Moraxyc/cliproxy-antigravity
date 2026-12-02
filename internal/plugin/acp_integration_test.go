@@ -522,7 +522,6 @@ done
 
 	triggerCancel := make(chan struct{})
 	var cancelOnce sync.Once
-	pluginabi.SetNegotiatedSchemaVersion(11)
 	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, _ any) (json.RawMessage, error) {
 		if method == pluginabi.MethodHostContextWait {
 			<-triggerCancel
@@ -542,7 +541,6 @@ done
 	t.Cleanup(func() {
 		cancelOnce.Do(func() { close(triggerCancel) })
 		pluginabi.RegisterHostCaller(nil)
-		pluginabi.SetNegotiatedSchemaVersion(0)
 		openai.StreamEmitChunk = prevEmit
 		openai.StreamClose = prevClose
 	})

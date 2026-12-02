@@ -5,21 +5,11 @@ import (
 	"encoding/json"
 	"log"
 	"strings"
-	"sync/atomic"
 )
 
-const schemaVersionContextWait = 11
-
-var negotiatedSchemaVersion atomic.Uint32
-
-// SetNegotiatedSchemaVersion records the schema version agreed upon during plugin registration.
-func SetNegotiatedSchemaVersion(version uint32) {
-	negotiatedSchemaVersion.Store(version)
-}
-
-// NegotiatedSchemaVersion returns the last negotiated schema version, or 0 if unset.
-func NegotiatedSchemaVersion() uint32 {
-	return negotiatedSchemaVersion.Load()
+// HasHostCaller reports whether the C-ABI host callback bridge is registered.
+func HasHostCaller() bool {
+	return currentHostCaller() != nil
 }
 
 // ContextErr returns the cancellation cause when available (preserving
@@ -34,18 +24,10 @@ func ContextErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func supportsHostContextWait() bool {
-	if currentHostCaller() == nil {
-		return false
-	}
-	v := negotiatedSchemaVersion.Load()
-	return v == 0 || v >= schemaVersionContextWait
-}
-
 // HostContextDone queries the host once to see whether callbackID has been canceled or closed.
 func HostContextDone(callbackID string) (HostContextDoneResponse, bool, error) {
 	callbackID = strings.TrimSpace(callbackID)
-	if callbackID == "" || !supportsHostContextWait() {
+	if callbackID == "" || !HasHostCaller() {
 		return HostContextDoneResponse{}, false, nil
 	}
 	raw, err := CallHost(MethodHostContextDone, HostContextDoneRequest{HostCallbackID: callbackID})
@@ -61,13 +43,13 @@ func HostContextDone(callbackID string) (HostContextDoneResponse, bool, error) {
 
 // WatchHostContext returns a child context that cancels when the host reports
 // callbackID done via host.context.wait. It degrades to a no-op when no callback
-// ID, host caller, or schema v11+ support is available.
+// ID or host caller is available.
 func WatchHostContext(parent context.Context, callbackID string) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
 	}
 	callbackID = strings.TrimSpace(callbackID)
-	if callbackID == "" || !supportsHostContextWait() {
+	if callbackID == "" || !HasHostCaller() {
 		return parent, func() {}
 	}
 	ctx, cancel := context.WithCancelCause(parent)
@@ -101,7 +83,7 @@ func WatchHostContext(parent context.Context, callbackID string) (context.Contex
 // available, and falls back to standard library log.Printf otherwise.
 func HostLog(callbackID, level, message string, fields map[string]any) {
 	callbackID = strings.TrimSpace(callbackID)
-	if callbackID != "" && currentHostCaller() != nil {
+	if callbackID != "" && HasHostCaller() {
 		_, err := CallHost(MethodHostLog, HostLogRequest{
 			HostCallbackID: callbackID,
 			Level:          level,
@@ -113,4 +95,57 @@ func HostLog(callbackID, level, message string, fields map[string]any) {
 		}
 	}
 	log.Printf("cliproxy-antigravity: %s", message)
+}
+
+// HostAuthList returns all credential entries known to the host auth manager.
+func HostAuthList() ([]HostAuthFileEntry, error) {
+	raw, err := CallHost(MethodHostAuthList, struct{}{})
+	if err != nil {
+		return nil, err
+	}
+	var resp HostAuthListResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Files, nil
+}
+
+// HostAuthGet returns the physical credential JSON for authIndex.
+func HostAuthGet(authIndex string) (HostAuthGetResponse, error) {
+	raw, err := CallHost(MethodHostAuthGet, HostAuthGetRequest{AuthIndex: authIndex})
+	if err != nil {
+		return HostAuthGetResponse{}, err
+	}
+	var resp HostAuthGetResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return HostAuthGetResponse{}, err
+	}
+	return resp, nil
+}
+
+// HostAuthGetRuntime returns the live runtime credential entry for authIndex.
+func HostAuthGetRuntime(authIndex string) (HostAuthFileEntry, error) {
+	raw, err := CallHost(MethodHostAuthGetRuntime, HostAuthGetRequest{AuthIndex: authIndex})
+	if err != nil {
+		return HostAuthFileEntry{}, err
+	}
+	var resp HostAuthGetRuntimeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return HostAuthFileEntry{}, err
+	}
+	return resp.Auth, nil
+}
+
+// HostAuthSave asks the host to persist credential JSON to its auth directory and
+// register/update the record in the host auth manager.
+func HostAuthSave(name string, rawJSON json.RawMessage) (HostAuthSaveResponse, error) {
+	raw, err := CallHost(MethodHostAuthSave, HostAuthSaveRequest{Name: name, JSON: rawJSON})
+	if err != nil {
+		return HostAuthSaveResponse{}, err
+	}
+	var resp HostAuthSaveResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return HostAuthSaveResponse{}, err
+	}
+	return resp, nil
 }

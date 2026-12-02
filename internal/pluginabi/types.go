@@ -36,6 +36,11 @@ const (
 	MethodHostStreamEmit        = "host.stream.emit"
 	MethodHostStreamClose       = "host.stream.close"
 	MethodHostLog               = "host.log"
+	MethodHostAuthList          = "host.auth.list"
+	MethodHostAuthGet           = "host.auth.get"
+	MethodHostAuthGetRuntime    = "host.auth.get_runtime"
+	MethodHostAuthSave          = "host.auth.save"
+	MethodHostAuthModels        = "host.auth.models"
 	MethodHostContextDone       = "host.context.done"
 	MethodHostContextWait       = "host.context.wait"
 	MethodPluginQuiesce         = "plugin.quiesce"
@@ -344,6 +349,74 @@ type HostLogRequest struct {
 	Level          string         `json:"level,omitempty"`
 	Message        string         `json:"message,omitempty"`
 	Fields         map[string]any `json:"fields,omitempty"`
+}
+
+type HostRecentRequestEntry struct {
+	Time    time.Time `json:"time,omitempty"`
+	Success int64     `json:"success,omitempty"`
+	Failed  int64     `json:"failed,omitempty"`
+}
+
+type HostAuthFileEntry struct {
+	ID             string                   `json:"id,omitempty"`
+	AuthIndex      string                   `json:"auth_index,omitempty"`
+	Name           string                   `json:"name"`
+	Type           string                   `json:"type,omitempty"`
+	Provider       string                   `json:"provider,omitempty"`
+	Label          string                   `json:"label,omitempty"`
+	Status         string                   `json:"status,omitempty"`
+	StatusMessage  string                   `json:"status_message,omitempty"`
+	Disabled       bool                     `json:"disabled,omitempty"`
+	Unavailable    bool                     `json:"unavailable,omitempty"`
+	RuntimeOnly    bool                     `json:"runtime_only,omitempty"`
+	Source         string                   `json:"source,omitempty"`
+	Path           string                   `json:"path,omitempty"`
+	Size           int64                    `json:"size,omitempty"`
+	ModTime        time.Time                `json:"modtime,omitempty"`
+	UpdatedAt      time.Time                `json:"updated_at,omitempty"`
+	CreatedAt      time.Time                `json:"created_at,omitempty"`
+	LastRefresh    time.Time                `json:"last_refresh,omitempty"`
+	NextRetryAfter time.Time                `json:"next_retry_after,omitempty"`
+	Email          string                   `json:"email,omitempty"`
+	ProjectID      string                   `json:"project_id,omitempty"`
+	AccountType    string                   `json:"account_type,omitempty"`
+	Account        string                   `json:"account,omitempty"`
+	Priority       int                      `json:"priority,omitempty"`
+	Note           string                   `json:"note,omitempty"`
+	BaseURL        string                   `json:"base_url,omitempty"`
+	Websockets     bool                     `json:"websockets,omitempty"`
+	Success        int64                    `json:"success,omitempty"`
+	Failed         int64                    `json:"failed,omitempty"`
+	RecentRequests []HostRecentRequestEntry `json:"recent_requests,omitempty"`
+}
+
+type HostAuthListResponse struct {
+	Files []HostAuthFileEntry `json:"files"`
+}
+
+type HostAuthGetRequest struct {
+	AuthIndex string `json:"auth_index"`
+}
+
+type HostAuthGetResponse struct {
+	AuthIndex string          `json:"auth_index"`
+	Name      string          `json:"name,omitempty"`
+	Path      string          `json:"path,omitempty"`
+	JSON      json.RawMessage `json:"json"`
+}
+
+type HostAuthGetRuntimeResponse struct {
+	Auth HostAuthFileEntry `json:"auth"`
+}
+
+type HostAuthSaveRequest struct {
+	Name string          `json:"name"`
+	JSON json.RawMessage `json:"json"`
+}
+
+type HostAuthSaveResponse struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
 }
 
 type SchedulerRequest struct {

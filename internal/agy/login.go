@@ -402,10 +402,8 @@ func newAccountAuth(s *loginSession, authDir string) pluginabi.AuthData {
 		email = s.name
 	}
 	fileName := "antigravity-" + SanitizeEmailForFilename(email) + ".json"
-	if authDir != "" {
-		if _, err := os.Stat(filepath.Join(authDir, fileName)); err == nil {
-			fileName = "antigravity-" + SanitizeEmailForFilename(email) + "-" + s.name + ".json"
-		}
+	if authFileNameExists(authDir, fileName) {
+		fileName = "antigravity-" + SanitizeEmailForFilename(email) + "-" + s.name + ".json"
 	}
 	meta := map[string]any{"type": config.ProviderID, "email": email, "label": email, "home": s.home, "disabled": false}
 	_ = MarkAuthFileIssued(s.home)

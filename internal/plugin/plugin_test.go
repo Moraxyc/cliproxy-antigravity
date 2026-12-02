@@ -407,37 +407,24 @@ func TestRegistrationAdvertisesAuthProvider(t *testing.T) {
 	}
 }
 
-func TestRegistrationNegotiatesSchemaVersionAndOmitBodyAfter(t *testing.T) {
-	cases := []struct {
-		hostSchema uint32
-		wantSchema uint32
-		wantOmit   bool
-	}{
-		{hostSchema: 0, wantSchema: config.LegacySchemaVersion, wantOmit: false},
-		{hostSchema: 6, wantSchema: 6, wantOmit: false},
-		{hostSchema: 7, wantSchema: 7, wantOmit: true},
-		{hostSchema: config.SchemaVersion, wantSchema: config.SchemaVersion, wantOmit: true},
-		{hostSchema: 99, wantSchema: config.SchemaVersion, wantOmit: true},
+func TestRegistrationSchemaV11AndOmitBodyAfter(t *testing.T) {
+	regReq, _ := json.Marshal(pluginabi.LifecycleRequest{ConfigYAML: []byte("enabled: true\n"), SchemaVersion: config.SchemaVersion})
+	raw, err := HandleMethod(pluginabi.MethodPluginRegister, regReq)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		regReq, _ := json.Marshal(pluginabi.LifecycleRequest{ConfigYAML: []byte("enabled: true\n"), SchemaVersion: tc.hostSchema})
-		raw, err := HandleMethod(pluginabi.MethodPluginRegister, regReq)
-		if err != nil {
-			t.Fatalf("hostSchema=%d: %v", tc.hostSchema, err)
-		}
-		var env struct {
-			OK     bool                   `json:"ok"`
-			Result pluginabi.Registration `json:"result"`
-		}
-		if err := json.Unmarshal(raw, &env); err != nil {
-			t.Fatalf("hostSchema=%d decode: %v", tc.hostSchema, err)
-		}
-		if env.Result.SchemaVersion != tc.wantSchema {
-			t.Fatalf("hostSchema=%d schema_version = %d, want %d", tc.hostSchema, env.Result.SchemaVersion, tc.wantSchema)
-		}
-		if env.Result.Capabilities.RequestInterceptorOmitBodyAfter != tc.wantOmit {
-			t.Fatalf("hostSchema=%d RequestInterceptorOmitBodyAfter = %v, want %v", tc.hostSchema, env.Result.Capabilities.RequestInterceptorOmitBodyAfter, tc.wantOmit)
-		}
+	var env struct {
+		OK     bool                   `json:"ok"`
+		Result pluginabi.Registration `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Result.SchemaVersion != config.SchemaVersion {
+		t.Fatalf("schema_version = %d, want %d", env.Result.SchemaVersion, config.SchemaVersion)
+	}
+	if !env.Result.Capabilities.RequestInterceptorOmitBodyAfter {
+		t.Fatal("expected RequestInterceptorOmitBodyAfter=true")
 	}
 }
 
@@ -451,25 +438,39 @@ func accountsFromRoute(t *testing.T) []agy.AccountReport {
 	return report.Accounts
 }
 
-func TestAccountsRouteUsesHostAuthDir(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	agy.SetAuthDir("")
-	t.Cleanup(func() { agy.SetAuthDir("") })
+func TestAccountsRouteUsesHostAuthAndAuthDir(t *testing.T) {
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "host@example.com")
+	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(pluginabi.HostAuthListResponse{Files: []pluginabi.HostAuthFileEntry{{
+				AuthIndex:     "idx-host",
+				Name:          "antigravity-host.json",
+				Provider:      "agy",
+				Email:         "host@example.com",
+				Status:        "cooldown",
+				StatusMessage: "rate limited",
+				Unavailable:   true,
+			}}})
+		case pluginabi.MethodHostAuthGet:
+			raw, _ := json.Marshal(map[string]any{"type": "agy", "email": "host@example.com", "home": acctHome})
+			return json.Marshal(pluginabi.HostAuthGetResponse{AuthIndex: "idx-host", Name: "antigravity-host.json", JSON: raw})
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}))
+	t.Cleanup(func() { pluginabi.RegisterHostCaller(nil) })
 	stubLimits(t, fixtureLimits(t), nil)
 
-	defaultDir := filepath.Join(home, ".cli-proxy-api")
-	_ = os.MkdirAll(defaultDir, 0o700)
-	_ = os.WriteFile(filepath.Join(defaultDir, "antigravity-a.json"), []byte(`{"type":"agy","email":"a@example.com"}`), 0o600)
-	reg, _ := json.Marshal(pluginabi.LifecycleRequest{ConfigYAML: []byte("enabled: true\n"), SchemaVersion: config.SchemaVersion})
-	if _, err := HandleMethod(pluginabi.MethodPluginRegister, reg); err != nil {
-		t.Fatal(err)
-	}
-	if got := accountsFromRoute(t); len(got) != 1 || got[0].Email != "a@example.com" {
-		t.Fatalf("after register, accounts = %#v", got)
+	got := accountsFromRoute(t)
+	if len(got) != 1 || got[0].Email != "host@example.com" || got[0].Status != "cooldown" || !got[0].Unavailable || !got[0].SignedIn {
+		t.Fatalf("host auth accounts = %#v", got)
 	}
 
+	pluginabi.RegisterHostCaller(nil)
+	agy.SetAuthDir("")
+	t.Cleanup(func() { agy.SetAuthDir("") })
 	hostDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(hostDir, "antigravity-b.json"), []byte(`{"type":"agy","email":"b@example.com"}`), 0o600)
 	parse, _ := json.Marshal(map[string]any{"FileName": "antigravity-b.json", "RawJSON": []byte(`{"type":"agy"}`), "Host": map[string]any{"AuthDir": hostDir}})

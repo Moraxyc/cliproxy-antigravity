@@ -432,7 +432,6 @@ func TestExecuteStreamCancelsSilentAgyOnHostContextWait(t *testing.T) {
 
 	prevEmit := openai.StreamEmitChunk
 	prevClose := openai.StreamClose
-	pluginabi.SetNegotiatedSchemaVersion(11)
 	triggerCancel := make(chan struct{})
 	var cancelOnce sync.Once
 	var logged []pluginabi.HostLogRequest
@@ -456,7 +455,6 @@ func TestExecuteStreamCancelsSilentAgyOnHostContextWait(t *testing.T) {
 	t.Cleanup(func() {
 		cancelOnce.Do(func() { close(triggerCancel) })
 		pluginabi.RegisterHostCaller(nil)
-		pluginabi.SetNegotiatedSchemaVersion(0)
 		openai.StreamEmitChunk = prevEmit
 		openai.StreamClose = prevClose
 	})

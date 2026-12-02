@@ -72,15 +72,8 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			return nil, pluginabi.NewError("invalid_config", err.Error(), http.StatusBadRequest)
 		}
 		SetConfig(cfg)
-		// The host only sends the plugin's own config section, so this is a best guess until a
-		// request carrying the host's auth-dir arrives (see agy.RememberAuthDir).
-		if agy.CurrentAuthDir() == "" {
-			agy.SetAuthDir(agy.ResolveAuthDir(req.ConfigYAML))
-		}
-		agy.EnsureAuthFile(req.ConfigYAML, cfg)
-		reg := PluginRegistrationForSchema(req.SchemaVersion)
-		pluginabi.SetNegotiatedSchemaVersion(reg.SchemaVersion)
-		return pluginabi.OKEnvelope(reg)
+		agy.EnsureAuthFiles(cfg)
+		return pluginabi.OKEnvelope(PluginRegistration())
 
 	case pluginabi.MethodModelRegister:
 		return pluginabi.OKEnvelope(pluginabi.ModelRegistrationResponse{
@@ -379,27 +372,10 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
-// NegotiateSchemaVersion caps the plugin schema version to the host's supported
-// ceiling so newer plugin builds remain compatible with older CLIProxyAPI hosts.
-func NegotiateSchemaVersion(hostSchemaVersion uint32) uint32 {
-	if hostSchemaVersion == 0 {
-		return config.LegacySchemaVersion
-	}
-	if hostSchemaVersion < config.SchemaVersion {
-		return hostSchemaVersion
-	}
-	return config.SchemaVersion
-}
-
 func PluginRegistration() pluginabi.Registration {
-	return PluginRegistrationForSchema(config.SchemaVersion)
-}
-
-func PluginRegistrationForSchema(hostSchemaVersion uint32) pluginabi.Registration {
-	schemaVersion := NegotiateSchemaVersion(hostSchemaVersion)
 	defaults := config.Default()
 	return pluginabi.Registration{
-		SchemaVersion: schemaVersion,
+		SchemaVersion: config.SchemaVersion,
 		Metadata: pluginabi.Metadata{
 			Name:             "CLIProxy Antigravity",
 			Version:          config.Version,
@@ -427,7 +403,7 @@ func PluginRegistrationForSchema(hostSchemaVersion uint32) pluginabi.Registratio
 			Scheduler:                       true,
 			SchedulerAcrossPriorities:       true,
 			RequestInterceptor:              true,
-			RequestInterceptorOmitBodyAfter: schemaVersion >= config.SchemaVersionRequestInterceptorOmitBody,
+			RequestInterceptorOmitBodyAfter: true,
 			ModelRegistrar:                  true,
 			ModelProvider:                   true,
 			ModelRouter:                     false,

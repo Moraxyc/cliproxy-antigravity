@@ -43,7 +43,9 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 	switch path {
 	case LimitsManagementPath:
 	case agy.AccountsManagementPath:
-		resp := jsonManagementResponse(http.StatusOK, agy.ListAccounts(config.Current(), agy.CurrentAuthDir(), refresh))
+		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+		defer stopWatch()
+		resp := jsonManagementResponse(http.StatusOK, agy.ListAccountsContext(watchCtx, config.Current(), agy.CurrentAuthDir(), refresh))
 		resp.Headers.Set("Cache-Control", "no-store")
 		return resp
 	default:

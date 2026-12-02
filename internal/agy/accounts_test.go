@@ -97,7 +97,88 @@ func TestApplyAccountEnv(t *testing.T) {
 	}
 }
 
-func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
+type agyStubHostCaller func(method string, payload any) (json.RawMessage, error)
+
+func (f agyStubHostCaller) Call(method string, payload any) (json.RawMessage, error) {
+	return f(method, payload)
+}
+
+func TestEnsureAuthFilesUsesHostAuthSaveAndList(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	accountsDir := t.TempDir()
+	workHome := filepath.Join(accountsDir, "work")
+	personalHome := filepath.Join(accountsDir, "personal")
+	signInAccount(t, workHome, "work@example.com")
+	signInAccount(t, personalHome, "me@example.com")
+
+	saved := map[string]json.RawMessage{}
+	pluginabi.RegisterHostCaller(agyStubHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(pluginabi.HostAuthListResponse{Files: []pluginabi.HostAuthFileEntry{{
+				AuthIndex: "idx-work",
+				Name:      "antigravity-work@example.com.json",
+				Provider:  "agy",
+			}}})
+		case pluginabi.MethodHostAuthGet:
+			raw, _ := json.Marshal(map[string]any{"type": "agy", "home": workHome, "email": "work@example.com"})
+			return json.Marshal(pluginabi.HostAuthGetResponse{AuthIndex: "idx-work", JSON: raw})
+		case pluginabi.MethodHostAuthSave:
+			req := payload.(pluginabi.HostAuthSaveRequest)
+			saved[req.Name] = req.JSON
+			return json.Marshal(pluginabi.HostAuthSaveResponse{Name: req.Name, Path: "/host-auth/" + req.Name})
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}))
+	t.Cleanup(func() { pluginabi.RegisterHostCaller(nil) })
+
+	cfg := config.Default()
+	cfg.AccountsDir = accountsDir
+	EnsureAuthFiles(cfg)
+
+	if len(saved) != 1 || saved["antigravity-me@example.com.json"] == nil {
+		t.Fatalf("expected only missing personal account saved via host.auth.save, got %#v", saved)
+	}
+	if !AuthFileIssued(workHome) || !AuthFileIssued(personalHome) {
+		t.Fatal("expected issued markers for both host-known and saved accounts")
+	}
+}
+
+func TestEnabledAgyHomesUsesHostAuthList(t *testing.T) {
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	signInAccount(t, homeA, "a@example.com")
+	signInAccount(t, homeB, "b@example.com")
+	pluginabi.RegisterHostCaller(agyStubHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(pluginabi.HostAuthListResponse{Files: []pluginabi.HostAuthFileEntry{
+				{AuthIndex: "idx-a", Name: "a.json", Provider: "agy", Disabled: false},
+				{AuthIndex: "idx-b", Name: "b.json", Provider: "agy", Disabled: true},
+			}})
+		case pluginabi.MethodHostAuthGet:
+			req := payload.(pluginabi.HostAuthGetRequest)
+			h := homeA
+			if req.AuthIndex == "idx-b" {
+				h = homeB
+			}
+			raw, _ := json.Marshal(map[string]any{"type": "agy", "home": h})
+			return json.Marshal(pluginabi.HostAuthGetResponse{AuthIndex: req.AuthIndex, JSON: raw})
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}))
+	t.Cleanup(func() { pluginabi.RegisterHostCaller(nil) })
+
+	homes, ok := EnabledAgyHomes("")
+	if !ok || len(homes) != 1 || homes[0] != homeA {
+		t.Fatalf("EnabledAgyHomes = (%v, %v), want [%s]", homes, ok, homeA)
+	}
+}
+
+func TestEnsureAuthFilesInDirSyncsAccountsDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // default home is not signed in
 	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	authDir := t.TempDir()
@@ -108,8 +189,7 @@ func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.AccountsDir = accountsDir
-	configYAML := []byte("auth-dir: " + authDir + "\n")
-	EnsureAuthFile(configYAML, cfg)
+	EnsureAuthFilesInDir(authDir, cfg)
 
 	files := readAgyAuthFiles(t, authDir)
 	if len(files) != 2 {
@@ -121,7 +201,7 @@ func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	}
 
 	// A second sync must not duplicate accounts that already have an auth file.
-	EnsureAuthFile(configYAML, cfg)
+	EnsureAuthFilesInDir(authDir, cfg)
 	if got := len(readAgyAuthFiles(t, authDir)); got != 2 {
 		t.Fatalf("resync created duplicates: %d files", got)
 	}
@@ -130,7 +210,7 @@ func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	if err := os.Remove(filepath.Join(authDir, "antigravity-work@example.com.json")); err != nil {
 		t.Fatal(err)
 	}
-	EnsureAuthFile(configYAML, cfg)
+	EnsureAuthFilesInDir(authDir, cfg)
 	files = readAgyAuthFiles(t, authDir)
 	if len(files) != 1 || files["antigravity-work@example.com.json"] != nil {
 		t.Fatalf("deleted auth file was recreated: %v", files)
@@ -140,7 +220,7 @@ func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	}
 }
 
-func TestSyncAccountAuthFilesSkipsWhenMarkerCannotBeWritten(t *testing.T) {
+func TestEnsureAuthFilesSkipsWhenMarkerCannotBeWritten(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permissions")
 	}
@@ -157,14 +237,14 @@ func TestSyncAccountAuthFilesSkipsWhenMarkerCannotBeWritten(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.AccountsDir = accountsDir
-	EnsureAuthFile([]byte("auth-dir: "+authDir+"\n"), cfg)
+	EnsureAuthFilesInDir(authDir, cfg)
 
 	if files := readAgyAuthFiles(t, authDir); len(files) != 0 {
 		t.Fatalf("expected no auth file issued when marker cannot be written, got %v", files)
 	}
 }
 
-func TestEnsureAuthFileAccountsDirKeepsSignedInDefault(t *testing.T) {
+func TestEnsureAuthFilesInDirKeepsSignedInDefault(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -177,7 +257,7 @@ func TestEnsureAuthFileAccountsDirKeepsSignedInDefault(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.AccountsDir = accountsDir
-	EnsureAuthFile([]byte("auth-dir: "+authDir+"\n"), cfg)
+	EnsureAuthFilesInDir(authDir, cfg)
 
 	files := readAgyAuthFiles(t, authDir)
 	def := files["antigravity-default@example.com.json"]

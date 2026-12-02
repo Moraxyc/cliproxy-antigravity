@@ -20,12 +20,9 @@ func (s stubHostCaller) Call(method string, payload any) (json.RawMessage, error
 func installStubHostCaller(t *testing.T, fn func(method string, payload any) (json.RawMessage, error)) {
 	t.Helper()
 	prevCaller := currentHostCaller()
-	prevSchema := NegotiatedSchemaVersion()
 	RegisterHostCaller(stubHostCaller{fn: fn})
-	SetNegotiatedSchemaVersion(11)
 	t.Cleanup(func() {
 		RegisterHostCaller(prevCaller)
-		SetNegotiatedSchemaVersion(prevSchema)
 	})
 }
 
@@ -37,22 +34,16 @@ func TestWatchHostContextNoopWhenUnavailable(t *testing.T) {
 		t.Fatal("empty callbackID must return parent context unchanged")
 	}
 
-	called := false
-	installStubHostCaller(t, func(method string, _ any) (json.RawMessage, error) {
-		called = true
-		return json.RawMessage(`{}`), nil
-	})
-	SetNegotiatedSchemaVersion(6)
-	got6, stop6 := WatchHostContext(ctx, "cb-1")
-	defer stop6()
-	if got6 != ctx {
-		t.Fatal("schema < 11 must not start host.context.wait")
+	prevCaller := currentHostCaller()
+	RegisterHostCaller(nil)
+	defer RegisterHostCaller(prevCaller)
+	gotNoCaller, stopNoCaller := WatchHostContext(ctx, "cb-1")
+	defer stopNoCaller()
+	if gotNoCaller != ctx {
+		t.Fatal("missing host caller must return parent context unchanged")
 	}
 	if resp, ok, err := HostContextDone("cb-1"); ok || err != nil || resp.Done {
-		t.Fatalf("HostContextDone under schema 6 = (%#v, %v, %v)", resp, ok, err)
-	}
-	if called {
-		t.Fatal("host caller must not be invoked when schema < 11")
+		t.Fatalf("HostContextDone without caller = (%#v, %v, %v)", resp, ok, err)
 	}
 }
 
@@ -124,5 +115,42 @@ func TestHostContextDoneAndHostLog(t *testing.T) {
 	defer mu.Unlock()
 	if logged.HostCallbackID != "cb-log" || logged.Level != "warn" || logged.Message != "staged oversized" || logged.Fields["prompt_bytes"] != 42 {
 		t.Fatalf("unexpected HostLogRequest: %#v", logged)
+	}
+}
+
+func TestHostAuthCallbacks(t *testing.T) {
+	installStubHostCaller(t, func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case MethodHostAuthList:
+			return json.Marshal(HostAuthListResponse{Files: []HostAuthFileEntry{{AuthIndex: "idx-1", Name: "antigravity-a.json", Provider: "agy", Email: "a@example.com", Unavailable: true}}})
+		case MethodHostAuthGet:
+			req := payload.(HostAuthGetRequest)
+			return json.Marshal(HostAuthGetResponse{AuthIndex: req.AuthIndex, Name: "antigravity-a.json", JSON: json.RawMessage(`{"type":"agy","home":"/accounts/a"}`)})
+		case MethodHostAuthGetRuntime:
+			req := payload.(HostAuthGetRequest)
+			return json.Marshal(HostAuthGetRuntimeResponse{Auth: HostAuthFileEntry{AuthIndex: req.AuthIndex, Name: "antigravity-a.json", Status: "cooldown", Unavailable: true}})
+		case MethodHostAuthSave:
+			req := payload.(HostAuthSaveRequest)
+			return json.Marshal(HostAuthSaveResponse{Name: req.Name, Path: "/auth/" + req.Name})
+		default:
+			return nil, errors.New("unexpected method")
+		}
+	})
+
+	files, err := HostAuthList()
+	if err != nil || len(files) != 1 || files[0].AuthIndex != "idx-1" || !files[0].Unavailable {
+		t.Fatalf("HostAuthList = (%#v, %v)", files, err)
+	}
+	got, err := HostAuthGet("idx-1")
+	if err != nil || got.Name != "antigravity-a.json" || !json.Valid(got.JSON) {
+		t.Fatalf("HostAuthGet = (%#v, %v)", got, err)
+	}
+	rt, err := HostAuthGetRuntime("idx-1")
+	if err != nil || rt.Status != "cooldown" || !rt.Unavailable {
+		t.Fatalf("HostAuthGetRuntime = (%#v, %v)", rt, err)
+	}
+	saved, err := HostAuthSave("antigravity-b.json", json.RawMessage(`{"type":"agy"}`))
+	if err != nil || saved.Path != "/auth/antigravity-b.json" {
+		t.Fatalf("HostAuthSave = (%#v, %v)", saved, err)
 	}
 }

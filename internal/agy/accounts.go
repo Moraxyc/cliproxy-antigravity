@@ -2,12 +2,10 @@ package agy
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
-	"encoding/json"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,14 +22,18 @@ const (
 )
 
 type AccountReport struct {
-	File      string       `json:"file"`
-	Email     string       `json:"email"`
-	Home      string       `json:"home,omitempty"`
-	Disabled  bool         `json:"disabled"`
-	SignedIn  bool         `json:"signed_in"`
-	FetchedAt string       `json:"fetched_at,omitempty"`
-	Groups    []LimitGroup `json:"groups"`
-	Error     string       `json:"error,omitempty"`
+	File           string       `json:"file"`
+	Email          string       `json:"email"`
+	Home           string       `json:"home,omitempty"`
+	Disabled       bool         `json:"disabled"`
+	Status         string       `json:"status,omitempty"`
+	StatusMessage  string       `json:"status_message,omitempty"`
+	Unavailable    bool         `json:"unavailable,omitempty"`
+	NextRetryAfter string       `json:"next_retry_after,omitempty"`
+	SignedIn       bool         `json:"signed_in"`
+	FetchedAt      string       `json:"fetched_at,omitempty"`
+	Groups         []LimitGroup `json:"groups"`
+	Error          string       `json:"error,omitempty"`
 }
 
 type AccountsReport struct {
@@ -41,30 +43,26 @@ type AccountsReport struct {
 }
 
 func ListAccounts(cfg config.Config, authDir string, refresh bool) AccountsReport {
+	return ListAccountsContext(context.Background(), cfg, authDir, refresh)
+}
+
+func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string, refresh bool) AccountsReport {
 	report := AccountsReport{Tracking: cfg.LimitsTracking, Accounts: []AccountReport{}}
 	report.AccountsDir, _ = AccountsDirFor(cfg)
-	entries, _ := os.ReadDir(authDir)
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".json") {
-			continue
+	records, _, _ := listAgyAuthRecords(authDir)
+	for _, rec := range records {
+		acc := AccountReport{
+			File:           rec.Name,
+			Email:          rec.Email,
+			Home:           rec.Home,
+			Disabled:       rec.Disabled,
+			Status:         rec.Status,
+			StatusMessage:  rec.StatusMessage,
+			Unavailable:    rec.Unavailable,
+			NextRetryAfter: rec.NextRetryAfter,
+			Groups:         []LimitGroup{},
 		}
-		data, err := os.ReadFile(filepath.Join(authDir, name))
-		if err != nil {
-			continue
-		}
-		var meta map[string]any
-		if json.Unmarshal(data, &meta) != nil {
-			continue
-		}
-		if typ, _ := meta["type"].(string); !strings.EqualFold(typ, config.ProviderID) {
-			continue
-		}
-		acc := AccountReport{File: name, Groups: []LimitGroup{}}
-		acc.Email, _ = meta["email"].(string)
-		acc.Home, _ = meta["home"].(string)
-		acc.Disabled, _ = meta["disabled"].(bool)
-		accCfg, err := config.WithAccount(cfg, meta)
+		accCfg, err := config.WithAccount(cfg, map[string]any{"home": rec.Home})
 		if err != nil {
 			acc.Error = err.Error()
 			report.Accounts = append(report.Accounts, acc)
@@ -94,7 +92,7 @@ func ListAccounts(cfg config.Config, authDir string, refresh bool) AccountsRepor
 			if refresh {
 				MarkAccountLimitsStale(accCfg)
 			}
-			limits, fetchedAt, err := CurrentLimits(accCfg)
+			limits, fetchedAt, err := CurrentLimitsContext(ctx, accCfg)
 			if limits != nil {
 				acc.Groups = limits.Groups
 			}

@@ -6,66 +6,241 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
-// EnsureAuthFile ensures an auth file for the agy provider is present in CLIProxyAPI's
-// auth-dir so the credential and quota card are displayed in CLIProxyAPI's management UI.
-// With accounts_dir set, every signed-in account home in it gets its own auth file,
-// so CLIProxyAPI schedules the accounts like any other multi-credential provider.
-func EnsureAuthFile(configYAML []byte, cfg config.Config) {
-	authDir := ResolveAuthDir(configYAML)
-	if authDir == "" {
-		return
+type agyAuthRecord struct {
+	Name           string
+	Path           string
+	Email          string
+	Home           string
+	Disabled       bool
+	Unavailable    bool
+	Status         string
+	StatusMessage  string
+	NextRetryAfter string
+	RuntimeOnly    bool
+}
+
+type rawAuthMeta struct {
+	Type     string `json:"type"`
+	Email    string `json:"email"`
+	Home     string `json:"home"`
+	Disabled bool   `json:"disabled"`
+}
+
+func parseRawAuthMeta(data []byte) (rawAuthMeta, bool) {
+	var meta rawAuthMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return rawAuthMeta{}, false
 	}
-	if info, err := os.Stat(authDir); err != nil || !info.IsDir() {
-		return
+	return meta, true
+}
+
+func readAuthMetaForEntry(entry pluginabi.HostAuthFileEntry) (rawAuthMeta, bool) {
+	if entry.AuthIndex != "" {
+		if resp, err := pluginabi.HostAuthGet(entry.AuthIndex); err == nil && len(resp.JSON) > 0 {
+			return parseRawAuthMeta(resp.JSON)
+		}
+	}
+	if entry.Path != "" {
+		if data, err := os.ReadFile(entry.Path); err == nil {
+			return parseRawAuthMeta(data)
+		}
+	}
+	return rawAuthMeta{}, false
+}
+
+// listAgyAuthRecords returns agy credentials and all known auth file names.
+// When the host callback bridge is active it queries host.auth.list/get so
+// runtime state (disabled/unavailable/cooldown) matches the host manager;
+// otherwise it reads authDir directly for standalone unit tests.
+func listAgyAuthRecords(authDir string) (records []agyAuthRecord, allNames []string, ok bool) {
+	if pluginabi.HasHostCaller() {
+		entries, err := pluginabi.HostAuthList()
+		if err != nil {
+			return nil, nil, false
+		}
+		for _, entry := range entries {
+			if entry.Name != "" {
+				allNames = append(allNames, entry.Name)
+			}
+			provider := NonEmpty(entry.Provider, entry.Type)
+			var (
+				meta    rawAuthMeta
+				hasMeta bool
+			)
+			if provider == "" {
+				meta, hasMeta = readAuthMetaForEntry(entry)
+				provider = meta.Type
+			}
+			if !strings.EqualFold(provider, config.ProviderID) {
+				continue
+			}
+			if !hasMeta {
+				meta, _ = readAuthMetaForEntry(entry)
+			}
+			nextRetry := ""
+			if !entry.NextRetryAfter.IsZero() {
+				nextRetry = entry.NextRetryAfter.UTC().Format(time.RFC3339)
+			}
+			records = append(records, agyAuthRecord{
+				Name:           entry.Name,
+				Path:           entry.Path,
+				Email:          NonEmpty(entry.Email, meta.Email),
+				Home:           meta.Home,
+				Disabled:       entry.Disabled || (entry.AuthIndex == "" && meta.Disabled),
+				Unavailable:    entry.Unavailable,
+				Status:         entry.Status,
+				StatusMessage:  entry.StatusMessage,
+				NextRetryAfter: nextRetry,
+				RuntimeOnly:    entry.RuntimeOnly,
+			})
+		}
+		return records, allNames, true
 	}
 
-	// Check which agy auth files already exist.
+	if authDir == "" {
+		return nil, nil, false
+	}
 	entries, err := os.ReadDir(authDir)
 	if err != nil {
-		return
+		return nil, nil, false
 	}
-
-	var emptyCandidate string
-	hasAgyAuth := false
-	knownHomes := map[string]bool{}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".json") {
 			continue
 		}
-		filePath := filepath.Join(authDir, entry.Name())
-		data, errRead := os.ReadFile(filePath)
+		allNames = append(allNames, name)
+		full := filepath.Join(authDir, name)
+		data, errRead := os.ReadFile(full)
 		if errRead != nil {
 			continue
 		}
-		if len(strings.TrimSpace(string(data))) == 0 {
-			if strings.HasPrefix(strings.ToLower(entry.Name()), "antigravity") || strings.HasPrefix(strings.ToLower(entry.Name()), "agy") {
-				emptyCandidate = filePath
-			}
+		meta, okMeta := parseRawAuthMeta(data)
+		if !okMeta || !strings.EqualFold(meta.Type, config.ProviderID) {
 			continue
 		}
-		var meta struct {
-			Type string `json:"type"`
-			Home string `json:"home"`
+		records = append(records, agyAuthRecord{
+			Name:     name,
+			Path:     full,
+			Email:    meta.Email,
+			Home:     meta.Home,
+			Disabled: meta.Disabled,
+		})
+	}
+	return records, allNames, true
+}
+
+// EnsureAuthFiles registers missing agy credentials with the host (via host.auth.save
+// when available, or in CurrentAuthDir during standalone tests) so CLIProxyAPI
+// discovers configured accounts_dir homes and the default signed-in home.
+func EnsureAuthFiles(cfg config.Config) {
+	EnsureAuthFilesInDir(CurrentAuthDir(), cfg)
+}
+
+func EnsureAuthFilesInDir(authDir string, cfg config.Config) {
+	if !pluginabi.HasHostCaller() {
+		if authDir == "" {
+			return
 		}
-		if errParse := json.Unmarshal(data, &meta); errParse == nil && strings.EqualFold(meta.Type, "agy") {
-			hasAgyAuth = true
-			if home, errHome := config.ValidateWorkdir(meta.Home); errHome == nil && home != "" {
-				knownHomes[home] = true
-				_ = MarkAuthFileIssued(home)
+		if info, err := os.Stat(authDir); err != nil || !info.IsDir() {
+			return
+		}
+	}
+	records, allNames, ok := listAgyAuthRecords(authDir)
+	if !ok {
+		return
+	}
+
+	existingNames := make(map[string]bool, len(allNames))
+	for _, name := range allNames {
+		existingNames[strings.ToLower(name)] = true
+	}
+	hasAgyAuth := len(records) > 0
+	knownHomes := map[string]bool{}
+	for _, rec := range records {
+		if home, errHome := config.ValidateWorkdir(rec.Home); errHome == nil && home != "" {
+			knownHomes[home] = true
+			_ = MarkAuthFileIssued(home)
+		}
+	}
+
+	saveAuth := func(fileName, email, home string) bool {
+		content := map[string]any{
+			"type":     config.ProviderID,
+			"email":    email,
+			"label":    email,
+			"disabled": false,
+		}
+		if home != "" {
+			content["home"] = home
+		}
+		encoded, errMarshal := json.MarshalIndent(content, "", "  ")
+		if errMarshal != nil {
+			return false
+		}
+		marker := ""
+		hadMarker := false
+		if home != "" {
+			marker = filepath.Join(home, authFileIssuedMarker)
+			_, errStat := os.Stat(marker)
+			hadMarker = errStat == nil
+			if !hadMarker {
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return false
+				}
 			}
 		}
+		var saveErr error
+		if pluginabi.HasHostCaller() {
+			_, saveErr = pluginabi.HostAuthSave(fileName, encoded)
+		} else {
+			saveErr = os.WriteFile(filepath.Join(authDir, fileName), encoded, 0o600)
+		}
+		if saveErr != nil {
+			if marker != "" && !hadMarker {
+				_ = os.Remove(marker)
+			}
+			return false
+		}
+		existingNames[strings.ToLower(fileName)] = true
+		return true
 	}
 
 	if cfg.AccountsDir != "" {
-		SyncAccountAuthFiles(authDir, cfg.AccountsDir, knownHomes)
+		entries, err := os.ReadDir(cfg.AccountsDir)
+		if err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				home := filepath.Join(cfg.AccountsDir, entry.Name())
+				if knownHomes[home] || AuthFileIssued(home) || !AccountSignedIn(home) {
+					continue
+				}
+				email := EmailFromHome(home)
+				if email == "" {
+					email = entry.Name()
+				}
+				fileName := "antigravity-" + SanitizeEmailForFilename(email) + ".json"
+				if existingNames[strings.ToLower(fileName)] {
+					fileName = "antigravity-" + SanitizeEmailForFilename(email) + "-" + SanitizeEmailForFilename(entry.Name()) + ".json"
+					if existingNames[strings.ToLower(fileName)] {
+						continue
+					}
+				}
+				if saveAuth(fileName, email, home) {
+					knownHomes[home] = true
+				}
+			}
+		}
 	}
 
-	// The process HOME account is only added when no agy auth file exists yet. With accounts_dir
-	// set it must also be signed in, so an unused default home does not join the rotation.
 	if hasAgyAuth {
 		return
 	}
@@ -75,86 +250,12 @@ func EnsureAuthFile(configYAML []byte, cfg config.Config) {
 			return
 		}
 	}
-
-	// Determine account identifier / email from official agy CLI config
 	email := DetectAntigravityEmail()
 	if email == "" {
 		email = "antigravity-cli"
 	}
-
-	targetPath := emptyCandidate
-	if targetPath == "" {
-		safeEmail := SanitizeEmailForFilename(email)
-		targetPath = filepath.Join(authDir, "antigravity-"+safeEmail+".json")
-	}
-	writeAgyAuthFile(targetPath, email, "")
-}
-
-// SyncAccountAuthFiles adds an auth file for every signed-in account home under accountsDir
-// that no existing auth file points at. Accounts are signed in with HOME=<accountsDir>/<name> agy.
-func SyncAccountAuthFiles(authDir, accountsDir string, knownHomes map[string]bool) {
-	entries, err := os.ReadDir(accountsDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		home := filepath.Join(accountsDir, entry.Name())
-		if knownHomes[home] || AuthFileIssued(home) || !AccountSignedIn(home) {
-			continue
-		}
-		email := EmailFromHome(home)
-		if email == "" {
-			email = entry.Name()
-		}
-		targetPath := filepath.Join(authDir, "antigravity-"+SanitizeEmailForFilename(email)+".json")
-		if _, errStat := os.Stat(targetPath); errStat == nil {
-			targetPath = filepath.Join(authDir, "antigravity-"+SanitizeEmailForFilename(email)+"-"+SanitizeEmailForFilename(entry.Name())+".json")
-			if _, errStat := os.Stat(targetPath); errStat == nil {
-				continue
-			}
-		}
-		if writeAgyAuthFile(targetPath, email, home) {
-			knownHomes[home] = true
-		}
-	}
-}
-
-func writeAgyAuthFile(path, email, home string) bool {
-	content := map[string]any{
-		"type":     "agy",
-		"email":    email,
-		"label":    email,
-		"disabled": false,
-	}
-	if home != "" {
-		content["home"] = home
-	}
-	encoded, errMarshal := json.MarshalIndent(content, "", "  ")
-	if errMarshal != nil {
-		return false
-	}
-	marker := ""
-	hadMarker := false
-	if home != "" {
-		marker = filepath.Join(home, authFileIssuedMarker)
-		_, errStat := os.Stat(marker)
-		hadMarker = errStat == nil
-		if !hadMarker {
-			if err := os.WriteFile(marker, nil, 0o600); err != nil {
-				return false
-			}
-		}
-	}
-	if err := os.WriteFile(path, encoded, 0o600); err != nil {
-		if marker != "" && !hadMarker {
-			_ = os.Remove(marker)
-		}
-		return false
-	}
-	return true
+	fileName := "antigravity-" + SanitizeEmailForFilename(email) + ".json"
+	_ = saveAuth(fileName, email, "")
 }
 
 // authFileIssuedMarker sits in an account home once an auth file was created for it, so an auth
@@ -174,38 +275,22 @@ func AuthFileIssued(home string) bool {
 	return err == nil
 }
 
-// EnabledAgyHomes lists the homes of enabled, signed-in agy auth files, deduped. An empty entry is
-// the process HOME, which an auth file without a home runs against. The boolean reports whether
-// authDir could be read, so callers can distinguish zero enabled accounts from an unconfigured dir.
+// EnabledAgyHomes lists the homes of enabled, signed-in agy credentials, deduped.
+// An empty entry is the process HOME, which a credential without a home runs against.
 func EnabledAgyHomes(authDir string) ([]string, bool) {
-	if authDir == "" {
-		return nil, false
-	}
-	entries, err := os.ReadDir(authDir)
-	if err != nil {
+	records, _, ok := listAgyAuthRecords(authDir)
+	if !ok {
 		return nil, false
 	}
 	var homes []string
 	seen := map[string]bool{}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(authDir, entry.Name()))
-		if err != nil {
-			continue
-		}
-		var meta struct {
-			Type     string `json:"type"`
-			Disabled bool   `json:"disabled"`
-			Home     string `json:"home"`
-		}
-		if json.Unmarshal(data, &meta) != nil || !strings.EqualFold(meta.Type, config.ProviderID) || meta.Disabled {
+	for _, rec := range records {
+		if rec.Disabled {
 			continue
 		}
 		home := ""
-		if strings.TrimSpace(meta.Home) != "" {
-			validated, err := config.ValidateWorkdir(meta.Home)
+		if strings.TrimSpace(rec.Home) != "" {
+			validated, err := config.ValidateWorkdir(rec.Home)
 			if err != nil || !AccountSignedIn(validated) {
 				continue
 			}
@@ -239,15 +324,14 @@ var authDirState struct {
 	dir string
 }
 
-// SetAuthDir remembers where CLIProxyAPI keeps its auth files.
+// SetAuthDir remembers where CLIProxyAPI keeps its auth files (used by oauth callbacks and tests).
 func SetAuthDir(dir string) {
 	authDirState.Lock()
 	authDirState.dir = dir
 	authDirState.Unlock()
 }
 
-// RememberAuthDir records the auth-dir the host reports with auth requests. It is authoritative,
-// unlike the guess made from the plugin's own config section at registration.
+// RememberAuthDir records the auth-dir the host reports with auth requests.
 func RememberAuthDir(dir string) {
 	if dir = strings.TrimSpace(dir); dir != "" {
 		SetAuthDir(dir)
@@ -260,30 +344,22 @@ func CurrentAuthDir() string {
 	return authDirState.dir
 }
 
-func ResolveAuthDir(configYAML []byte) string {
-	for _, line := range strings.Split(string(configYAML), "\n") {
-		line = strings.TrimSpace(config.StripYAMLComment(line))
-		if line == "" {
-			continue
-		}
-		idx := strings.IndexByte(line, ':')
-		if idx < 0 {
-			continue
-		}
-		key := config.NormalizeKey(strings.TrimSpace(line[:idx]))
-		if key == "auth_dir" {
-			val := config.UnquoteYAMLScalar(strings.TrimSpace(line[idx+1:]))
-			if val != "" {
-				return config.ExpandHome(val)
+func authFileNameExists(authDir, fileName string) bool {
+	if pluginabi.HasHostCaller() {
+		if entries, err := pluginabi.HostAuthList(); err == nil {
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name, fileName) {
+					return true
+				}
 			}
+			return false
 		}
 	}
-
-	// Default fallback: ~/.cli-proxy-api
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".cli-proxy-api")
+	if authDir == "" {
+		return false
 	}
-	return ""
+	_, err := os.Stat(filepath.Join(authDir, fileName))
+	return err == nil
 }
 
 func DetectAntigravityEmail() string {
