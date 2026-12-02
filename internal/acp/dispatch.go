@@ -17,6 +17,24 @@ const acpDiscoverTimeout = 20 * time.Second
 
 // UseACP reports whether a request runs on the resident agy. Requests carrying a
 // conversation_id stay on print mode so conversation routing handles native resumes and handoffs.
+// CloseAll detaches the current resident pool, closes its clients, and clears cached conversations.
+func CloseAll() {
+	detached := DetachGeneration()
+	DropAllConvs()
+	CloseDetached(detached)
+}
+
+// RetireAll prevents new ACP work, closes all residents and temporary clients, and clears cached conversations.
+func RetireAll() {
+	retirePool()
+	DropAllConvs()
+}
+
+// Drain waits up to limit for in-flight ACP work before retiring the pool and dropping cached conversations.
+func Drain(limit time.Duration) {
+	beginDrain(limit, DropAllConvs)
+}
+
 func UseACP(cfg config.Config, opts agytypes.Options) bool {
 	return cfg.IsACP() && strings.TrimSpace(opts.ConversationID) == ""
 }

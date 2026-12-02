@@ -143,6 +143,8 @@ func Acquire(cfg config.Config) (*acpClient, error) {
 		}
 	}
 	if err == nil && stillValid {
+		client.pooled = true
+		client.generation = gen
 		acpPool.clients[key] = client
 	}
 	pending.client, pending.err = client, err
@@ -191,6 +193,13 @@ func livePooled(cfg config.Config) *acpClient {
 	return nil
 }
 
+// PoolGeneration returns the current resident pool generation.
+func PoolGeneration() uint64 {
+	acpPool.Lock()
+	defer acpPool.Unlock()
+	return acpPool.generation
+}
+
 // DetachGeneration increments the pool generation and returns residents from the
 // previous generation so config reloads never kill residents created for the new config.
 func DetachGeneration() []*acpClient {
@@ -200,7 +209,6 @@ func DetachGeneration() []*acpClient {
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.Unlock()
-	DropAllConvs()
 	out := make([]*acpClient, 0, len(clients))
 	for _, c := range clients {
 		out = append(out, c)
@@ -214,11 +222,7 @@ func CloseDetached(clients []*acpClient) {
 	}
 }
 
-func CloseAll() {
-	CloseDetached(DetachGeneration())
-}
-
-func RetireAll() {
+func retirePool() {
 	acpQuiesceState.Lock()
 	acpQuiesceState.draining = true
 	acpQuiesceState.Unlock()
@@ -232,7 +236,6 @@ func RetireAll() {
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.temps = map[*acpClient]struct{}{}
 	acpPool.Unlock()
-	DropAllConvs()
 	for _, c := range clients {
 		c.shutdown(errors.New("agy acp pool retired"))
 	}
@@ -241,7 +244,7 @@ func RetireAll() {
 	}
 }
 
-func Drain(limit time.Duration) {
+func beginDrain(limit time.Duration, onRetired func()) {
 	acpQuiesceState.Lock()
 	acpQuiesceState.draining = true
 	acpQuiesceState.Unlock()
@@ -257,6 +260,9 @@ func Drain(limit time.Duration) {
 			}
 			time.Sleep(time.Second)
 		}
-		RetireAll()
+		retirePool()
+		if onRetired != nil {
+			onRetired()
+		}
 	})
 }

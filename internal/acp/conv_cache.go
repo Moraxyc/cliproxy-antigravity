@@ -36,19 +36,27 @@ var acpConvs = struct {
 	m map[string]*Conv
 }{m: map[string]*Conv{}}
 
+func convAlive(c *Conv, poolGen uint64) bool {
+	if c == nil || c.client == nil || !c.client.alive() {
+		return false
+	}
+	return !c.client.pooled || c.client.generation == poolGen
+}
+
 // TakeConv removes the conversation stored under key, so two requests never share a live turn.
 func TakeConv(key string) *Conv {
 	acpConvs.Lock()
 	c := acpConvs.m[key]
 	delete(acpConvs.m, key)
 	acpConvs.Unlock()
-	if c == nil || !c.client.alive() {
+	if !convAlive(c, PoolGeneration()) {
 		return nil
 	}
 	return c
 }
 
 func PutConv(key string, c *Conv) {
+	poolGen := PoolGeneration()
 	c.lastUsed = time.Now()
 	var evict []*Conv
 	acpConvs.Lock()
@@ -57,7 +65,7 @@ func PutConv(key string, c *Conv) {
 	}
 	acpConvs.m[key] = c
 	for k, v := range acpConvs.m {
-		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !v.client.alive()) {
+		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !convAlive(v, poolGen)) {
 			evict = append(evict, v)
 			delete(acpConvs.m, k)
 		}
@@ -82,7 +90,7 @@ func PutConv(key string, c *Conv) {
 
 // RestoreConv puts an unused conversation back unless a newer entry already replaced key.
 func RestoreConv(key string, c *Conv) {
-	if c == nil || !c.client.alive() {
+	if !convAlive(c, PoolGeneration()) {
 		return
 	}
 	closeUnused := false

@@ -134,6 +134,8 @@ type acpClient struct {
 	sessions map[string]*acpSink
 	models   acpModelSet
 
+	pooled                     bool
+	generation                 uint64
 	skipPermissions            bool
 	supportsSystemPromptAppend bool
 	dead                       chan struct{}

@@ -4,6 +4,7 @@
 
 - `cmd/plugin/` — C-ABI bridge (`abi.h`, `abi.c`) and `c-shared` entry point (`main.go`) exporting `cliproxyPluginCall` and `cliproxyPluginShutdown`.
 - `internal/pluginabi/` — C-ABI envelope/payload types, error helpers, `HostCaller`, and stream helpers.
+- `internal/agytypes/` — Shared backend wire types, header constants, and stateless request/string helpers.
 - `internal/config/` — YAML parsing, validation, binary allowlist, sensitive-word obfuscation/replacement, and platform staging directory privacy checks.
 - `internal/proc/` — Active process registry and Unix/Windows process-group & PTY management.
 - `internal/agy/` — `agy` CLI execution, model catalog discovery & cache, `/usage` limit tracking & runtime cooldowns, OAuth login, account reconciliation, and embedded `assets/accounts_page.html`.

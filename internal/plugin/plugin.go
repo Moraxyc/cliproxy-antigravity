@@ -21,7 +21,9 @@ import (
 func SetConfig(cfg config.Config) {
 	old := config.Set(cfg)
 	if config.ACPSettingsChanged(old, cfg) {
-		if detached := acp.DetachGeneration(); len(detached) > 0 {
+		detached := acp.DetachGeneration()
+		acp.DropAllConvs()
+		if len(detached) > 0 {
 			acp.CloseDetached(detached)
 		}
 	} else if config.ACPProfileChanged(old, cfg) {

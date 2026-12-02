@@ -467,3 +467,23 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 		t.Fatalf("expected release on second line of prose, got %q", got)
 	}
 }
+
+func TestDetachGenerationInvalidatesPooledConv(t *testing.T) {
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+
+	gen := PoolGeneration()
+	client := &acpClient{
+		dead:       make(chan struct{}),
+		in:         nopWriteCloser{},
+		cmd:        &exec.Cmd{},
+		pooled:     true,
+		generation: gen,
+	}
+	PutConv("stale-key", &Conv{client: client, sessionID: "sess-gen"})
+
+	_ = DetachGeneration()
+	if got := TakeConv("stale-key"); got != nil {
+		t.Fatalf("expected detached pool generation to invalidate cached conv, got %+v", got)
+	}
+}
