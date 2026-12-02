@@ -143,3 +143,48 @@ func TestACPStagedPromptSanitizesControlBytesAndMatchesSize(t *testing.T) {
 		t.Fatalf("follow-up handoff %q missing exact byte size %s", followText, wantFollowTag)
 	}
 }
+
+func TestACPStagedAndFollowUpHandoffScopeToolsBoundary(t *testing.T) {
+	cfg := config.Config{
+		Workdir:         t.TempDir(),
+		AccountHome:     "/run/agy/alice",
+		MaxPromptBytes:  256,
+		MaxPromptAction: config.PromptActionStage,
+	}
+	req, err := openai.DecodeRequest([]byte(`{
+		"model": "agy/gemini-4-hydrogen",
+		"tools": [{"type":"function","function":{"name":"codemode","description":"Run JS"}}],
+		"messages": [{"role":"user","content":"` + strings.Repeat("x", 400) + `"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, _, mediaPaths, stagedPath, err := BuildBlocksFor(req, agy.Options{NativeModel: "gemini-4-hydrogen"}, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.ReleaseRefs(mediaPaths)
+	defer RemoveStagedPrompt(cfg, stagedPath)
+
+	stagedRaw, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := string(stagedRaw)
+	if !strings.Contains(staged, openai.BridgeReadPolicyStagedWithTools) || strings.Contains(staged, openai.BridgeReadPolicyWithTools) {
+		t.Fatalf("non-split staged file did not swap to tool-aware staged policy:\n%s", staged)
+	}
+	handoff := blocks[0]["text"].(string)
+	if !strings.Contains(handoff, openai.HandoffHostBoundary(true)) {
+		t.Fatalf("non-split handoff missing tool-aware boundary:\n%s", handoff)
+	}
+
+	followNoTools := FollowUpHandoffPrompt(stagedPath, len(stagedRaw), false, config.ToolCallFormatTag)
+	if !strings.Contains(followNoTools, openai.HandoffHostBoundary(false)) {
+		t.Fatalf("follow-up no-tools handoff missing strict boundary:\n%s", followNoTools)
+	}
+	followWithTools := FollowUpHandoffPrompt(stagedPath, len(stagedRaw), true, config.ToolCallFormatTag)
+	if !strings.Contains(followWithTools, openai.HandoffHostBoundary(true)) || strings.Contains(followWithTools, openai.HandoffHostBoundary(false)) {
+		t.Fatalf("follow-up with-tools handoff has conflicting boundary:\n%s", followWithTools)
+	}
+}

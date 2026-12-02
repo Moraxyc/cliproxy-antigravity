@@ -240,11 +240,11 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(staged, BridgeReadPolicyStaged) {
-		t.Fatal("staged prompt does not use the staged read policy")
+	if !strings.Contains(staged, BridgeReadPolicyStagedWithTools) {
+		t.Fatal("staged prompt does not use the tool-aware staged read policy")
 	}
-	if strings.Contains(staged, BridgeReadPolicy) {
-		t.Fatal("staged prompt still carries the no-read policy")
+	if strings.Contains(staged, BridgeReadPolicy) || strings.Contains(staged, BridgeReadPolicyWithTools) || strings.Contains(staged, BridgeReadPolicyStaged) {
+		t.Fatal("staged prompt still carries an inline or tool-unaware read policy")
 	}
 	toolIdx := strings.Index(staged, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]")
 	msgIdx := strings.Index(staged, "--- message 1")
@@ -254,6 +254,69 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), 1234, true, config.ToolCallFormatTag)
 	if !strings.Contains(handoff, "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
+	}
+}
+
+func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
+	noToolsReq, err := DecodeRequest([]byte(`{"model":"agy/default","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withToolsReq, err := DecodeRequest([]byte(`{"model":"agy/default","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"codemode","description":"Run JS"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inlineNoTools, err := BuildChatPromptWithAttachments(noToolsReq, "", "", false, nil, config.ToolCallFormatTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(inlineNoTools, BridgeReadPolicy) || strings.Contains(inlineNoTools, BridgeReadPolicyWithTools) {
+		t.Fatalf("inline no-tools prompt used wrong read policy:\n%s", inlineNoTools)
+	}
+
+	inlineWithTools, err := BuildChatPromptWithAttachments(withToolsReq, "", "", false, nil, config.ToolCallFormatTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(inlineWithTools, BridgeReadPolicyWithTools) || strings.Contains(inlineWithTools, BridgeReadPolicy) {
+		t.Fatalf("inline with-tools prompt used wrong read policy:\n%s", inlineWithTools)
+	}
+
+	swappedNoTools := ApplyStagedReadPolicy(inlineNoTools, false)
+	if !strings.Contains(swappedNoTools, BridgeReadPolicyStaged) || strings.Contains(swappedNoTools, BridgeReadPolicy) {
+		t.Fatalf("ApplyStagedReadPolicy(false) failed:\n%s", swappedNoTools)
+	}
+	swappedWithTools := ApplyStagedReadPolicy(inlineWithTools, true)
+	if !strings.Contains(swappedWithTools, BridgeReadPolicyStagedWithTools) || strings.Contains(swappedWithTools, BridgeReadPolicyWithTools) {
+		t.Fatalf("ApplyStagedReadPolicy(true) failed:\n%s", swappedWithTools)
+	}
+
+	splitNoTools, _, err := BuildChatPromptSplit(noToolsReq, "", nil, config.ToolCallFormatTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(splitNoTools, BridgeReadPolicyHybrid) || strings.Contains(splitNoTools, BridgeReadPolicyHybridWithTools) {
+		t.Fatalf("split no-tools prompt used wrong read policy:\n%s", splitNoTools)
+	}
+
+	splitWithTools, _, err := BuildChatPromptSplit(withToolsReq, "", nil, config.ToolCallFormatTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(splitWithTools, BridgeReadPolicyHybridWithTools) || strings.Contains(splitWithTools, BridgeReadPolicyHybrid) {
+		t.Fatalf("split with-tools prompt used wrong read policy:\n%s", splitWithTools)
+	}
+
+	for _, fn := range []func(string, int, bool, string) string{FileHandoffPrompt, FileHandoffPromptSystemSplit} {
+		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", 100, false, config.ToolCallFormatTag)
+		if !strings.Contains(noToolsHandoff, HandoffHostBoundary(false)) {
+			t.Fatalf("no-tools handoff missing strict boundary:\n%s", noToolsHandoff)
+		}
+		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", 100, true, config.ToolCallFormatTag)
+		if !strings.Contains(withToolsHandoff, HandoffHostBoundary(true)) || strings.Contains(withToolsHandoff, HandoffHostBoundary(false)) {
+			t.Fatalf("with-tools handoff has conflicting boundary:\n%s", withToolsHandoff)
+		}
 	}
 }
 

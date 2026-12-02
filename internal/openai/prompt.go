@@ -17,12 +17,45 @@ import (
 )
 
 // BridgeReadPolicy is the v0.3.2 "no file access" boundary. The staged variant is
-// used only for the single file this plugin created for the current turn.
+// used only for the single file this plugin created for the current turn. The
+// *WithTools variants scope that boundary to agy's built-in host tools so
+// client-side tool declarations remain usable without contradiction.
 const (
 	BridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	BridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
 	BridgeReadPolicyHybrid = "You have no filesystem, shell, network, or editor tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Never leave the reply empty.\n\n"
+
+	BridgeReadPolicyWithTools       = "You have no built-in filesystem, shell, network, or editor tools on this host: do not use built-in tools to read or modify files, run local commands, or inspect this host. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeReadPolicyStagedWithTools = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeReadPolicyHybridWithTools = "You have no built-in filesystem, shell, network, or editor tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 )
+
+// ReadPolicy returns the bridge host-tool boundary for inline or staged prompts.
+func ReadPolicy(staged, hasTools bool) string {
+	switch {
+	case staged && hasTools:
+		return BridgeReadPolicyStagedWithTools
+	case staged:
+		return BridgeReadPolicyStaged
+	case hasTools:
+		return BridgeReadPolicyWithTools
+	default:
+		return BridgeReadPolicy
+	}
+}
+
+// HybridReadPolicy returns the bridge host-tool boundary for split system prompts.
+func HybridReadPolicy(hasTools bool) string {
+	if hasTools {
+		return BridgeReadPolicyHybridWithTools
+	}
+	return BridgeReadPolicyHybrid
+}
+
+// ApplyStagedReadPolicy swaps an inline prompt's read policy to its staged counterpart.
+func ApplyStagedReadPolicy(prompt string, hasTools bool) string {
+	return strings.Replace(prompt, ReadPolicy(false, hasTools), ReadPolicy(true, hasTools), 1)
+}
 
 // BuildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
@@ -45,15 +78,12 @@ func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir strin
 		return content, nil
 	}
 
+	hasTools := len(req.Tools) > 0
 	var b strings.Builder
 	if convID == "" {
 		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		if staged {
-			b.WriteString(BridgeReadPolicyStaged)
-		} else {
-			b.WriteString(BridgeReadPolicy)
-		}
+		b.WriteString(ReadPolicy(staged, hasTools))
 	}
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
@@ -142,11 +172,12 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		splitIdx = 0
 	}
 
+	hasTools := len(req.Tools) > 0
 	var sysB strings.Builder
 	sysB.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
-	sysB.WriteString(BridgeReadPolicyHybrid)
-	if len(req.Tools) > 0 {
+	sysB.WriteString(HybridReadPolicy(hasTools))
+	if hasTools {
 		WriteToolInstruction(&sysB, req.Tools, toolFormat)
 	}
 	for i, msg := range req.Messages[:splitIdx] {

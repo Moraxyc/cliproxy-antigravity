@@ -74,7 +74,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agy.Options, cfg conf
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
 		if !splitSystem {
-			staged = openai.SanitizeStagedPrompt(strings.Replace(prompt, openai.BridgeReadPolicy, openai.BridgeReadPolicyStaged, 1))
+			staged = openai.SanitizeStagedPrompt(openai.ApplyStagedReadPolicy(prompt, len(chatReq.Tools) > 0))
 		}
 		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {

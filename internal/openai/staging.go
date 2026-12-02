@@ -156,6 +156,15 @@ func RemoveStagedPrompt(path string) {
 	_ = os.Remove(path)
 }
 
+// HandoffHostBoundary returns the trailing host-isolation sentence for staged
+// handoff prompts, keeping client-side tool calls allowed when tools are declared.
+func HandoffHostBoundary(hasTools bool) string {
+	if hasTools {
+		return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that file; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
+	}
+	return "Do not modify files, run local commands, or inspect the machine beyond reading that file.\n"
+}
+
 // FileHandoffPrompt is the short inline prompt sent when the request is staged.
 func FileHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat string) string {
 	var b strings.Builder
@@ -172,7 +181,7 @@ func FileHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat s
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	b.WriteString(HandoffHostBoundary(hasTools))
 	return b.String()
 }
 
@@ -189,6 +198,6 @@ func FileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool, t
 	} else {
 		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	b.WriteString(HandoffHostBoundary(hasTools))
 	return b.String()
 }

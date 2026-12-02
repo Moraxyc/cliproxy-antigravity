@@ -100,6 +100,6 @@ func FollowUpHandoffPrompt(path string, promptBytes int, hasTools bool, toolForm
 			b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with <tool_call> blocks as instructed earlier.\n")
 		}
 	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	b.WriteString(openai.HandoffHostBoundary(hasTools))
 	return b.String()
 }
