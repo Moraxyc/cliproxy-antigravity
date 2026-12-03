@@ -527,3 +527,60 @@ func TestDetachGenerationInvalidatesPooledConv(t *testing.T) {
 		t.Fatalf("expected detached pool generation to invalidate cached conv, got %+v", got)
 	}
 }
+
+func TestACPDispatchUsageUpdateAndClampTurnUsage(t *testing.T) {
+	pr, pw := io.Pipe()
+	client := &acpClient{
+		sessions: map[string]*acpSink{},
+		pending:  map[int64]chan acpReply{},
+		dead:     make(chan struct{}),
+		in:       pw,
+	}
+	sink := client.register("sess-u")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var req acpMessage
+		dec := json.NewDecoder(pr)
+		if err := dec.Decode(&req); err != nil {
+			return
+		}
+		client.dispatch(acpMessage{
+			Method: "session/update",
+			Params: json.RawMessage(`{"sessionId":"sess-u","update":{"sessionUpdate":"tool_call"}}`),
+		})
+		client.dispatch(acpMessage{
+			Method: "session/update",
+			Params: json.RawMessage(`{"sessionId":"sess-u","update":{"sessionUpdate":"usage_update","used":12345,"size":1048576}}`),
+		})
+		client.dispatch(acpMessage{
+			Method: "session/update",
+			Params: json.RawMessage(`{"sessionId":"sess-u","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}`),
+		})
+		client.dispatch(acpMessage{
+			ID:     req.ID,
+			Result: json.RawMessage(`{"stopReason":"end_turn","usage":{"inputTokens":2400000,"outputTokens":250,"cachedReadTokens":2400000}}`),
+		})
+		_ = pr.Close()
+	}()
+
+	res, err, _ := runTurn(context.Background(), client, "sess-u", sink, []media.PromptBlock{{"type": "text", "text": "hi"}}, nil, nil, false)
+	<-done
+	if err != nil {
+		t.Fatalf("runTurn error = %v", err)
+	}
+	if res.Usage.InputTokens != 12345 || res.Usage.CacheReadTokens != 6172 || res.Usage.TotalTokens != 12595 {
+		t.Fatalf("unexpected clamped usage: %+v", res.Usage)
+	}
+
+	// Single-step normal turn preserves exact usage.
+	normal := clampACPUsage(agytypes.Usage{InputTokens: 15000, OutputTokens: 300, CacheReadTokens: 10000, TotalTokens: 15300}, 12000, false)
+	if normal.InputTokens != 15000 || normal.CacheReadTokens != 10000 {
+		t.Fatalf("normal single-step usage should stay unchanged, got %+v", normal)
+	}
+	// Missing inputTokens falls back to usage_update.used.
+	missing := clampACPUsage(agytypes.Usage{OutputTokens: 100}, 8500, false)
+	if missing.InputTokens != 8500 || missing.TotalTokens != 8600 {
+		t.Fatalf("missing inputTokens fallback = %+v", missing)
+	}
+}

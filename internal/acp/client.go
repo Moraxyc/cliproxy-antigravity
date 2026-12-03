@@ -61,6 +61,8 @@ type acpUpdate struct {
 	Kind    string
 	Text    string
 	Content json.RawMessage
+	Used    int
+	Size    int
 }
 
 type acpWriteReq struct {
@@ -343,6 +345,8 @@ func (c *acpClient) dispatch(msg acpMessage) {
 			Update    struct {
 				Kind    string          `json:"sessionUpdate"`
 				Content json.RawMessage `json:"content"`
+				Used    int             `json:"used"`
+				Size    int             `json:"size"`
 			} `json:"update"`
 		}
 		if json.Unmarshal(msg.Params, &p) != nil {
@@ -354,7 +358,7 @@ func (c *acpClient) dispatch(msg acpMessage) {
 		if sink == nil {
 			return
 		}
-		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content}
+		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content, Used: p.Update.Used, Size: p.Update.Size}
 		var block struct {
 			Type string `json:"type"`
 			Text string `json:"text"`

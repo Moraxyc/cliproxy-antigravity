@@ -67,6 +67,29 @@ func acpUsageToAgy(raw json.RawMessage) agytypes.Usage {
 	}
 }
 
+// clampACPUsage repairs missing or multi-step-accumulated session/prompt usage using
+// the latest usage_update context window reading so clients track context occupancy accurately.
+func clampACPUsage(usage agytypes.Usage, lastUsedTokens int, multiStep bool) agytypes.Usage {
+	if lastUsedTokens <= 0 {
+		return usage
+	}
+	if multiStep || usage.InputTokens == 0 || usage.InputTokens > lastUsedTokens*2 {
+		rawInput := usage.InputTokens
+		usage.InputTokens = lastUsedTokens
+		if rawInput > 0 && usage.CacheReadTokens > 0 {
+			scaledCache := int(int64(usage.CacheReadTokens) * int64(lastUsedTokens) / int64(rawInput))
+			if scaledCache > usage.InputTokens {
+				scaledCache = usage.InputTokens
+			}
+			usage.CacheReadTokens = scaledCache
+		} else if usage.CacheReadTokens > usage.InputTokens {
+			usage.CacheReadTokens = usage.InputTokens
+		}
+		usage.TotalTokens = usage.InputTokens + usage.OutputTokens
+	}
+	return usage
+}
+
 func sessionGone(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "session") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "no such"))
@@ -103,17 +126,22 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 
 	var text strings.Builder
 	var thinking strings.Builder
+	lastUsedTokens := 0
+	sawToolCall := false
 	cancelTurn := func() {
 		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
 	}
 	handle := func(items []acpUpdate) error {
 		for _, u := range items {
-			if u.Text == "" {
-				continue
-			}
 			switch u.Kind {
+			case "usage_update":
+				if u.Used > 0 {
+					lastUsedTokens = u.Used
+				}
+			case "tool_call", "tool_call_update":
+				sawToolCall = true
 			case "agent_thought_chunk":
-				if !captureThought {
+				if u.Text == "" || !captureThought {
 					continue
 				}
 				thinking.WriteString(u.Text)
@@ -123,6 +151,9 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 					}
 				}
 			case "agent_message_chunk":
+				if u.Text == "" {
+					continue
+				}
 				text.WriteString(u.Text)
 				if onDelta != nil {
 					if err := onDelta(u.Text); err != nil {
@@ -169,7 +200,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				Status:         "SUCCESS",
 				Response:       text.String(),
 				Thinking:       thinking.String(),
-				Usage:          acpUsageToAgy(res.Usage),
+				Usage:          clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
 			}, nil, false
 		case <-ctx.Done():
 			cancelTurn()
