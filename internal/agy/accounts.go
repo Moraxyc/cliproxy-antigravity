@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -17,11 +21,13 @@ import (
 var accountsPageHTML []byte
 
 const (
-	AccountsManagementPath = "/agy/accounts"
-	AccountsResourcePath   = "/accounts"
+	AccountsManagementPath    = "/agy/accounts"
+	AccountsResetCooldownPath = "/agy/accounts/reset-cooldown"
+	AccountsResourcePath      = "/accounts"
 )
 
 type AccountReport struct {
+	AuthIndex      string       `json:"auth_index,omitempty"`
 	File           string       `json:"file"`
 	Email          string       `json:"email"`
 	Home           string       `json:"home,omitempty"`
@@ -30,10 +36,29 @@ type AccountReport struct {
 	StatusMessage  string       `json:"status_message,omitempty"`
 	Unavailable    bool         `json:"unavailable,omitempty"`
 	NextRetryAfter string       `json:"next_retry_after,omitempty"`
+	Models         []string     `json:"models,omitempty"`
 	SignedIn       bool         `json:"signed_in"`
 	FetchedAt      string       `json:"fetched_at,omitempty"`
 	Groups         []LimitGroup `json:"groups"`
 	Error          string       `json:"error,omitempty"`
+}
+
+type AccountResetCooldownRequest struct {
+	AuthIndex string `json:"auth_index,omitempty"`
+	File      string `json:"file,omitempty"`
+}
+
+type AccountResetCooldownResult struct {
+	Status         string   `json:"status"`
+	AuthIndex      string   `json:"auth_index,omitempty"`
+	File           string   `json:"file"`
+	HostReset      bool     `json:"host_reset"`
+	LocalCleared   int      `json:"local_cleared"`
+	Models         []string `json:"models,omitempty"`
+	RuntimeStatus  string   `json:"runtime_status,omitempty"`
+	StatusMessage  string   `json:"status_message,omitempty"`
+	Unavailable    bool     `json:"unavailable,omitempty"`
+	NextRetryAfter string   `json:"next_retry_after,omitempty"`
 }
 
 type AccountsReport struct {
@@ -50,8 +75,31 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 	report := AccountsReport{Tracking: cfg.LimitsTracking, Accounts: []AccountReport{}}
 	report.AccountsDir, _ = AccountsDirFor(cfg)
 	records, _, _ := listAgyAuthRecords(authDir)
+	var modelsByIndex, modelsByID map[string][]string
+	if pluginabi.HasHostCaller() {
+		if creds, err := pluginabi.HostAuthModels(""); err == nil && len(creds) > 0 {
+			modelsByIndex = make(map[string][]string, len(creds))
+			modelsByID = make(map[string][]string, len(creds))
+			for _, c := range creds {
+				if len(c.Models) == 0 {
+					continue
+				}
+				if c.AuthIndex != "" {
+					modelsByIndex[c.AuthIndex] = c.Models
+				}
+				if c.ID != "" {
+					modelsByID[c.ID] = c.Models
+				}
+			}
+		}
+	}
 	for _, rec := range records {
+		models := modelsByIndex[rec.AuthIndex]
+		if len(models) == 0 && rec.ID != "" {
+			models = modelsByID[rec.ID]
+		}
 		acc := AccountReport{
+			AuthIndex:      rec.AuthIndex,
 			File:           rec.Name,
 			Email:          rec.Email,
 			Home:           rec.Home,
@@ -60,6 +108,7 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 			StatusMessage:  rec.StatusMessage,
 			Unavailable:    rec.Unavailable,
 			NextRetryAfter: rec.NextRetryAfter,
+			Models:         models,
 			Groups:         []LimitGroup{},
 		}
 		accCfg, err := config.WithAccount(cfg, map[string]any{"home": rec.Home})
@@ -106,6 +155,62 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 	}
 	wg.Wait()
 	return report
+}
+
+// ResetAccountCooldown clears the plugin's local runtime exhaustion cache for one
+// account and, when the host callback bridge is active, invokes
+// host.routing.reset_cooldown so the host also clears its routing cooldown state.
+func ResetAccountCooldown(cfg config.Config, authDir, authIndex, file string) (AccountResetCooldownResult, int, error) {
+	authIndex = strings.TrimSpace(authIndex)
+	file = strings.TrimSpace(file)
+	if authIndex == "" && file == "" {
+		return AccountResetCooldownResult{}, http.StatusBadRequest, errors.New("auth_index or file is required")
+	}
+	records, _, _ := listAgyAuthRecords(authDir)
+	var matched *agyAuthRecord
+	for i := range records {
+		rec := &records[i]
+		if authIndex != "" && rec.AuthIndex == authIndex {
+			matched = rec
+			break
+		}
+		if file != "" && strings.EqualFold(rec.Name, file) {
+			matched = rec
+			break
+		}
+	}
+	if matched == nil {
+		return AccountResetCooldownResult{}, http.StatusNotFound, errors.New("Antigravity account not found")
+	}
+	accCfg, err := config.WithAccount(cfg, map[string]any{"home": matched.Home})
+	if err != nil {
+		return AccountResetCooldownResult{}, http.StatusBadRequest, err
+	}
+	localCleared := ResetAccountRuntimeCooldown(accCfg)
+	res := AccountResetCooldownResult{
+		Status:       "ok",
+		AuthIndex:    matched.AuthIndex,
+		File:         matched.Name,
+		LocalCleared: localCleared,
+	}
+	if pluginabi.HasHostCaller() && matched.AuthIndex != "" {
+		hostResp, errReset := pluginabi.HostRoutingResetCooldown(matched.AuthIndex)
+		if errReset != nil {
+			return res, http.StatusBadGateway, fmt.Errorf("reset host cooldown: %w", errReset)
+		}
+		res.HostReset = true
+		res.AuthIndex = agytypes.NonEmpty(hostResp.AuthIndex, matched.AuthIndex)
+		res.Models = hostResp.Models
+		if rt, errRT := pluginabi.HostAuthGetRuntime(res.AuthIndex); errRT == nil {
+			res.RuntimeStatus = rt.Status
+			res.StatusMessage = rt.StatusMessage
+			res.Unavailable = rt.Unavailable
+			if !rt.NextRetryAfter.IsZero() {
+				res.NextRetryAfter = rt.NextRetryAfter.UTC().Format(time.RFC3339)
+			}
+		}
+	}
+	return res, http.StatusOK, nil
 }
 
 func AccountsPageResponse() pluginabi.ManagementResponse {

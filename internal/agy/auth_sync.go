@@ -14,6 +14,8 @@ import (
 )
 
 type agyAuthRecord struct {
+	ID             string
+	AuthIndex      string
 	Name           string
 	Path           string
 	Email          string
@@ -89,6 +91,8 @@ func listAgyAuthRecords(authDir string) (records []agyAuthRecord, allNames []str
 				nextRetry = entry.NextRetryAfter.UTC().Format(time.RFC3339)
 			}
 			records = append(records, agyAuthRecord{
+				ID:             entry.ID,
+				AuthIndex:      entry.AuthIndex,
 				Name:           entry.Name,
 				Path:           entry.Path,
 				Email:          agytypes.NonEmpty(entry.Email, meta.Email),

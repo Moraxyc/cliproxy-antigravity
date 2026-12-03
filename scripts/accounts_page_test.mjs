@@ -218,3 +218,132 @@ test('ignores stale copy completion after cancel and restart', async () => {
   assert.equal(getElementById('copyLoginUrlBtn').textContent, 'Copy URL');
   assert.equal(execCommandCalls, 0);
 });
+
+test('renders runtime cooldown/ToS badges, models count, and resets cooldown', async () => {
+  const elements = new Map();
+  const makeEl = (tag = '', id = '') => {
+    const classes = new Set();
+    const listeners = new Map();
+    const attrs = new Map();
+    const children = [];
+    return {
+      tag, id, value: '', href: '', textContent: '', disabled: false, checked: false, open: false, className: '',
+      children,
+      attrs,
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (name, force) => (force === undefined ? (classes.has(name) ? classes.delete(name) : classes.add(name)) : (force ? classes.add(name) : classes.delete(name))),
+        contains: (name) => classes.has(name),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch: async (type, ev = { preventDefault() {} }) => {
+        for (const fn of listeners.get(type) || []) await fn(ev);
+      },
+      removeAttribute(attr) { attrs.delete(attr); if (attr === 'href') this.href = ''; },
+      setAttribute(k, v) { attrs.set(k, v); },
+      replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+      append(...nodes) { children.push(...nodes); },
+      focus() {}, select() {}, close() {},
+    };
+  };
+  const getElementById = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl('div', id));
+    return elements.get(id);
+  };
+  const collectText = (node) => {
+    if (typeof node === 'string') return node;
+    if (!node) return '';
+    return [node.textContent || '', ...(node.children || []).map(collectText)].filter(Boolean).join(' ');
+  };
+  const findButton = (node, label) => {
+    if (!node || typeof node === 'string') return null;
+    if (node.tag === 'button' && collectText(node).trim() === label) return node;
+    for (const c of node.children || []) {
+      const found = findButton(c, label);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const calls = [];
+  let resetDone = false;
+  const window = {};
+  window.parent = window;
+  runInNewContext(script, {
+    window, TextEncoder, TextDecoder, atob, URL, setTimeout, clearTimeout, Date,
+    document: {
+      getElementById,
+      createElement: (tag) => makeEl(tag),
+      createTextNode: (text) => text,
+    },
+    location: { host, origin },
+    navigator: { userAgent },
+    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(origin) : null) },
+    fetch: async (url, init = {}) => {
+      calls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      if (url === '/v0/management/agy/accounts') {
+        return {
+          ok: true,
+          json: async () => ({
+            tracking: true,
+            accounts: [
+              {
+                auth_index: 'idx-cool',
+                file: 'antigravity-cool.json',
+                email: 'cool@example.com',
+                signed_in: true,
+                disabled: false,
+                unavailable: !resetDone,
+                status: resetDone ? 'active' : 'cooldown',
+                status_message: resetDone ? '' : 'quota exhausted',
+                next_retry_after: resetDone ? '' : '2099-01-01T00:00:00Z',
+                models: ['agy/gemini-4-neon', 'agy/claude-opus-5-5'],
+                groups: [],
+              },
+              {
+                auth_index: 'idx-tos',
+                file: 'antigravity-tos.json',
+                email: 'tos@example.com',
+                signed_in: true,
+                disabled: true,
+                status: 'disabled',
+                status_message: 'tos_violation: This service has been disabled in this account',
+                groups: [],
+              },
+            ],
+          }),
+        };
+      }
+      if (url === '/v0/management/agy/accounts/reset-cooldown' && init.method === 'POST') {
+        resetDone = true;
+        return { ok: true, json: async () => ({ status: 'ok', auth_index: 'idx-cool', host_reset: true, local_cleared: 1 }) };
+      }
+      throw new Error(`unexpected fetch: ${init.method} ${url}`);
+    },
+  });
+  await new Promise(setImmediate);
+
+  const list = getElementById('accounts');
+  const rendered = collectText(list);
+  assert.match(rendered, /Cooldown/);
+  assert.match(rendered, /2 registered models/);
+  assert.match(rendered, /quota exhausted/);
+  assert.match(rendered, /ToS disabled/);
+
+  const resetBtn = findButton(list, 'Reset cooldown');
+  assert.ok(resetBtn, 'expected Reset cooldown button on cooling account');
+  await resetBtn.dispatch('click');
+  await new Promise(setImmediate);
+
+  const postCall = calls.find((c) => c.url === '/v0/management/agy/accounts/reset-cooldown');
+  assert.deepEqual(postCall, {
+    url: '/v0/management/agy/accounts/reset-cooldown',
+    method: 'POST',
+    body: { auth_index: 'idx-cool', file: 'antigravity-cool.json' },
+  });
+  assert.equal(findButton(getElementById('accounts'), 'Reset cooldown'), null);
+});

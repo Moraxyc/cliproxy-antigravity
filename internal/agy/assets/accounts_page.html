@@ -45,7 +45,7 @@
   .account .who { font-weight: 600; overflow-wrap: anywhere; }
   .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .badge { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; margin-left: 6px; font-weight: 500; }
-  .badge.ok { color: var(--ok); } .badge.off { color: var(--muted); } .badge.bad { color: var(--danger); }
+  .badge.ok { color: var(--ok); } .badge.off { color: var(--muted); } .badge.warn { color: var(--warn); } .badge.bad { color: var(--danger); }
   .groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px; margin-top: 12px; }
   .group { font-size: 13px; }
   .group .name { font-weight: 600; margin-bottom: 4px; }
@@ -215,7 +215,17 @@
   }
 
   function request(action, params = {}) {
-    if (parentOrigin) return panelRequest(action, params);
+    if (parentOrigin) {
+      if (action === 'reset-cooldown') {
+        return panelRequest(action, params).catch((err) => {
+          if (panelKey()) {
+            return directRequest('POST', '/v0/management/agy/accounts/reset-cooldown', { auth_index: params.auth_index || '', file: params.file || '' });
+          }
+          throw err;
+        });
+      }
+      return panelRequest(action, params);
+    }
     // Direct same-origin fallback when opened outside the panel iframe.
     switch (action) {
       case 'list':
@@ -224,6 +234,8 @@
         return directRequest('PATCH', '/v8/management/credentials/status', { name: params.file, disabled: params.disabled });
       case 'remove':
         return directRequest('DELETE', '/v8/management/credentials?name=' + encodeURIComponent(params.file));
+      case 'reset-cooldown':
+        return directRequest('POST', '/v0/management/agy/accounts/reset-cooldown', { auth_index: params.auth_index || '', file: params.file || '' });
       case 'start-login':
         return directRequest('GET', '/v8/management/oauth/auth-url?provider=' + PROVIDER);
       case 'submit-code': {
@@ -294,15 +306,44 @@
     return hideEmail ? `Account ${index + 1}` : (acc.email || acc.file);
   }
 
+  function isTosStatus(acc) {
+    const msg = (acc.status_message || '').toLowerCase();
+    return msg.includes('tos_violation') || msg.includes('terms of service') || msg.includes('disabled in this account');
+  }
+
+  function hasActiveCooldown(acc) {
+    if (acc.disabled) return false;
+    if (acc.unavailable) return true;
+    if (acc.next_retry_after) {
+      const ts = Date.parse(acc.next_retry_after);
+      if (!Number.isNaN(ts) && ts > Date.now()) return true;
+    }
+    const st = (acc.status || '').trim().toLowerCase();
+    return Boolean(st && st !== 'active' && st !== 'ready' && st !== 'ok');
+  }
+
   function accountCard(acc, index) {
     const who = accountLabel(acc, index);
-    const status = acc.disabled ? el('span', { class: 'badge off' }, 'Disabled')
-      : acc.signed_in ? el('span', { class: 'badge ok' }, 'Enabled')
-      : el('span', { class: 'badge bad' }, 'Not signed in');
+    const tos = isTosStatus(acc);
+    const cooling = hasActiveCooldown(acc);
+    const status = acc.disabled ? el('span', { class: tos ? 'badge bad' : 'badge off' }, tos ? 'ToS disabled' : 'Disabled')
+      : !acc.signed_in ? el('span', { class: 'badge bad' }, 'Not signed in')
+      : tos ? el('span', { class: 'badge bad' }, 'ToS violation')
+      : cooling ? el('span', { class: 'badge warn' }, (acc.status || '').toLowerCase() === 'cooldown' || acc.next_retry_after ? 'Cooldown' : 'Unavailable')
+      : el('span', { class: 'badge ok' }, 'Enabled');
     const action = acc.disabled ? 'Enable' : 'Disable';
     const toggle = el('button', { 'aria-label': `${action} ${who}`, onclick: () => setDisabled(acc, !acc.disabled) }, action);
+    const resetBtn = cooling ? el('button', { 'aria-label': `Reset cooldown for ${who}`, onclick: () => resetCooldown(acc) }, 'Reset cooldown') : null;
     const remove = el('button', { class: 'danger', 'aria-label': `Remove ${who}`, onclick: () => askToRemove(acc, index) }, 'Remove');
     toggle.disabled = remove.disabled = loading || mutating;
+    if (resetBtn) resetBtn.disabled = loading || mutating;
+    const runtimeParts = [];
+    if (acc.next_retry_after) {
+      const ts = Date.parse(acc.next_retry_after);
+      if (!Number.isNaN(ts)) runtimeParts.push('Retry after ' + new Date(ts).toLocaleString());
+    }
+    if (acc.status_message) runtimeParts.push(quotaLabel(acc.status_message));
+    const modelsCount = Array.isArray(acc.models) ? acc.models.length : 0;
     const groups = el('div', { class: 'groups' });
     for (const g of acc.groups || []) {
       groups.append(el('div', { class: 'group' }, el('div', { class: 'name' }, quotaLabel(g.name)), ...(g.buckets || []).map(bucketRow)));
@@ -311,8 +352,10 @@
       el('header', {},
         el('div', {},
           el('div', { class: 'who' }, el('span', {}, who), status),
-          hideEmail ? null : el('div', { class: 'meta' }, acc.home ? 'Home: ' + acc.home : 'Home: CLIProxyAPI user home', ' · ', acc.file)),
-        el('div', { class: 'row' }, toggle, remove)),
+          hideEmail ? null : el('div', { class: 'meta' }, acc.home ? 'Home: ' + acc.home : 'Home: CLIProxyAPI user home', ' · ', acc.file),
+          modelsCount ? el('div', { class: 'meta', title: acc.models.join(', ') }, `${modelsCount} registered model${modelsCount === 1 ? '' : 's'}`) : null),
+        el('div', { class: 'row' }, resetBtn, toggle, remove)),
+      runtimeParts.length ? el('div', { class: tos ? 'err' : 'meta' }, runtimeParts.join(' · ')) : null,
       groups.children.length ? groups : null,
       acc.fetched_at && !acc.error ? el('div', { class: 'meta' }, 'Limits checked ' + new Date(acc.fetched_at).toLocaleString()) : null,
       acc.error ? el('div', { class: 'err' },
@@ -383,6 +426,16 @@
       disabled ? 'Account disabled.' : 'Account enabled.', 'Could not change account status.', () => {
         acc.disabled = disabled;
         if (disabled) { acc.groups = []; acc.fetched_at = ''; }
+      });
+  }
+
+  function resetCooldown(acc) {
+    return mutate('reset-cooldown', { auth_index: acc.auth_index || '', file: acc.file },
+      'Account cooldown reset.', 'Could not reset account cooldown.', () => {
+        acc.unavailable = false;
+        acc.next_retry_after = '';
+        acc.status = 'active';
+        acc.status_message = '';
       });
   }
 

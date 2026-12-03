@@ -595,3 +595,98 @@ func TestQuotaDescribeAndResetClearsRuntimeCooldown(t *testing.T) {
 		t.Fatalf("expected quota.reset to mark limits stale (calls=%d)", *calls)
 	}
 }
+
+func TestAccountsHostModelsAndResetCooldownRoute(t *testing.T) {
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "cool@example.com")
+	prevCfg := config.Current()
+	cfg := config.Default()
+	cfg.LimitsTracking = true
+	cfg.EnforceLimits = true
+	SetConfig(cfg)
+	t.Cleanup(func() {
+		SetConfig(prevCfg)
+		agy.InvalidateLimits()
+	})
+
+	var resetCalledWith string
+	var runtimeChecked bool
+	pluginabi.RegisterHostCaller(pluginTestHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(pluginabi.HostAuthListResponse{Files: []pluginabi.HostAuthFileEntry{{
+				ID:            "auth-cool",
+				AuthIndex:     "idx-cool",
+				Name:          "antigravity-cool.json",
+				Provider:      "agy",
+				Email:         "cool@example.com",
+				Status:        "cooldown",
+				StatusMessage: "quota exhausted",
+				Unavailable:   true,
+			}}})
+		case pluginabi.MethodHostAuthGet:
+			raw, _ := json.Marshal(map[string]any{"type": "agy", "email": "cool@example.com", "home": acctHome})
+			return json.Marshal(pluginabi.HostAuthGetResponse{AuthIndex: "idx-cool", Name: "antigravity-cool.json", JSON: raw})
+		case pluginabi.MethodHostAuthModels:
+			return json.Marshal(pluginabi.HostAuthModelsResponse{Credentials: []pluginabi.HostAuthModelsEntry{{
+				ID:        "auth-cool",
+				AuthIndex: "idx-cool",
+				Provider:  "agy",
+				Models:    []string{"agy/gemini-4-neon", "agy/claude-opus-5-5"},
+			}}})
+		case pluginabi.MethodHostRoutingResetCooldown:
+			req := payload.(pluginabi.HostRoutingResetCooldownRequest)
+			resetCalledWith = req.AuthIndex
+			return json.Marshal(pluginabi.HostRoutingResetCooldownResponse{
+				AuthIndex: req.AuthIndex,
+				Models:    []string{"agy/gemini-4-neon"},
+			})
+		case pluginabi.MethodHostAuthGetRuntime:
+			runtimeChecked = true
+			return json.Marshal(pluginabi.HostAuthGetRuntimeResponse{Auth: pluginabi.HostAuthFileEntry{
+				AuthIndex:   "idx-cool",
+				Status:      "active",
+				Unavailable: false,
+			}})
+		default:
+			return json.RawMessage("{}"), nil
+		}
+	}))
+	t.Cleanup(func() { pluginabi.RegisterHostCaller(nil) })
+	stubLimits(t, fixtureLimits(t), nil)
+
+	accounts := accountsFromRoute(t)
+	if len(accounts) != 1 || accounts[0].AuthIndex != "idx-cool" || len(accounts[0].Models) != 2 {
+		t.Fatalf("accounts with host models = %#v", accounts)
+	}
+
+	accCfg := cfg
+	accCfg.AccountHome = acctHome
+	_ = agy.HandleExecutionError(accCfg, "gemini-4-hydrogen", &pluginabi.Error{
+		Code:              "agy_rate_limit",
+		Message:           "quota reached",
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: 600,
+	})
+
+	if resp := HandleManagement(pluginabi.ManagementRequest{Method: http.MethodGet, Path: "/v0/management/agy/accounts/reset-cooldown"}); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET reset-cooldown status = %d, want 405", resp.StatusCode)
+	}
+
+	body, _ := json.Marshal(agy.AccountResetCooldownRequest{AuthIndex: "idx-cool"})
+	resp := HandleManagement(pluginabi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/agy/accounts/reset-cooldown", Body: body})
+	if resp.StatusCode != http.StatusOK || resp.Headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST reset-cooldown status=%d headers=%v body=%s", resp.StatusCode, resp.Headers, resp.Body)
+	}
+	var res agy.AccountResetCooldownResult
+	if err := json.Unmarshal(resp.Body, &res); err != nil {
+		t.Fatalf("decode reset result: %v", err)
+	}
+	if !res.HostReset || res.LocalCleared < 1 || res.AuthIndex != "idx-cool" || res.RuntimeStatus != "active" || res.Unavailable || resetCalledWith != "idx-cool" || !runtimeChecked {
+		t.Fatalf("unexpected reset result: %#v (called=%q rt=%v)", res, resetCalledWith, runtimeChecked)
+	}
+	if pe := agy.CachedExhaustedModelError(cfg, config.SessionHome(acctHome), "agy/gemini-4-hydrogen"); pe != nil {
+		t.Fatalf("local cooldown still active after reset-cooldown: %#v", pe)
+	}
+}

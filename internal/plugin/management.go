@@ -32,7 +32,28 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 		}
 		return agy.AccountsPageResponse()
 	}
-	if method := strings.ToUpper(strings.TrimSpace(req.Method)); method != "" && method != http.MethodGet {
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if path == agy.AccountsResetCooldownPath {
+		if method != http.MethodPost {
+			return jsonManagementResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+		var body agy.AccountResetCooldownRequest
+		if len(req.Body) > 0 {
+			if err := json.Unmarshal(req.Body, &body); err != nil {
+				return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid request body: " + err.Error()})
+			}
+		}
+		res, status, err := agy.ResetAccountCooldown(config.Current(), agy.CurrentAuthDir(), body.AuthIndex, body.File)
+		var resp pluginabi.ManagementResponse
+		if err != nil {
+			resp = jsonManagementResponse(status, map[string]string{"error": err.Error()})
+		} else {
+			resp = jsonManagementResponse(status, res)
+		}
+		resp.Headers.Set("Cache-Control", "no-store")
+		return resp
+	}
+	if method != "" && method != http.MethodGet {
 		return jsonManagementResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
 	refresh := false

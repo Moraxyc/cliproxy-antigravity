@@ -48,8 +48,9 @@ With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quota
 
 1. **Management API**:
    - `GET /v0/management/agy/limits` (add `?refresh=1` to bypass the cache)
-   - `GET /v0/management/agy/accounts` (per-account limits with `Cache-Control: no-store`; add `?refresh=1` to refresh)
-2. **CLIProxyAPI Quota API**: implements `quota_provider` (`quota.identifier`, `quota.describe`, `quota.fetch`), backing `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota`.
+   - `GET /v0/management/agy/accounts` (per-account limits, host runtime status, and host-registered models with `Cache-Control: no-store`; add `?refresh=1` to refresh)
+   - `POST /v0/management/agy/accounts/reset-cooldown` (clears plugin local cooldown cache and calls `host.routing.reset_cooldown` for the matching `auth_index` or `file` without modifying token files)
+2. **CLIProxyAPI Quota API**: implements `quota_provider` (`quota.identifier`, `quota.describe`, `quota.fetch`, `quota.reset`), backing `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota`. `quota.reset` clears the plugin's local runtime exhaustion cache and marks `/usage` limits stale (remote Antigravity quota still refreshes on Google's schedule).
 3. **Response Headers** (forwarded when `requests.passthrough-headers: true` is set in CLIProxyAPI):
    - `X-AGY-Limit-Group`
    - `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset` (and `5h` / window equivalents)
@@ -59,6 +60,7 @@ With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quota
 
 ### Error Classification & Runtime Cooldowns
 
-- Client payload faults return `request_scoped` (`400`) without cooling down credentials; unrecognized models return `model_not_found` (`404`).
-- Quota/rate-limit errors (`agy_rate_limit` / `agy_quota_exhausted`, HTTP `429`) extract `retry_after_seconds` from `AGY_ERROR` stderr payloads, reset phrases/timestamps, or ACP inline `⚠` warning banners, and record runtime group cooldowns so CLIProxyAPI rotates to another account.
+- Client payload faults return `request_scoped` (`400`) without cooling down credentials; unrecognized models return `model_not_found` (`404`); pre-connection network/dial/TLS errors return `transient_transport` (`502`) so CLIProxyAPI retries without cooling credentials.
+- Server-side `503` / `MODEL_CAPACITY_EXHAUSTED` responses preserve HTTP `503` (`agy_service_unavailable`) without marking account quota caches stale.
+- Quota/rate-limit errors (`agy_rate_limit` / `agy_quota_exhausted`, HTTP `429`) extract `retry_after_seconds` from `AGY_ERROR` stderr payloads, reset phrases/timestamps, JSON `retry_delay` / `quota_reset_delay` fields, or ACP inline `⚠` warning banners, and record runtime group cooldowns so CLIProxyAPI rotates to another account.
 - Streaming failures propagate structured `error_detail` via `host.stream.close` to preserve their HTTP status and `retry_after_seconds`.

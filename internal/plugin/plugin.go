@@ -302,6 +302,10 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 				Method:      http.MethodGet,
 				Path:        agy.AccountsManagementPath,
 				Description: "Antigravity accounts with their usage limits. Add ?refresh=1 to bypass the limits cache.",
+			}, {
+				Method:      http.MethodPost,
+				Path:        agy.AccountsResetCooldownPath,
+				Description: "Clear host and plugin cooldown state for one Antigravity account without modifying token files.",
 			}},
 			Resources: []pluginabi.ResourceRoute{{
 				Path:        agy.AccountsResourcePath,
