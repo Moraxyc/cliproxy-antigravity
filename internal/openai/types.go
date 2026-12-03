@@ -165,6 +165,15 @@ func DeclaredToolSchemas(payload []byte) ToolSchemaMap {
 	return ToolSchemasFromSpecs(req.Tools)
 }
 
+type jsonSchemaNode struct {
+	Type  json.RawMessage   `json:"type"`
+	Enum  []json.RawMessage `json:"enum"`
+	Const json.RawMessage   `json:"const"`
+	AnyOf []jsonSchemaNode  `json:"anyOf"`
+	OneOf []jsonSchemaNode  `json:"oneOf"`
+	AllOf []jsonSchemaNode  `json:"allOf"`
+}
+
 func ToolSchemasFromSpecs(tools []json.RawMessage) ToolSchemaMap {
 	if len(tools) == 0 {
 		return nil
@@ -175,9 +184,7 @@ func ToolSchemasFromSpecs(tools []json.RawMessage) ToolSchemaMap {
 			Function struct {
 				Name       string `json:"name"`
 				Parameters struct {
-					Properties map[string]struct {
-						Type json.RawMessage `json:"type"`
-					} `json:"properties"`
+					Properties map[string]jsonSchemaNode `json:"properties"`
 				} `json:"parameters"`
 			} `json:"function"`
 		}
@@ -186,7 +193,7 @@ func ToolSchemasFromSpecs(tools []json.RawMessage) ToolSchemaMap {
 		}
 		params := make(map[string]string, len(spec.Function.Parameters.Properties))
 		for pname, prop := range spec.Function.Parameters.Properties {
-			if typ := primarySchemaType(prop.Type); typ != "" {
+			if typ := inferSchemaType(prop, 0); typ != "" {
 				params[pname] = typ
 			}
 		}
@@ -195,21 +202,133 @@ func ToolSchemasFromSpecs(tools []json.RawMessage) ToolSchemaMap {
 	return out
 }
 
-func primarySchemaType(raw json.RawMessage) string {
+func nonNullSchemaTypes(raw json.RawMessage) []string {
 	if len(raw) == 0 {
-		return ""
+		return nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return strings.ToLower(strings.TrimSpace(s))
+		t := strings.ToLower(strings.TrimSpace(s))
+		if t == "" || t == "null" {
+			return nil
+		}
+		return []string{t}
 	}
 	var list []string
 	if json.Unmarshal(raw, &list) == nil {
+		var out []string
 		for _, item := range list {
 			t := strings.ToLower(strings.TrimSpace(item))
 			if t != "" && t != "null" {
-				return t
+				out = append(out, t)
 			}
+		}
+		return out
+	}
+	return nil
+}
+
+func schemaLiteralType(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var v any
+	if json.Unmarshal([]byte(trimmed), &v) != nil {
+		return ""
+	}
+	switch v.(type) {
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case float64:
+		return "number"
+	default:
+		return ""
+	}
+}
+
+func isNullOnlySchemaNode(node jsonSchemaNode) bool {
+	if len(node.Type) == 0 || len(node.Enum) > 0 || len(node.Const) > 0 ||
+		len(node.AnyOf) > 0 || len(node.OneOf) > 0 || len(node.AllOf) > 0 {
+		return false
+	}
+	var s string
+	if json.Unmarshal(node.Type, &s) == nil {
+		return strings.EqualFold(strings.TrimSpace(s), "null")
+	}
+	var list []string
+	if json.Unmarshal(node.Type, &list) == nil && len(list) > 0 {
+		for _, item := range list {
+			if !strings.EqualFold(strings.TrimSpace(item), "null") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func inferSchemaType(node jsonSchemaNode, depth int) string {
+	if depth > 4 {
+		return ""
+	}
+	if types := nonNullSchemaTypes(node.Type); len(types) == 1 {
+		return types[0]
+	} else if len(types) > 1 {
+		return ""
+	}
+	if typ := schemaLiteralType(node.Const); typ != "" {
+		return typ
+	}
+	if len(node.Enum) > 0 {
+		enumType := ""
+		mixed := false
+		for _, elem := range node.Enum {
+			if strings.TrimSpace(string(elem)) == "null" {
+				continue
+			}
+			t := schemaLiteralType(elem)
+			if t == "" {
+				mixed = true
+				break
+			}
+			if enumType == "" {
+				enumType = t
+			} else if enumType != t {
+				mixed = true
+				break
+			}
+		}
+		if !mixed && enumType != "" {
+			return enumType
+		}
+	}
+	for _, group := range [][]jsonSchemaNode{node.AnyOf, node.OneOf, node.AllOf} {
+		if len(group) == 0 {
+			continue
+		}
+		resolved := ""
+		conflict := false
+		for _, sub := range group {
+			if isNullOnlySchemaNode(sub) {
+				continue
+			}
+			t := inferSchemaType(sub, depth+1)
+			if t == "" {
+				conflict = true
+				break
+			}
+			if resolved == "" {
+				resolved = t
+			} else if resolved != t {
+				conflict = true
+				break
+			}
+		}
+		if !conflict && resolved != "" {
+			return resolved
 		}
 	}
 	return ""

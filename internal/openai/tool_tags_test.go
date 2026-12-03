@@ -245,3 +245,41 @@ func TestToolCallFormatJSONIgnoresTagBlocks(t *testing.T) {
 		t.Fatalf("json stream filter altered literal <tool_call> text: got %q, want %q", streamed.String(), sample)
 	}
 }
+
+func TestToolSchemasComposedAndEnumTypes(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"optStr":{"anyOf":[{"type":"string"},{"type":"null"}]},"oneOfStr":{"oneOf":[{"type":"string"},{"type":"null"}]},"allOfStr":{"allOf":[{"type":"string","minLength":1}]},"strEnum":{"enum":["0","1","true"]},"strConst":{"const":"42"},"numWithStrDesc":{"type":"integer","description":"do not confuse with \"string\""},"mixed":{"anyOf":[{"type":"string"},{"type":"object"}]}}}}}`),
+	}
+	declared := ToolNamesFromSpecs(tools)
+	schemas := ToolSchemasFromSpecs(tools)
+
+	resp := `<tool_call name="probe">
+<arg name="optStr">12345</arg>
+<arg name="oneOfStr">true</arg>
+<arg name="allOfStr">false</arg>
+<arg name="strEnum">0</arg>
+<arg name="strConst">42</arg>
+<arg name="numWithStrDesc">99</arg>
+<arg name="mixed">{"k":1}</arg>
+</tool_call>`
+
+	calls, ok := ExtractToolCallsWithSchemas(resp, true, declared, schemas)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected 1 call, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("unmarshal args: %v", err)
+	}
+	for _, key := range []string{"optStr", "oneOfStr", "allOfStr", "strEnum", "strConst"} {
+		if _, isStr := args[key].(string); !isStr {
+			t.Fatalf("expected %s to stay string, got %T (%#v)", key, args[key], args[key])
+		}
+	}
+	if v, isNum := args["numWithStrDesc"].(float64); !isNum || v != 99 {
+		t.Fatalf("expected numWithStrDesc=99, got %T (%#v)", args["numWithStrDesc"], args["numWithStrDesc"])
+	}
+	if m, isMap := args["mixed"].(map[string]any); !isMap || m["k"] != float64(1) {
+		t.Fatalf("expected mixed object to parse as object, got %T (%#v)", args["mixed"], args["mixed"])
+	}
+}
