@@ -295,6 +295,9 @@ func TestHandleExecutionErrorEnriches5hFromUsageAndEnforcesGroup(t *testing.T) {
 	if pe.RetryAfterSeconds < 4*3600 {
 		t.Fatalf("expected ~5h RetryAfterSeconds, got %d", pe.RetryAfterSeconds)
 	}
+	if !strings.Contains(pe.Message, "You've hit your limit · resets ") || !strings.Contains(pe.Message, "(UTC)") || !strings.Contains(pe.Message, "(reset after 4h") {
+		t.Fatalf("expected standardized reset message, got %q", pe.Message)
+	}
 
 	// Another model in the same group is immediately blocked by CheckModelLimits.
 	blocked := pluginabi.AsError(CheckModelLimits(cfg, "gemini-3.8-flash"))
@@ -323,6 +326,10 @@ func TestHandleExecutionErrorRecordsRuntime5hWhenUsageLagging(t *testing.T) {
 	pe := pluginabi.AsError(HandleExecutionError(cfg, "claude-sonnet-4-6", orig))
 	if pe.RetryAfterSeconds != 4*3600+55*60 {
 		t.Fatalf("RetryAfterSeconds = %d", pe.RetryAfterSeconds)
+	}
+
+	if !strings.Contains(pe.Message, "You've hit your limit · resets ") || !strings.Contains(pe.Message, "(reset after 4h55m0s)") {
+		t.Fatalf("expected runtime 429 message to carry standardized reset phrasing, got %q", pe.Message)
 	}
 
 	blocked := pluginabi.AsError(CheckModelLimits(cfg, "claude-opus-4-6-thinking"))

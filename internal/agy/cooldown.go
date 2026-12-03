@@ -145,10 +145,63 @@ func exhaustedModelErrorLocked(c *limitsCache, limits *Limits, nativeModel strin
 	}
 	retryAfter := 0
 	if bestReset.After(now) {
-		msg += fmt.Sprintf("; resets at %s (in %s)", bestReset.UTC().Format(time.RFC3339), bestReset.Sub(now).Round(time.Minute))
+		msg = formatQuotaResetMessage(msg, bestReset, now)
 		retryAfter = int(math.Ceil(bestReset.Sub(now).Seconds()))
 	}
 	return &pluginabi.Error{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+}
+
+// formatClaudeResetTime formats reset in the phrasing Claude Code recognizes for
+// rate-limit banners (e.g. "3pm (UTC)", "3:30pm (UTC)", or "Dec 5, 3pm (UTC)").
+func formatClaudeResetTime(reset, now time.Time) string {
+	u := reset.UTC()
+	hour := u.Hour()
+	ampm := "am"
+	if hour >= 12 {
+		ampm = "pm"
+	}
+	h12 := hour % 12
+	if h12 == 0 {
+		h12 = 12
+	}
+	timePart := fmt.Sprintf("%d%s", h12, ampm)
+	if u.Minute() != 0 {
+		timePart = fmt.Sprintf("%d:%02d%s", h12, u.Minute(), ampm)
+	}
+	if u.Sub(now) >= 24*time.Hour {
+		return fmt.Sprintf("%s %d, %s (UTC)", u.Month().String()[:3], u.Day(), timePart)
+	}
+	return timePart + " (UTC)"
+}
+
+// formatResetAfterDuration formats a positive duration as "XhYmZs" / "YmZs" / "Zs"
+// for downstream clients (e.g. T3 Code) that parse "(reset after ...)".
+func formatResetAfterDuration(d time.Duration) string {
+	secs := int64(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	h := secs / 3600
+	m := (secs % 3600) / 60
+	s := secs % 60
+	switch {
+	case h > 0:
+		return fmt.Sprintf("%dh%dm%ds", h, m, s)
+	case m > 0:
+		return fmt.Sprintf("%dm%ds", m, s)
+	default:
+		return fmt.Sprintf("%ds", s)
+	}
+}
+
+func formatQuotaResetMessage(detail string, reset, now time.Time) string {
+	remaining := reset.Sub(now)
+	return fmt.Sprintf("You've hit your limit · resets %s (%s; resets at %s) (reset after %s)",
+		formatClaudeResetTime(reset, now),
+		detail,
+		reset.UTC().Format(time.RFC3339),
+		formatResetAfterDuration(remaining),
+	)
 }
 
 // CheckModelLimits rejects a request up front when the model's quota group is known to be exhausted.
@@ -212,6 +265,11 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 	now := time.Now()
 	if pe.RetryAfterSeconds > 0 {
 		recordRuntimeQuotaExhaustion(cfg, nativeModel, pe.RetryAfterSeconds, now)
+		if !strings.Contains(pe.Message, "(reset after ") {
+			resetAt := now.Add(time.Duration(pe.RetryAfterSeconds) * time.Second)
+			detail := agytypes.NonEmpty(strings.TrimSpace(pe.Message), fmt.Sprintf("Antigravity limit for %s is exhausted", agytypes.NonEmpty(nativeModel, "model")))
+			pe.Message = formatQuotaResetMessage(detail, resetAt, now)
+		}
 		return err
 	}
 	if !cfg.LimitsTracking {
@@ -222,12 +280,17 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 	if group == nil {
 		return err
 	}
-	var bestReset time.Time
-	for _, b := range group.Buckets {
+	var (
+		exhaustedBucket *LimitBucket
+		bestReset       time.Time
+	)
+	for i := range group.Buckets {
+		b := &group.Buckets[i]
 		if !b.Exhausted(now) {
 			continue
 		}
 		if reset, ok := b.ResetAt(); ok && reset.After(bestReset) {
+			exhaustedBucket = b
 			bestReset = reset
 		}
 	}
@@ -236,6 +299,13 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 		if retryAfter > 0 {
 			pe.RetryAfterSeconds = retryAfter
 			recordRuntimeQuotaExhaustion(cfg, nativeModel, retryAfter, now)
+			if !strings.Contains(pe.Message, "(reset after ") {
+				detail := strings.TrimSpace(pe.Message)
+				if (detail == "" || strings.EqualFold(detail, "RESOURCE_EXHAUSTED")) && exhaustedBucket != nil {
+					detail = fmt.Sprintf("Antigravity %s limit for %s is exhausted", agytypes.NonEmpty(exhaustedBucket.Window, exhaustedBucket.ID), group.Name)
+				}
+				pe.Message = formatQuotaResetMessage(detail, bestReset, now)
+			}
 		}
 	}
 	return err
