@@ -82,7 +82,7 @@ func runACPStream(
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, err)
 		if out.HasSent() {
 			pe := pluginabi.AsError(handled)
-			if pe.Code == "agy_execution_error" || pe.Code == "agy_cancelled" {
+			if pe.Code == "agy_execution_error" || pe.Code == "agy_cancelled" || pe.Code == pluginabi.ErrorCodeTransientTransport {
 				handled = pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, pe.Message, http.StatusBadGateway)
 			}
 		}

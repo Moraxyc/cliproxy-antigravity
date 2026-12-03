@@ -476,6 +476,10 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	if midTurnTOS.Code != "tos_violation" || midTurnTOS.HTTPStatus != http.StatusForbidden {
 		t.Fatalf("unexpected mid-turn ToS warning classification: %#v", midTurnTOS)
 	}
+	capErr := pluginabi.AsError(ClassifyWarningReply("⚠ MODEL_CAPACITY_EXHAUSTED: No capacity available for model."))
+	if capErr.Code != "agy_service_unavailable" || capErr.HTTPStatus != http.StatusServiceUnavailable || !capErr.Retryable {
+		t.Fatalf("unexpected capacity warning classification: %#v", capErr)
+	}
 
 	g1 := &StreamGuard{}
 	if got := g1.Feed("\n"); got != "" {

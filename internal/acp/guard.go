@@ -81,6 +81,7 @@ func classifyACPBanner(banner string, strict bool) error {
 		return pluginabi.NewRetryableError("agy_execution_error", banner, http.StatusBadGateway)
 	}
 	if agy.IsTOSViolationMessage(banner) ||
+		agy.IsServerCapacityMessage(banner) ||
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "individual quota reached") ||
 		strings.Contains(lower, "exhausted your capacity") ||

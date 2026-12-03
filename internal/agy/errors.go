@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net"
 	"net/http"
 	"os/exec"
 	"regexp"
@@ -28,6 +29,8 @@ type StructuredError struct {
 var (
 	resetDurationPhraseRe = regexp.MustCompile(`(?i)(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+([0-9][0-9a-zA-Z.\s,]*?)(?:\.|,|;|$|\n)`)
 	resetAtPhraseRe       = regexp.MustCompile(`(?i)(?:resets?\s+at|reset[_ ]?time[:= ]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
+	jsonDelayStringRe     = regexp.MustCompile(`(?i)"(?:retry_?delay|quota_?reset_?delay)"\s*:\s*"([^"]+)"`)
+	jsonDelayNumberRe     = regexp.MustCompile(`(?i)"(?:retry_?delay|quota_?reset_?delay)"\s*:\s*(\d+(?:\.\d+)?)`)
 	durationTokenRe       = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s|ms)\b`)
 )
 
@@ -95,6 +98,28 @@ func ExtractRetryAfterSeconds(msg string, now time.Time) int {
 			return int(math.Ceil(d.Seconds()))
 		}
 	}
+	for _, m := range jsonDelayStringRe.FindAllStringSubmatch(msg, -1) {
+		if len(m) != 2 {
+			continue
+		}
+		if secs := SecondsFromResetTimestamp(m[1], now); secs > 0 {
+			return secs
+		}
+		if d, ok := ParseDurationFlexible(m[1]); ok && d > 0 {
+			return int(math.Ceil(d.Seconds()))
+		}
+		if val, err := strconv.ParseFloat(strings.TrimSpace(m[1]), 64); err == nil && val > 0 {
+			return int(math.Ceil(val))
+		}
+	}
+	for _, m := range jsonDelayNumberRe.FindAllStringSubmatch(msg, -1) {
+		if len(m) != 2 {
+			continue
+		}
+		if val, err := strconv.ParseFloat(strings.TrimSpace(m[1]), 64); err == nil && val > 0 {
+			return int(math.Ceil(val))
+		}
+	}
 	return 0
 }
 
@@ -128,6 +153,46 @@ func IsPermissionDeniedMessage(msg string) bool {
 	}
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "permission_denied") || strings.Contains(lower, "permission denied")
+}
+
+// IsServerCapacityMessage reports whether an agy error describes transient
+// server-side capacity exhaustion or HTTP 503 unavailability rather than
+// personal account quota exhaustion.
+func IsServerCapacityMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "your capacity") || strings.Contains(lower, "quota") {
+		return false
+	}
+	return strings.Contains(lower, "model_capacity_exhausted") ||
+		strings.Contains(lower, "no capacity available") ||
+		strings.Contains(lower, "503 service unavailable") ||
+		strings.Contains(lower, "service unavailable")
+}
+
+func isTransientTransportError(err error, lower string) bool {
+	if err != nil {
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr != nil {
+			return true
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr != nil {
+			return true
+		}
+	}
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "temporary failure in name resolution") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "host is unreachable") ||
+		strings.Contains(lower, "tls handshake timeout") ||
+		strings.Contains(lower, "tls: handshake") ||
+		strings.Contains(lower, "dial tcp") ||
+		strings.Contains(lower, "wsarecv") ||
+		strings.Contains(lower, "wsasend") ||
+		strings.Contains(lower, "i/o timeout")
 }
 
 func IsQuotaExhaustionMessage(msg string) bool {
@@ -206,12 +271,18 @@ func ClassifyError(err error, stderr string) error {
 			return classify403(msg, strings.EqualFold(strings.TrimSpace(structured.Reason), "TOS_VIOLATION"))
 		case structured.Status == "DEADLINE_EXCEEDED" || structured.Reason == "print_timeout":
 			return &pluginabi.Error{Code: "agy_timeout", Message: agytypes.NonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
+		case structured.ErrorCode == http.StatusServiceUnavailable || strings.EqualFold(strings.TrimSpace(structured.Status), "UNAVAILABLE"):
+			return classify503(msg, retryAfter)
 		case structured.ErrorCode >= 500 && structured.ErrorCode <= 599:
 			return &pluginabi.Error{Code: "agy_upstream_error", Message: agytypes.NonEmpty(msg, "Antigravity upstream error"), HTTPStatus: http.StatusBadGateway, Retryable: structured.Retryable}
 		}
 	}
 
 	switch {
+	case IsTOSViolationMessage(msg):
+		return classify403(msg, false)
+	case IsServerCapacityMessage(msg):
+		return classify503(msg, retryAfter)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
 		return classify429(msg, lower, false, true, retryAfter)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
@@ -222,6 +293,8 @@ func ClassifyError(err error, stderr string) error {
 		return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 	case IsPermissionDeniedMessage(msg):
 		return classify403(msg, false)
+	case !hasStructured && isTransientTransportError(err, lower):
+		return &pluginabi.Error{Code: pluginabi.ErrorCodeTransientTransport, Message: agytypes.NonEmpty(msg, "Antigravity CLI transport error"), HTTPStatus: http.StatusBadGateway, Retryable: true}
 	default:
 		return &pluginabi.Error{Code: "agy_execution_error", Message: agytypes.NonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
 	}
@@ -241,6 +314,16 @@ func classify403(msg string, structuredTOS bool) *pluginabi.Error {
 		Code:       "agy_permission_denied",
 		Message:    agytypes.NonEmpty(msg, "Antigravity denied the request"),
 		HTTPStatus: http.StatusForbidden,
+	}
+}
+
+func classify503(msg string, retryAfter int) *pluginabi.Error {
+	return &pluginabi.Error{
+		Code:              "agy_service_unavailable",
+		Message:           agytypes.NonEmpty(msg, "Antigravity service is temporarily unavailable"),
+		HTTPStatus:        http.StatusServiceUnavailable,
+		Retryable:         true,
+		RetryAfterSeconds: retryAfter,
 	}
 }
 
