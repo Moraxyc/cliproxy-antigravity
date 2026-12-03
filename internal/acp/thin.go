@@ -143,6 +143,11 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 	if conv == nil {
 		return
 	}
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
 		pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return

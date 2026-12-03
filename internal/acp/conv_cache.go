@@ -22,19 +22,32 @@ import (
 // Session reuse: Antigravity only hits its prompt cache inside one session, so a finished turn stays
 // open under a fingerprint of the transcript the client will resend and the next turn continues it.
 
-const (
-	acpConvIdleTTL = 30 * time.Minute
-	acpConvMax     = 256
-)
-
 type Conv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	idleTTL   time.Duration
 }
 
-func newConvLRU() *simplelru.LRU[string, *Conv] {
-	lru, err := simplelru.NewLRU[string, *Conv](acpConvMax+1, nil)
+func (c *Conv) ttl() time.Duration {
+	if c != nil && c.idleTTL > 0 {
+		return c.idleTTL
+	}
+	return config.DefaultACPSessionIdleTTL
+}
+
+func acpSessionCacheSize() int {
+	if n := config.Current().ACPSessionCacheSize; n > 0 {
+		return n
+	}
+	return config.DefaultACPSessionCacheSize
+}
+
+func newConvLRU(limit int) *simplelru.LRU[string, *Conv] {
+	if limit <= 0 {
+		limit = config.DefaultACPSessionCacheSize
+	}
+	lru, err := simplelru.NewLRU[string, *Conv](limit+1, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -44,7 +57,11 @@ func newConvLRU() *simplelru.LRU[string, *Conv] {
 var acpConvs = struct {
 	sync.Mutex
 	lru *simplelru.LRU[string, *Conv]
-}{lru: newConvLRU()}
+	cap int
+}{
+	lru: newConvLRU(config.DefaultACPSessionCacheSize),
+	cap: config.DefaultACPSessionCacheSize,
+}
 
 func convAlive(c *Conv, poolGen uint64) bool {
 	if c == nil || c.client == nil || !c.client.alive() {
@@ -72,11 +89,32 @@ func TakeConv(key string) *Conv {
 	return c
 }
 
+func syncConvLRUCapLocked(limit int) {
+	if acpConvs.cap < limit {
+		acpConvs.lru.Resize(limit + 1)
+		acpConvs.cap = limit
+	}
+}
+
+func trimConvLRULocked(limit int, evict *[]*Conv) {
+	for acpConvs.lru.Len() > limit {
+		if _, oldest, ok := acpConvs.lru.RemoveOldest(); ok {
+			*evict = append(*evict, oldest)
+		}
+	}
+	if acpConvs.cap != limit {
+		acpConvs.lru.Resize(limit + 1)
+		acpConvs.cap = limit
+	}
+}
+
 func PutConv(key string, c *Conv) {
 	poolGen := PoolGeneration()
+	limit := acpSessionCacheSize()
 	c.lastUsed = time.Now()
 	var evict []*Conv
 	acpConvs.Lock()
+	syncConvLRUCapLocked(limit)
 	if old, ok := acpConvs.lru.Peek(key); ok && old != nil && old != c {
 		evict = append(evict, old)
 	}
@@ -86,16 +124,12 @@ func PutConv(key string, c *Conv) {
 		if !ok || v == c {
 			continue
 		}
-		if time.Since(v.lastUsed) > acpConvIdleTTL || !convAlive(v, poolGen) {
+		if time.Since(v.lastUsed) > v.ttl() || !convAlive(v, poolGen) {
 			acpConvs.lru.Remove(k)
 			evict = append(evict, v)
 		}
 	}
-	for acpConvs.lru.Len() > acpConvMax {
-		if _, oldest, ok := acpConvs.lru.RemoveOldest(); ok {
-			evict = append(evict, oldest)
-		}
-	}
+	trimConvLRULocked(limit, &evict)
 	acpConvs.Unlock()
 	closeEvictedConvs(evict)
 }
@@ -105,16 +139,14 @@ func RestoreConv(key string, c *Conv) {
 	if !convAlive(c, PoolGeneration()) {
 		return
 	}
+	limit := acpSessionCacheSize()
 	var evict []*Conv
 	acpConvs.Lock()
+	syncConvLRUCapLocked(limit)
 	if existing, ok := acpConvs.lru.Peek(key); !ok || existing == nil {
 		c.lastUsed = time.Now()
 		acpConvs.lru.Add(key, c)
-		for acpConvs.lru.Len() > acpConvMax {
-			if _, oldest, ok := acpConvs.lru.RemoveOldest(); ok {
-				evict = append(evict, oldest)
-			}
-		}
+		trimConvLRULocked(limit, &evict)
 	} else if existing != c {
 		evict = append(evict, c)
 	}
@@ -123,16 +155,20 @@ func RestoreConv(key string, c *Conv) {
 }
 
 func DropAllConvs() {
+	limit := acpSessionCacheSize()
 	acpConvs.Lock()
-	acpConvs.lru = newConvLRU()
+	acpConvs.lru = newConvLRU(limit)
+	acpConvs.cap = limit
 	acpConvs.Unlock()
 }
 
 // CloseAllConvs clears the in-memory session cache and closes live sessions without stopping residents.
 func CloseAllConvs() {
+	limit := acpSessionCacheSize()
 	acpConvs.Lock()
 	old := acpConvs.lru.Values()
-	acpConvs.lru = newConvLRU()
+	acpConvs.lru = newConvLRU(limit)
+	acpConvs.cap = limit
 	acpConvs.Unlock()
 	for _, v := range old {
 		v := v

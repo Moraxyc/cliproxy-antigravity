@@ -584,3 +584,60 @@ func TestACPDispatchUsageUpdateAndClampTurnUsage(t *testing.T) {
 		t.Fatalf("missing inputTokens fallback = %+v", missing)
 	}
 }
+
+func TestACPSessionTTLsAndCacheSizeFollowConfig(t *testing.T) {
+	DropAllConvs()
+	t.Cleanup(func() {
+		DropAllConvs()
+		config.Set(config.Default())
+	})
+	cfg := config.Default()
+	cfg.ACPSessionIdleTTL = 12 * time.Hour
+	cfg.ACPOneShotSessionTTL = 15 * time.Second
+	cfg.ACPSessionCacheSize = 16
+	config.Set(cfg)
+
+	var closeBuf bytes.Buffer
+	client := &acpClient{dead: make(chan struct{}), in: nopWriteCloserBuf{&closeBuf}}
+
+	oneShot, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"rate this"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := &Conv{client: client, sessionID: "sess-oneshot"}
+	(&Plan{scope: ConvScope(cfg, agytypes.Options{NativeModel: "gemini-3.8-flash"}), messages: oneShot.Messages, chatReq: oneShot, cfg: cfg}).retainConv(c1, "ok", "", nil, false)
+	if c1.ttl() != 15*time.Second {
+		t.Fatalf("tool-less turn kept for %v, want 15s", c1.ttl())
+	}
+
+	agent, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"work"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := &Conv{client: client, sessionID: "sess-agent"}
+	(&Plan{scope: ConvScope(cfg, agytypes.Options{NativeModel: "gemini-3.8-flash"}), tools: agent.Tools, messages: agent.Messages, chatReq: agent, cfg: cfg}).retainConv(c2, "done", "", nil, false)
+	if c2.ttl() != 12*time.Hour {
+		t.Fatalf("tool turn kept for %v, want 12h", c2.ttl())
+	}
+
+	// Verify one-shot TTL expiry and custom cache size cap.
+	DropAllConvs()
+	old := &Conv{client: client, sessionID: "sess-expired", idleTTL: 15 * time.Second}
+	PutConv("k-expired", old)
+	acpConvs.Lock()
+	old.lastUsed = time.Now().Add(-30 * time.Second)
+	acpConvs.Unlock()
+
+	for i := 0; i < 18; i++ {
+		PutConv(fmt.Sprintf("k-%02d", i), &Conv{client: client, sessionID: fmt.Sprintf("sess-%02d", i), idleTTL: time.Hour})
+	}
+	if got := TakeConv("k-expired"); got != nil {
+		t.Fatalf("expected expired one-shot session to be evicted, got %+v", got)
+	}
+	if got := TakeConv("k-00"); got != nil {
+		t.Fatalf("expected oldest session above cache cap 16 to be evicted, got %+v", got)
+	}
+	if got := TakeConv("k-17"); got == nil {
+		t.Fatal("expected newest session within cache cap 16 to remain")
+	}
+}

@@ -324,6 +324,22 @@ func Parse(raw []byte) (Config, error) {
 			}
 		case "conv_debug_file":
 			cfg.ConvDebugFile = ExpandHome(value)
+		case "acp_session_idle_ttl", "acp_oneshot_session_ttl":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < 10*time.Second || d > 7*24*time.Hour {
+				return Config{}, fmt.Errorf("line %d: invalid %s %q: must be a duration from 10s to 168h", lineNo, key, value)
+			}
+			if key == "acp_session_idle_ttl" {
+				cfg.ACPSessionIdleTTL = d
+			} else {
+				cfg.ACPOneShotSessionTTL = d
+			}
+		case "acp_session_cache_size":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 16 || parsed > 10000 {
+				return Config{}, fmt.Errorf("line %d: invalid acp_session_cache_size %q: must be an integer from 16 to 10000", lineNo, value)
+			}
+			cfg.ACPSessionCacheSize = parsed
 		case "accounts_dir":
 			cleaned, err := ValidateWorkdir(value)
 			if err != nil {

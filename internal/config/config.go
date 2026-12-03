@@ -27,17 +27,19 @@ const (
 var Version = "0.7.1"
 
 const (
-	ModeACP                = "acp"
-	ModeACPThin            = "acp-thin"
-	ModeACPFat             = "acp-fat"
-	ModePrint              = "print"
-	PromptActionStage      = "stage"
-	PromptActionError      = "error"
-	DefaultMaxPromptBytes  = 150000
-	DefaultStreamKeepalive = "15s"
-	MinStreamKeepalive     = 15 * time.Second
-	ToolCallFormatTag      = "tag"
-	ToolCallFormatJSON     = "json"
+	ModeACP                    = "acp"
+	ModeACPThin                = "acp-thin"
+	ModeACPFat                 = "acp-fat"
+	ModePrint                  = "print"
+	PromptActionStage          = "stage"
+	PromptActionError          = "error"
+	DefaultMaxPromptBytes      = 150000
+	DefaultStreamKeepalive     = "15s"
+	MinStreamKeepalive         = 15 * time.Second
+	DefaultACPSessionIdleTTL   = 30 * time.Minute
+	DefaultACPSessionCacheSize = 256
+	ToolCallFormatTag          = "tag"
+	ToolCallFormatJSON         = "json"
 )
 
 type Config struct {
@@ -59,6 +61,9 @@ type Config struct {
 	StreamKeepaliveInterval   string
 	Mode                      string
 	ConvDebugFile             string
+	ACPSessionIdleTTL         time.Duration
+	ACPOneShotSessionTTL      time.Duration
+	ACPSessionCacheSize       int
 	DisableSystemPromptAppend bool
 	ToolCallFormat            string
 	SensitiveWords            []string
@@ -81,6 +86,9 @@ func Default() Config {
 		MaxPromptAction:         PromptActionStage,
 		StreamKeepaliveInterval: DefaultStreamKeepalive,
 		Mode:                    ModePrint,
+		ACPSessionIdleTTL:       DefaultACPSessionIdleTTL,
+		ACPOneShotSessionTTL:    DefaultACPSessionIdleTTL,
+		ACPSessionCacheSize:     DefaultACPSessionCacheSize,
 		ToolCallFormat:          ToolCallFormatTag,
 	}
 }

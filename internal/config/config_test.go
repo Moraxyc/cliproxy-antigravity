@@ -368,3 +368,22 @@ func TestACPModesThinAndFat(t *testing.T) {
 		}
 	}
 }
+
+func TestParseACPSessionSettings(t *testing.T) {
+	cfg, err := Parse([]byte("acp_session_idle_ttl: 12h\nacp_oneshot_session_ttl: 2m\nacp_session_cache_size: 512\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPSessionIdleTTL.Hours() != 12 || cfg.ACPOneShotSessionTTL.Minutes() != 2 || cfg.ACPSessionCacheSize != 512 {
+		t.Fatalf("parsed %v %v %d", cfg.ACPSessionIdleTTL, cfg.ACPOneShotSessionTTL, cfg.ACPSessionCacheSize)
+	}
+	def := Default()
+	if def.ACPSessionIdleTTL != DefaultACPSessionIdleTTL || def.ACPOneShotSessionTTL != DefaultACPSessionIdleTTL || def.ACPSessionCacheSize != DefaultACPSessionCacheSize {
+		t.Fatalf("defaults changed: %v %v %d", def.ACPSessionIdleTTL, def.ACPOneShotSessionTTL, def.ACPSessionCacheSize)
+	}
+	for _, bad := range []string{"acp_session_idle_ttl: 1s", "acp_session_idle_ttl: 200h", "acp_oneshot_session_ttl: soon", "acp_session_cache_size: 3", "acp_session_cache_size: 20000"} {
+		if _, err := Parse([]byte(bad + "\n")); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}
