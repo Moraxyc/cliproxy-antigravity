@@ -262,7 +262,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 	if err != nil {
 		return agytypes.Result{}, err
 	}
-	if acpErr := ClassifyWarningReply(result.Response); acpErr != nil {
+	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, result.Response); acpErr != nil {
 		if conv != nil {
 			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		}

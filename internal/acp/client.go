@@ -553,6 +553,10 @@ func (c *acpClient) unregister(sessionID string) {
 }
 
 func (c *acpClient) wrapErr(err error) error {
+	return c.wrapErrForSession(err, "")
+}
+
+func (c *acpClient) wrapErrForSession(err error, sessionID string) error {
 	if err == nil {
 		return nil
 	}
@@ -560,14 +564,21 @@ func (c *acpClient) wrapErr(err error) error {
 	if errors.As(err, &pe) {
 		return err
 	}
+	stderr := ""
+	if c.stderr != nil {
+		stderr = c.stderr.String()
+	}
+	var classified error
 	var rpcErr *acpRPCError
-	if errors.As(err, &rpcErr) {
-		return agy.ClassifyError(errors.New(rpcErr.Message), "")
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.As(err, &rpcErr):
+		classified = agy.ClassifyError(errors.New(rpcErr.Message), "")
+	case errors.Is(err, context.DeadlineExceeded):
 		return agy.ClassifyError(err, "")
+	default:
+		classified = agy.ClassifyError(err, stderr)
 	}
-	return agy.ClassifyError(err, c.stderr.String())
+	return agy.EnrichVerificationError(config.Config{AccountHome: c.home}, sessionID, stderr, classified)
 }
 
 func isACPModelRejection(err *acpRPCError) bool {

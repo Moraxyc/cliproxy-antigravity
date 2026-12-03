@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -69,7 +70,7 @@ func trailingWarningBanner(trimmed string) string {
 	if strings.TrimSpace(trimmed[lineStart:idx]) != "" {
 		return ""
 	}
-	return strings.TrimSpace(strings.TrimPrefix(trimmed[idx:], "⚠"))
+	return strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(trimmed[idx:], "⚠"), "\ufe0f "))
 }
 
 func classifyACPBanner(banner string, strict bool) error {
@@ -81,6 +82,7 @@ func classifyACPBanner(banner string, strict bool) error {
 		return pluginabi.NewRetryableError("agy_execution_error", banner, http.StatusBadGateway)
 	}
 	if agy.IsTOSViolationMessage(banner) ||
+		agy.IsVerificationRequiredMessage(banner) ||
 		agy.IsServerCapacityMessage(banner) ||
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "individual quota reached") ||
@@ -118,7 +120,7 @@ func ClassifyWarningReply(text string) error {
 		return nil
 	}
 	if strings.HasPrefix(trimmed, "⚠") {
-		banner := strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+		banner := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(trimmed, "⚠"), "\ufe0f "))
 		if banner == "" {
 			return nil
 		}
@@ -134,4 +136,21 @@ func ClassifyWarningReply(text string) error {
 		return classifyACPBanner(banner, true)
 	}
 	return nil
+}
+
+// ClassifyWarningReplyForTurn classifies inline ACP warning banners and enriches
+// verification-required failures with any continuation URL recorded in agy logs.
+func ClassifyWarningReplyForTurn(cfg config.Config, conv *Conv, text string) error {
+	err := ClassifyWarningReply(text)
+	if err == nil {
+		return nil
+	}
+	var sessionID, stderr string
+	if conv != nil {
+		sessionID = conv.sessionID
+		if conv.client != nil && conv.client.stderr != nil {
+			stderr = conv.client.stderr.String()
+		}
+	}
+	return agy.EnrichVerificationError(cfg, sessionID, stderr, err)
 }

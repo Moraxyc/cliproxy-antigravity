@@ -268,7 +268,7 @@ func ClassifyError(err error, stderr string) error {
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
-			return classify403(msg, strings.EqualFold(strings.TrimSpace(structured.Reason), "TOS_VIOLATION"))
+			return classify403(msg, strings.EqualFold(strings.TrimSpace(structured.Reason), "TOS_VIOLATION"), strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"))
 		case structured.Status == "DEADLINE_EXCEEDED" || structured.Reason == "print_timeout":
 			return &pluginabi.Error{Code: "agy_timeout", Message: agytypes.NonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
 		case structured.ErrorCode == http.StatusServiceUnavailable || strings.EqualFold(strings.TrimSpace(structured.Status), "UNAVAILABLE"):
@@ -280,7 +280,9 @@ func ClassifyError(err error, stderr string) error {
 
 	switch {
 	case IsTOSViolationMessage(msg):
-		return classify403(msg, false)
+		return classify403(msg, false, false)
+	case IsVerificationRequiredMessage(msg):
+		return classify403(msg, false, true)
 	case IsServerCapacityMessage(msg):
 		return classify503(msg, retryAfter)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
@@ -292,7 +294,7 @@ func ClassifyError(err error, stderr string) error {
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "log back in"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "authentication"), strings.Contains(lower, "credential"):
 		return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 	case IsPermissionDeniedMessage(msg):
-		return classify403(msg, false)
+		return classify403(msg, false, false)
 	case !hasStructured && isTransientTransportError(err, lower):
 		return &pluginabi.Error{Code: pluginabi.ErrorCodeTransientTransport, Message: agytypes.NonEmpty(msg, "Antigravity CLI transport error"), HTTPStatus: http.StatusBadGateway, Retryable: true}
 	default:
@@ -300,7 +302,7 @@ func ClassifyError(err error, stderr string) error {
 	}
 }
 
-func classify403(msg string, structuredTOS bool) *pluginabi.Error {
+func classify403(msg string, structuredTOS, structuredValidation bool) *pluginabi.Error {
 	if structuredTOS || IsTOSViolationMessage(msg) {
 		return &pluginabi.Error{
 			Code:             "tos_violation",
@@ -309,6 +311,9 @@ func classify403(msg string, structuredTOS bool) *pluginabi.Error {
 			Retryable:        true,
 			CredentialScoped: true,
 		}
+	}
+	if structuredValidation || IsVerificationRequiredMessage(msg) {
+		return NewVerificationRequiredError(msg, ExtractVerificationURL(msg))
 	}
 	return &pluginabi.Error{
 		Code:       "agy_permission_denied",

@@ -311,6 +311,27 @@
     return msg.includes('tos_violation') || msg.includes('terms of service') || msg.includes('disabled in this account');
   }
 
+  function isVerificationStatus(acc) {
+    const msg = (acc.status_message || '').toLowerCase();
+    return msg.includes('agy_verification_required') ||
+      msg.includes('verification required') ||
+      msg.includes('validation_required') ||
+      msg.includes('verify your account to continue') ||
+      msg.includes('not eligible for antigravity');
+  }
+
+  function verificationUrlFromStatus(acc) {
+    const raw = acc.status_message || '';
+    const match = raw.match(/https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/(?:continue\?|[^\s<>"')\]}\\]*auth_success_gemini)[^\s<>"')\]}\\]*/);
+    if (!match) return '';
+    const candidate = match[0].replace(/[.,;:]+$/, '');
+    try {
+      const url = new URL(candidate);
+      if (url.protocol === 'https:' && url.hostname === 'accounts.google.com' && url.pathname) return url.href;
+    } catch (_) {}
+    return '';
+  }
+
   function hasActiveCooldown(acc) {
     if (acc.disabled) return false;
     if (acc.unavailable) return true;
@@ -325,10 +346,13 @@
   function accountCard(acc, index) {
     const who = accountLabel(acc, index);
     const tos = isTosStatus(acc);
+    const verification = !tos && isVerificationStatus(acc);
+    const verifyUrl = verification ? verificationUrlFromStatus(acc) : '';
     const cooling = hasActiveCooldown(acc);
     const status = acc.disabled ? el('span', { class: tos ? 'badge bad' : 'badge off' }, tos ? 'ToS disabled' : 'Disabled')
       : !acc.signed_in ? el('span', { class: 'badge bad' }, 'Not signed in')
       : tos ? el('span', { class: 'badge bad' }, 'ToS violation')
+      : verification ? el('span', { class: 'badge warn' }, 'Verification required')
       : cooling ? el('span', { class: 'badge warn' }, (acc.status || '').toLowerCase() === 'cooldown' || acc.next_retry_after ? 'Cooldown' : 'Unavailable')
       : el('span', { class: 'badge ok' }, 'Enabled');
     const action = acc.disabled ? 'Enable' : 'Disable';
@@ -355,7 +379,9 @@
           hideEmail ? null : el('div', { class: 'meta' }, acc.home ? 'Home: ' + acc.home : 'Home: CLIProxyAPI user home', ' · ', acc.file),
           modelsCount ? el('div', { class: 'meta', title: acc.models.join(', ') }, `${modelsCount} registered model${modelsCount === 1 ? '' : 's'}`) : null),
         el('div', { class: 'row' }, resetBtn, toggle, remove)),
-      runtimeParts.length ? el('div', { class: tos ? 'err' : 'meta' }, runtimeParts.join(' · ')) : null,
+      runtimeParts.length ? el('div', { class: tos || verification ? 'err' : 'meta' }, runtimeParts.join(' · ')) : null,
+      verifyUrl && !hideEmail ? el('div', { class: 'row', style: 'margin-top:6px' },
+        el('a', { class: 'btn', href: verifyUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Verify account')) : null,
       groups.children.length ? groups : null,
       acc.fetched_at && !acc.error ? el('div', { class: 'meta' }, 'Limits checked ' + new Date(acc.fetched_at).toLocaleString()) : null,
       acc.error ? el('div', { class: 'err' },

@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
@@ -479,6 +481,32 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	capErr := pluginabi.AsError(ClassifyWarningReply("⚠ MODEL_CAPACITY_EXHAUSTED: No capacity available for model."))
 	if capErr.Code != "agy_service_unavailable" || capErr.HTTPStatus != http.StatusServiceUnavailable || !capErr.Retryable {
 		t.Fatalf("unexpected capacity warning classification: %#v", capErr)
+	}
+	verErr := pluginabi.AsError(ClassifyWarningReply("⚠ Verification Required"))
+	if verErr.Code != agy.ErrorCodeVerificationRequired || verErr.HTTPStatus != http.StatusForbidden || !verErr.Retryable || !verErr.CredentialScoped {
+		t.Fatalf("unexpected verification warning classification: %#v", verErr)
+	}
+	eligURL := "https://accounts.google.com/v3/signin/continue?plt=abc"
+	eligBanner := "⚠ Eligibility Check\n  ⎿  Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\n     Please verify your account in your browser to continue:\n     " + eligURL
+	eligErr := pluginabi.AsError(ClassifyWarningReply(eligBanner))
+	if eligErr.Code != agy.ErrorCodeVerificationRequired || eligErr.HTTPStatus != http.StatusForbidden || !eligErr.Retryable || !eligErr.CredentialScoped || !strings.Contains(eligErr.Message, eligURL) {
+		t.Fatalf("unexpected eligibility warning classification: %#v", eligErr)
+	}
+	home := t.TempDir()
+	logDir := filepath.Join(agy.StateDir(home), "log")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logURL := "https://accounts.google.com/v3/signin/continue?plt=turn-plt"
+	logLine := "Sending user message to conversation sess-warn\n{\"reason\":\"VALIDATION_REQUIRED\",\"metadata\":{\"validation_url\":\"https:\\/\\/accounts.google.com\\/v3\\/signin\\/continue?plt=turn-plt\"}}\n"
+	if err := os.WriteFile(filepath.Join(logDir, "acp-server.log"), []byte(logLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warnCfg := config.Default()
+	warnCfg.AccountHome = home
+	turnErr := pluginabi.AsError(ClassifyWarningReplyForTurn(warnCfg, &Conv{sessionID: "sess-warn"}, "⚠ Verification Required"))
+	if turnErr.Code != agy.ErrorCodeVerificationRequired || !strings.Contains(turnErr.Message, logURL) {
+		t.Fatalf("ClassifyWarningReplyForTurn = %#v, want URL %q", turnErr, logURL)
 	}
 
 	g1 := &StreamGuard{}

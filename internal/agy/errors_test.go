@@ -4,6 +4,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,5 +128,55 @@ func TestClassifyErrorTransientTransport(t *testing.T) {
 	gotStructured := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), structured))
 	if gotStructured.Code != "agy_upstream_error" {
 		t.Fatalf("structured 500 = %#v, want agy_upstream_error", gotStructured)
+	}
+}
+
+func TestClassifyErrorVerificationRequiredAndLogEnrichment(t *testing.T) {
+	eligURL := "https://accounts.google.com/v3/signin/continue?plt=test-plt-123"
+	eligMsg := "⚠ Eligibility Check\n" +
+		"  ⎿  Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\n" +
+		"     Alternatively, try signing in with another personal Google account.\n\n" +
+		"     Please verify your account in your browser to continue:\n" +
+		"     " + eligURL
+	pe := pluginabi.AsError(ClassifyError(errors.New(eligMsg), ""))
+	if pe.Code != ErrorCodeVerificationRequired || pe.HTTPStatus != http.StatusForbidden || !pe.Retryable || !pe.CredentialScoped {
+		t.Fatalf("eligibility classification = %#v", pe)
+	}
+	if !strings.Contains(pe.Message, eligURL) {
+		t.Fatalf("expected eligibility URL in message, got %q", pe.Message)
+	}
+
+	structuredStderr := "AGY_ERROR: " + `{"short_error":"Verify your account to continue.","status":"PERMISSION_DENIED","error_code":403,"reason":"VALIDATION_REQUIRED"}`
+	peStruct := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), structuredStderr))
+	if peStruct.Code != ErrorCodeVerificationRequired || peStruct.HTTPStatus != http.StatusForbidden || !peStruct.Retryable || !peStruct.CredentialScoped {
+		t.Fatalf("structured VALIDATION_REQUIRED = %#v", peStruct)
+	}
+
+	home := t.TempDir()
+	logDir := filepath.Join(StateDir(home), "log")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldLog := "Sending user message to conversation sess-old\n" +
+		`{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/signin/continue?sarp=1\\u0026plt=old-plt"}}` + "\n"
+	curURL := "https://accounts.google.com/v3/signin/continue?sarp=1&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&plt=fresh-plt"
+	curLog := oldLog +
+		"Sending user message to conversation sess-cur\n" +
+		`{"body":"{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"VALIDATION_REQUIRED\",\"metadata\":{\"validation_url\":\"https:\\/\\/accounts.google.com\\/v3\\/signin\\/continue?sarp=1\\u0026continue=https:\\/\\/developers.google.com\\/gemini-code-assist\\/auth\\/auth_success_gemini\\u0026plt=fresh-plt\"}}]}}"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "acp-server-1.log"), []byte(curLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.AccountHome = home
+	enriched := pluginabi.AsError(EnrichVerificationError(cfg, "sess-cur", "", NewVerificationRequiredError("⚠ Verification Required", "")))
+	if enriched.Code != ErrorCodeVerificationRequired || enriched.HTTPStatus != http.StatusForbidden || !enriched.Retryable || !enriched.CredentialScoped {
+		t.Fatalf("enriched verification error = %#v", enriched)
+	}
+	if !strings.Contains(enriched.Message, curURL) {
+		t.Fatalf("expected %q in enriched message, got %q", curURL, enriched.Message)
+	}
+	if strings.Contains(enriched.Message, "old-plt") {
+		t.Fatalf("expected session-scoped log lookup to skip old-plt, got %q", enriched.Message)
 	}
 }

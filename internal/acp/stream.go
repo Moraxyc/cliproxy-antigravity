@@ -99,7 +99,7 @@ func runACPStream(
 			fullResponse = guard.buf.String()
 		}
 	}
-	if acpErr := ClassifyWarningReply(fullResponse); acpErr != nil {
+	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, fullResponse); acpErr != nil {
 		closeConvSession(conv)
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, acpErr)
 		ClearAffinityOnFatalError(cfg, handled)

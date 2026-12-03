@@ -98,7 +98,7 @@ func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return agytypes.Result{}, stderr.String(), ClassifyError(err, stderr.String())
+		return agytypes.Result{}, stderr.String(), EnrichVerificationError(cfg, "", stderr.String(), ClassifyError(err, stderr.String()))
 	}
 	proc.Active.Add(cmd)
 	errWait := cmd.Wait()
@@ -110,7 +110,7 @@ func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.
 	result, errParse := ParseJSONOutput(stdout.Bytes())
 	if errParse != nil {
 		if errWait != nil {
-			return agytypes.Result{}, stderr.String(), ClassifyError(errWait, stderr.String())
+			return agytypes.Result{}, stderr.String(), EnrichVerificationError(cfg, "", stderr.String(), ClassifyError(errWait, stderr.String()))
 		}
 		return agytypes.Result{}, stderr.String(), pluginabi.NewError("invalid_upstream_response", "agy returned invalid JSON: "+errParse.Error(), http.StatusBadGateway)
 	}
@@ -123,10 +123,10 @@ func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.
 		if msg == "" {
 			msg = "Antigravity CLI ended with status " + result.Status
 		}
-		return result, stderr.String(), ClassifyError(errors.New(msg), stderr.String())
+		return result, stderr.String(), EnrichVerificationError(cfg, result.ConversationID, stderr.String(), ClassifyError(errors.New(msg), stderr.String()))
 	}
 	if errWait != nil {
-		return result, stderr.String(), ClassifyError(errWait, stderr.String())
+		return result, stderr.String(), EnrichVerificationError(cfg, result.ConversationID, stderr.String(), ClassifyError(errWait, stderr.String()))
 	}
 	return result, stderr.String(), nil
 }

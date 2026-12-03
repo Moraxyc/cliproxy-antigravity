@@ -182,7 +182,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 					cancelTurn()
 					return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 				}
-				return agytypes.Result{}, c.wrapErr(out.err), !c.alive()
+				return agytypes.Result{}, c.wrapErrForSession(out.err, sessionID), !c.alive()
 			}
 			var res struct {
 				StopReason string          `json:"stopReason"`

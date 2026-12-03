@@ -141,7 +141,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 		ClearAffinityOnFatalError(cfg, err)
 		return agytypes.Result{}, err
 	}
-	if acpErr := ClassifyWarningReply(result.Response); acpErr != nil {
+	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, result.Response); acpErr != nil {
 		ClearAffinityOnFatalError(cfg, acpErr)
 		if conv != nil {
 			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })

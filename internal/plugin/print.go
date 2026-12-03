@@ -343,13 +343,17 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		out.CloseError(pluginabi.NewRetryableError("agy_stream_error", "reading agy stream: "+scanErr.Error(), http.StatusBadGateway))
 		return
 	}
+	enrichAndHandle := func(classified error) error {
+		enriched := agy.EnrichVerificationError(cfg, session.NativeID, stderr.String(), classified)
+		return handleExecutionError(cfg, opts.NativeModel, enriched)
+	}
 	if streamError != "" {
-		out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(streamError), stderr.String())))
+		out.CloseError(enrichAndHandle(agy.ClassifyError(errors.New(streamError), stderr.String())))
 		return
 	}
 	if terminal == nil {
 		if waitErr != nil {
-			out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+			out.CloseError(enrichAndHandle(agy.ClassifyError(waitErr, stderr.String())))
 		} else if out.HasSent() {
 			out.CloseError(pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, "agy stream ended without a result event", http.StatusBadGateway))
 		} else {
@@ -359,11 +363,11 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	}
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := agytypes.NonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
-		out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(msg), stderr.String())))
+		out.CloseError(enrichAndHandle(agy.ClassifyError(errors.New(msg), stderr.String())))
 		return
 	}
 	if waitErr != nil {
-		out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+		out.CloseError(enrichAndHandle(agy.ClassifyError(waitErr, stderr.String())))
 		return
 	}
 
