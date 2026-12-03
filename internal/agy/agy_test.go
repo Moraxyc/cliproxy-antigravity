@@ -255,6 +255,12 @@ func TestDefaultEffortSkipsOrchestrator(t *testing.T) {
 	if SupportsEffort("agy/gemini-pro-orchestrator") {
 		t.Fatal("SupportsEffort(agy/gemini-pro-orchestrator) = true, want false")
 	}
+	if SupportsEffort("agy/claude-sonnet-4-6") {
+		t.Fatal("SupportsEffort(agy/claude-sonnet-4-6) = true, want false")
+	}
+	if !SupportsEffort("agy/claude-opus-5-5") {
+		t.Fatal("SupportsEffort(agy/claude-opus-5-5) = false, want true")
+	}
 	if !SupportsEffort("agy/gemini-4-neon") {
 		t.Fatal("SupportsEffort(agy/gemini-4-neon) = false, want true")
 	}
@@ -611,6 +617,32 @@ func TestEnrichModelInfoPopulatesThinkingAndModalities(t *testing.T) {
 	}
 	if models[2].Thinking != nil {
 		t.Fatalf("orchestrator should not advertise effort levels: %#v", models[2].Thinking)
+	}
+
+	// Variant-derived effort levels: base models get only discovered variant efforts,
+	// and variant entries themselves do not advertise Thinking levels.
+	discovered, _ := ParseModelLines(`
+gemini-4-carbon-low	Gemini 4 Carbon (Low)
+gemini-4-carbon-high	Gemini 4 Carbon (High)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+claude-sonnet-4-6	Claude Sonnet 4.6
+`)
+	byID := map[string]pluginabi.ModelInfo{}
+	for _, m := range discovered {
+		byID[m.ID] = m
+	}
+	if got := byID["agy/gemini-4-carbon"].Thinking; got == nil || !reflect.DeepEqual(got.Levels, []string{"low", "high"}) {
+		t.Fatalf("gemini-4-carbon thinking = %#v, want [low high]", got)
+	}
+	if got := byID["agy/gemini-4-carbon-high"].Thinking; got != nil || len(byID["agy/gemini-4-carbon-high"].SupportedParameters) != 0 {
+		t.Fatalf("variant model should not advertise thinking: %#v", byID["agy/gemini-4-carbon-high"])
+	}
+	if got := byID["agy/claude-opus-5-5"].Thinking; got == nil || !reflect.DeepEqual(got.Levels, []string{"low", "high"}) {
+		t.Fatalf("claude-opus-5-5 thinking = %#v, want [low high]", got)
+	}
+	if got := byID["agy/claude-sonnet-4-6"].Thinking; got != nil {
+		t.Fatalf("claude-sonnet-4-6 thinking = %#v, want nil", got)
 	}
 }
 

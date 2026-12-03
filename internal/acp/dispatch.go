@@ -143,6 +143,7 @@ func DiscoverModelsContext(parentCtx context.Context, cfg config.Config) ([]plug
 	if len(models) == 0 {
 		return nil, nil, fmt.Errorf("agy acp reported no models")
 	}
+	agy.ApplyVariantEffortLevels(models)
 	return models, mapping, nil
 }
 

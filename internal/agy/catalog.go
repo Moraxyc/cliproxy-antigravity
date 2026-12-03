@@ -101,7 +101,9 @@ func CachedEnabledModels(cfg config.Config) []pluginabi.ModelInfo {
 	if len(merged) == 0 {
 		merged, _ = BuiltinCatalog()
 	}
-	return CloneModels(merged)
+	cloned := CloneModels(merged)
+	ApplyVariantEffortLevels(cloned)
+	return cloned
 }
 
 // ReconcileAccounts prunes catalog entries for disabled/removed homes and returns the enabled home set.
@@ -291,6 +293,7 @@ func DiscoverCatalogWithDiscovererContext(parentCtx context.Context, cfg config.
 	for i := range models {
 		models[i].Name = models[i].ID
 	}
+	ApplyVariantEffortLevels(models)
 	if discoveryComplete {
 		WriteModelCatalogCache(cfg, models, nativeByID)
 	}

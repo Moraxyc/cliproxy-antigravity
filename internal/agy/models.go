@@ -167,14 +167,17 @@ func SupportsEffort(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
 	lower = strings.TrimPrefix(lower, "antigravity/")
 	lower = strings.TrimPrefix(lower, "agy/")
-	if lower == "" || lower == "default" {
+	base := StripEffortSuffix(lower)
+	if base == "" || base == "default" {
 		return true
 	}
-	if strings.HasPrefix(lower, "claude-") {
-		return false
+	if strings.HasPrefix(base, "claude-") {
+		// Claude 5.x models exposed by agy (e.g. claude-opus-5-5) support effort variants;
+		// older 4.x models reject --effort.
+		return strings.Contains(base, "-5-") || strings.HasSuffix(base, "-5")
 	}
 	// agy rejects --effort for the orchestrator models ("--effort is not supported").
-	if strings.HasPrefix(lower, "gemini-pro-orchestrator") {
+	if strings.HasPrefix(base, "gemini-pro-orchestrator") {
 		return false
 	}
 	return true
@@ -331,6 +334,7 @@ func ParseModelLines(output string) ([]pluginabi.ModelInfo, map[string]string) {
 		EnrichModelInfo(&m)
 		models = append(models, m)
 	}
+	ApplyVariantEffortLevels(models)
 	return models, nativeByID
 }
 
@@ -390,6 +394,7 @@ func StandardBuiltinModels() []pluginabi.ModelInfo {
 	for i := range models {
 		EnrichModelInfo(&models[i])
 	}
+	ApplyVariantEffortLevels(models)
 	return models
 }
 
@@ -428,6 +433,7 @@ func NormalizeCachedModelNames(models []pluginabi.ModelInfo) []pluginabi.ModelIn
 			out[i].Name = out[i].ID
 		}
 	}
+	ApplyVariantEffortLevels(out)
 	return out
 }
 
@@ -461,13 +467,76 @@ func EnrichModelInfo(m *pluginabi.ModelInfo) {
 	if len(m.SupportedOutputModalities) == 0 {
 		m.SupportedOutputModalities = []string{"text"}
 	}
-	if m.Thinking == nil && SupportsEffort(m.ID) {
+	if m.Thinking == nil && SupportsEffort(m.ID) && ExtractEffortSuffix(m.ID) == "" {
 		m.Thinking = &pluginabi.ThinkingSupport{
 			Levels: append([]string(nil), supportedThinkingLevels...),
 		}
 	}
 	if m.Thinking != nil && len(m.SupportedParameters) == 0 {
 		m.SupportedParameters = []string{"reasoning_effort"}
+	}
+}
+
+func canonicalModelKey(id string) string {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	lower = strings.TrimPrefix(lower, "antigravity/")
+	lower = strings.TrimPrefix(lower, "agy/")
+	return lower
+}
+
+func removeStringParam(params []string, target string) []string {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(params))
+	for _, p := range params {
+		if p != target {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ApplyVariantEffortLevels derives each base model's Thinking.Levels from the <base>-<effort>
+// variants present in models and clears Thinking on effort-pinned variant entries.
+func ApplyVariantEffortLevels(models []pluginabi.ModelInfo) {
+	effortsByBase := map[string]map[string]bool{}
+	for _, m := range models {
+		key := canonicalModelKey(m.ID)
+		if base, effort, _ := SplitEffortSuffix(key); effort != "" {
+			if effortsByBase[base] == nil {
+				effortsByBase[base] = map[string]bool{}
+			}
+			effortsByBase[base][effort] = true
+		}
+	}
+	for i := range models {
+		key := canonicalModelKey(models[i].ID)
+		if _, effort, _ := SplitEffortSuffix(key); effort != "" {
+			models[i].Thinking = nil
+			models[i].SupportedParameters = removeStringParam(models[i].SupportedParameters, "reasoning_effort")
+			continue
+		}
+		if found := effortsByBase[key]; len(found) > 0 {
+			levels := make([]string, 0, len(found))
+			for _, effort := range supportedThinkingLevels {
+				if found[effort] {
+					levels = append(levels, effort)
+				}
+			}
+			models[i].Thinking = &pluginabi.ThinkingSupport{Levels: levels}
+			if !ContainsFold(models[i].SupportedParameters, "reasoning_effort") {
+				models[i].SupportedParameters = append(models[i].SupportedParameters, "reasoning_effort")
+			}
+			continue
+		}
+		if !SupportsEffort(models[i].ID) {
+			models[i].Thinking = nil
+			models[i].SupportedParameters = removeStringParam(models[i].SupportedParameters, "reasoning_effort")
+		}
 	}
 }
 

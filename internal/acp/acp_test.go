@@ -52,6 +52,26 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
 		t.Fatalf("missing variant should fall back to base model, got %q", got)
 	}
+
+	partial := acpModelSet{
+		Variants: []acpModelOption{
+			{ID: "gemini-4-neon-low"},
+			{ID: "gemini-4-neon-high"},
+			{ID: "gemini-4-neon-xhigh"},
+			{ID: "gemini-4-carbon-low"},
+			{ID: "gemini-4-carbon-high"},
+			{ID: "claude-opus-5-5-high"},
+		},
+	}
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-neon", ReasoningEffort: "max"}, partial); got != "gemini-4-neon-xhigh" {
+		t.Fatalf("max -> xhigh fallback = %q, want gemini-4-neon-xhigh", got)
+	}
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-carbon", ReasoningEffort: "xhigh"}, partial); got != "gemini-4-carbon-high" {
+		t.Fatalf("xhigh -> high fallback = %q, want gemini-4-carbon-high", got)
+	}
+	if got := acpModelChoice(agytypes.Options{NativeModel: "claude-opus-5-5", ReasoningEffort: "high"}, partial); got != "claude-opus-5-5-high" {
+		t.Fatalf("claude-opus-5-5 high = %q, want claude-opus-5-5-high", got)
+	}
 }
 
 func TestACPFollowUpPromptGuardsSlashCommands(t *testing.T) {
