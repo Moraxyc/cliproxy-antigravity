@@ -149,3 +149,31 @@ func HostAuthSave(name string, rawJSON json.RawMessage) (HostAuthSaveResponse, e
 	}
 	return resp, nil
 }
+
+// HostAuthModels returns the models registered in the host global registry for
+// authIndex, or for all credentials when authIndex is empty.
+func HostAuthModels(authIndex string) ([]HostAuthModelsEntry, error) {
+	raw, err := CallHost(MethodHostAuthModels, HostAuthModelsRequest{AuthIndex: strings.TrimSpace(authIndex)})
+	if err != nil {
+		return nil, err
+	}
+	var resp HostAuthModelsResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Credentials, nil
+}
+
+// HostRoutingResetCooldown asks the host to clear quota and cooldown routing state
+// for authIndex without modifying token files.
+func HostRoutingResetCooldown(authIndex string) (HostRoutingResetCooldownResponse, error) {
+	raw, err := CallHost(MethodHostRoutingResetCooldown, HostRoutingResetCooldownRequest{AuthIndex: strings.TrimSpace(authIndex)})
+	if err != nil {
+		return HostRoutingResetCooldownResponse{}, err
+	}
+	var resp HostRoutingResetCooldownResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return HostRoutingResetCooldownResponse{}, err
+	}
+	return resp, nil
+}

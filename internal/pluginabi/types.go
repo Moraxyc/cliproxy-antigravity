@@ -8,42 +8,44 @@ import (
 )
 
 const (
-	MethodPluginRegister        = "plugin.register"
-	MethodPluginReconfigure     = "plugin.reconfigure"
-	MethodModelRegister         = "model.register"
-	MethodModelStatic           = "model.static"
-	MethodModelForAuth          = "model.for_auth"
-	MethodModelRoute            = "model.route"
-	MethodSchedulerPick         = "scheduler.pick"
-	MethodInterceptBefore       = "request.intercept_before"
-	MethodInterceptAfter        = "request.intercept_after"
-	MethodExecutorIdentifier    = "executor.identifier"
-	MethodExecutorExecute       = "executor.execute"
-	MethodExecutorExecuteStream = "executor.execute_stream"
-	MethodExecutorCountTokens   = "executor.count_tokens"
-	MethodExecutorHTTPRequest   = "executor.http_request"
-	MethodManagementRegister    = "management.register"
-	MethodManagementHandle      = "management.handle"
-	MethodQuotaIdentifier       = "quota.identifier"
-	MethodQuotaDescribe         = "quota.describe"
-	MethodQuotaFetch            = "quota.fetch"
-	MethodQuotaReset            = "quota.reset"
-	MethodAuthIdentifier        = "auth.identifier"
-	MethodAuthParse             = "auth.parse"
-	MethodAuthLoginStart        = "auth.login.start"
-	MethodAuthLoginPoll         = "auth.login.poll"
-	MethodAuthRefresh           = "auth.refresh"
-	MethodHostStreamEmit        = "host.stream.emit"
-	MethodHostStreamClose       = "host.stream.close"
-	MethodHostLog               = "host.log"
-	MethodHostAuthList          = "host.auth.list"
-	MethodHostAuthGet           = "host.auth.get"
-	MethodHostAuthGetRuntime    = "host.auth.get_runtime"
-	MethodHostAuthSave          = "host.auth.save"
-	MethodHostContextDone       = "host.context.done"
-	MethodHostContextWait       = "host.context.wait"
-	MethodPluginQuiesce         = "plugin.quiesce"
-	MethodPluginShutdown        = "plugin.shutdown"
+	MethodPluginRegister           = "plugin.register"
+	MethodPluginReconfigure        = "plugin.reconfigure"
+	MethodModelRegister            = "model.register"
+	MethodModelStatic              = "model.static"
+	MethodModelForAuth             = "model.for_auth"
+	MethodModelRoute               = "model.route"
+	MethodSchedulerPick            = "scheduler.pick"
+	MethodInterceptBefore          = "request.intercept_before"
+	MethodInterceptAfter           = "request.intercept_after"
+	MethodExecutorIdentifier       = "executor.identifier"
+	MethodExecutorExecute          = "executor.execute"
+	MethodExecutorExecuteStream    = "executor.execute_stream"
+	MethodExecutorCountTokens      = "executor.count_tokens"
+	MethodExecutorHTTPRequest      = "executor.http_request"
+	MethodManagementRegister       = "management.register"
+	MethodManagementHandle         = "management.handle"
+	MethodQuotaIdentifier          = "quota.identifier"
+	MethodQuotaDescribe            = "quota.describe"
+	MethodQuotaFetch               = "quota.fetch"
+	MethodQuotaReset               = "quota.reset"
+	MethodAuthIdentifier           = "auth.identifier"
+	MethodAuthParse                = "auth.parse"
+	MethodAuthLoginStart           = "auth.login.start"
+	MethodAuthLoginPoll            = "auth.login.poll"
+	MethodAuthRefresh              = "auth.refresh"
+	MethodHostStreamEmit           = "host.stream.emit"
+	MethodHostStreamClose          = "host.stream.close"
+	MethodHostLog                  = "host.log"
+	MethodHostAuthList             = "host.auth.list"
+	MethodHostAuthGet              = "host.auth.get"
+	MethodHostAuthGetRuntime       = "host.auth.get_runtime"
+	MethodHostAuthSave             = "host.auth.save"
+	MethodHostAuthModels           = "host.auth.models"
+	MethodHostRoutingResetCooldown = "host.routing.reset_cooldown"
+	MethodHostContextDone          = "host.context.done"
+	MethodHostContextWait          = "host.context.wait"
+	MethodPluginQuiesce            = "plugin.quiesce"
+	MethodPluginShutdown           = "plugin.shutdown"
 )
 
 // Error codes CLIProxyAPI's routing and cooldown pipeline recognizes (pluginabi.ErrorCode*).
@@ -255,14 +257,18 @@ type ModelInfo struct {
 	InputTokenLimit            int64            `json:"InputTokenLimit,omitempty"`
 	OutputTokenLimit           int64            `json:"OutputTokenLimit,omitempty"`
 	SupportedGenerationMethods []string         `json:"SupportedGenerationMethods"`
-	ContextLength              int              `json:"ContextLength,omitempty"`
-	MaxCompletionTokens        int              `json:"MaxCompletionTokens,omitempty"`
+	ContextLength              int64            `json:"ContextLength,omitempty"`
+	MaxCompletionTokens        int64            `json:"MaxCompletionTokens,omitempty"`
 	SupportedParameters        []string         `json:"SupportedParameters,omitempty"`
 	SupportedInputModalities   []string         `json:"SupportedInputModalities,omitempty"`
 	SupportedOutputModalities  []string         `json:"SupportedOutputModalities,omitempty"`
 	Thinking                   *ThinkingSupport `json:"Thinking,omitempty"`
 	UserDefined                bool             `json:"UserDefined"`
+	SupportsDecisions          bool             `json:"supports_decisions,omitempty"`
 }
+
+// GetSupportsDecisions lets hosts discover the declaration across SDK versions.
+func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 type ExecutorRequest struct {
 	AuthID          string
@@ -430,6 +436,30 @@ type HostAuthSaveResponse struct {
 	Path string `json:"path"`
 }
 
+type HostAuthModelsRequest struct {
+	AuthIndex string `json:"auth_index,omitempty"`
+}
+
+type HostAuthModelsResponse struct {
+	Credentials []HostAuthModelsEntry `json:"credentials"`
+}
+
+type HostAuthModelsEntry struct {
+	ID        string   `json:"id"`
+	AuthIndex string   `json:"auth_index"`
+	Provider  string   `json:"provider"`
+	Models    []string `json:"models"`
+}
+
+type HostRoutingResetCooldownRequest struct {
+	AuthIndex string `json:"auth_index"`
+}
+
+type HostRoutingResetCooldownResponse struct {
+	AuthIndex string   `json:"auth_index"`
+	Models    []string `json:"models,omitempty"`
+}
+
 type SchedulerRequest struct {
 	Provider  string
 	Providers []string
@@ -549,6 +579,17 @@ type QuotaBucket struct {
 	RemainingFraction float64 `json:"remainingFraction"`
 	ResetTime         string  `json:"resetTime,omitempty"`
 	Description       string  `json:"description,omitempty"`
+}
+
+type QuotaResetRequest struct {
+	AuthIndex      string            `json:"auth_index,omitempty"`
+	AuthID         string            `json:"auth_id,omitempty"`
+	Provider       string            `json:"provider,omitempty"`
+	StorageJSON    []byte            `json:"storage_json,omitempty"`
+	Metadata       map[string]any    `json:"metadata,omitempty"`
+	Attributes     map[string]string `json:"attributes,omitempty"`
+	Host           HostConfigSummary `json:"host,omitempty"`
+	HostCallbackID string            `json:"host_callback_id,omitempty"`
 }
 
 type QuotaResetResponse struct {

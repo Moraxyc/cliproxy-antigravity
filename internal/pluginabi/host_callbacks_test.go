@@ -169,3 +169,72 @@ func TestHostAuthCallbacks(t *testing.T) {
 		t.Fatalf("HostAuthSave = (%#v, %v)", saved, err)
 	}
 }
+
+func TestHostAuthModelsAndRoutingResetCooldown(t *testing.T) {
+	installStubHostCaller(t, func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case MethodHostAuthModels:
+			req := payload.(HostAuthModelsRequest)
+			return json.Marshal(HostAuthModelsResponse{
+				Credentials: []HostAuthModelsEntry{{
+					ID:        "auth-1",
+					AuthIndex: req.AuthIndex,
+					Provider:  "agy",
+					Models:    []string{"agy/gemini-4-neon", "agy/claude-opus-5-5"},
+				}},
+			})
+		case MethodHostRoutingResetCooldown:
+			req := payload.(HostRoutingResetCooldownRequest)
+			return json.Marshal(HostRoutingResetCooldownResponse{
+				AuthIndex: req.AuthIndex,
+				Models:    []string{"agy/gemini-4-neon"},
+			})
+		default:
+			return nil, errors.New("unexpected method")
+		}
+	})
+
+	creds, err := HostAuthModels(" idx-1 ")
+	if err != nil || len(creds) != 1 || creds[0].AuthIndex != "idx-1" || len(creds[0].Models) != 2 {
+		t.Fatalf("HostAuthModels = (%#v, %v)", creds, err)
+	}
+	reset, err := HostRoutingResetCooldown(" idx-1 ")
+	if err != nil || reset.AuthIndex != "idx-1" || len(reset.Models) != 1 || reset.Models[0] != "agy/gemini-4-neon" {
+		t.Fatalf("HostRoutingResetCooldown = (%#v, %v)", reset, err)
+	}
+}
+
+func TestModelInfoSupportsDecisionsJSON(t *testing.T) {
+	m := ModelInfo{ID: "agy/gemini-4-neon", ContextLength: 1048576, MaxCompletionTokens: 65536}
+	if m.GetSupportsDecisions() {
+		t.Fatal("default SupportsDecisions must be false")
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		t.Fatal("round-trip failed")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := obj["supports_decisions"]; exists {
+		t.Fatalf("expected supports_decisions to be omitted when false: %s", raw)
+	}
+	m.SupportsDecisions = true
+	if !m.GetSupportsDecisions() {
+		t.Fatal("GetSupportsDecisions must return true")
+	}
+	raw, err = json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := obj["supports_decisions"].(bool); !ok || !got {
+		t.Fatalf("expected supports_decisions=true: %s", raw)
+	}
+}

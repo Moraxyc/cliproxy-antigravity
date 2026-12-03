@@ -198,7 +198,7 @@ func DefaultEffortForModel(model string) string {
 
 // ModelLimits mirrors the antigravity entries of CLIProxyAPI's static registry. Without them the
 // host's Codex-format /v1/models falls back to a 272000-token template window for every agy model.
-func ModelLimits(id string) (contextLength, maxCompletionTokens int) {
+func ModelLimits(id string) (contextLength, maxCompletionTokens int64) {
 	base := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(id), "agy/"), "antigravity/"))
 	switch {
 	case strings.HasPrefix(base, "gemini-"):
@@ -456,10 +456,10 @@ func EnrichModelInfo(m *pluginabi.ModelInfo) {
 		}
 	}
 	if m.InputTokenLimit == 0 && m.ContextLength > 0 {
-		m.InputTokenLimit = int64(m.ContextLength)
+		m.InputTokenLimit = m.ContextLength
 	}
 	if m.OutputTokenLimit == 0 && m.MaxCompletionTokens > 0 {
-		m.OutputTokenLimit = int64(m.MaxCompletionTokens)
+		m.OutputTokenLimit = m.MaxCompletionTokens
 	}
 	if len(m.SupportedInputModalities) == 0 {
 		m.SupportedInputModalities = []string{"text", "image"}
