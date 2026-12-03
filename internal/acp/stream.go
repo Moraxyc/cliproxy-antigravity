@@ -80,6 +80,7 @@ func runACPStream(
 	}
 	if err != nil {
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, err)
+		ClearAffinityOnFatalError(cfg, handled)
 		if out.HasSent() {
 			pe := pluginabi.AsError(handled)
 			if pe.Code == "agy_execution_error" || pe.Code == "agy_cancelled" || pe.Code == pluginabi.ErrorCodeTransientTransport {
@@ -100,7 +101,9 @@ func runACPStream(
 	}
 	if acpErr := ClassifyWarningReply(fullResponse); acpErr != nil {
 		closeConvSession(conv)
-		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, acpErr))
+		handled := agy.HandleExecutionError(cfg, opts.NativeModel, acpErr)
+		ClearAffinityOnFatalError(cfg, handled)
+		out.CloseError(handled)
 		return
 	}
 	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)

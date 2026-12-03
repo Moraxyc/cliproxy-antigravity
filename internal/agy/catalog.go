@@ -69,9 +69,12 @@ func CatalogConfigs(cfg config.Config) []config.Config {
 	if cfg.AccountHome != "" {
 		return []config.Config{cfg}
 	}
-	homes, _ := EnabledAgyHomes(CurrentAuthDir())
-	if len(homes) == 0 {
+	homes, hasRecords, ok := HealthyAgyHomes(CurrentAuthDir())
+	if !ok || !hasRecords {
 		return []config.Config{cfg}
+	}
+	if len(homes) == 0 {
+		return nil
 	}
 	configs := make([]config.Config, 0, len(homes))
 	for _, home := range homes {

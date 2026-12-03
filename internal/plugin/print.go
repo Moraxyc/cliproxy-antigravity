@@ -102,6 +102,12 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 	return run, nil
 }
 
+func handleExecutionError(cfg config.Config, nativeModel string, err error) error {
+	handled := agy.HandleExecutionError(cfg, nativeModel, err)
+	acp.ClearAffinityOnFatalError(cfg, handled)
+	return handled
+}
+
 func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse, error) {
 	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 	defer stopWatch()
@@ -121,7 +127,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		}
 		result, err := acp.ExecuteNonStreamContext(watchCtx, req, cfg, opts)
 		if err != nil {
-			return pluginabi.ExecutorResponse{}, agy.HandleExecutionError(cfg, opts.NativeModel, err)
+			return pluginabi.ExecutorResponse{}, handleExecutionError(cfg, opts.NativeModel, err)
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
@@ -174,7 +180,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		run.cleanup()
 	}
 	if err != nil {
-		return pluginabi.ExecutorResponse{}, agy.HandleExecutionError(cfg, opts.NativeModel, err)
+		return pluginabi.ExecutorResponse{}, handleExecutionError(cfg, opts.NativeModel, err)
 	}
 	run.session.NativeID = agytypes.NonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.ClientID()
@@ -245,7 +251,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		openai.StreamClose(streamID, agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(err, stderr.String())))
+		openai.StreamClose(streamID, handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(err, stderr.String())))
 		return
 	}
 	proc.Active.Add(cmd)
@@ -338,12 +344,12 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 	if streamError != "" {
-		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(streamError), stderr.String())))
+		out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(streamError), stderr.String())))
 		return
 	}
 	if terminal == nil {
 		if waitErr != nil {
-			out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+			out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
 		} else if out.HasSent() {
 			out.CloseError(pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, "agy stream ended without a result event", http.StatusBadGateway))
 		} else {
@@ -353,11 +359,11 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	}
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := agytypes.NonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
-		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(msg), stderr.String())))
+		out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(errors.New(msg), stderr.String())))
 		return
 	}
 	if waitErr != nil {
-		out.CloseError(agy.HandleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
+		out.CloseError(handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(waitErr, stderr.String())))
 		return
 	}
 

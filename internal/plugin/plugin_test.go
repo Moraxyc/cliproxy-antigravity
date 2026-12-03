@@ -527,3 +527,71 @@ func TestAuthLoginStartPropagatesHostCancellation(t *testing.T) {
 		t.Fatalf("canceled login start should clean up account home, got %d entries (err=%v)", len(entries), err)
 	}
 }
+
+func TestQuotaDescribeAndResetClearsRuntimeCooldown(t *testing.T) {
+	prevCfg := config.Current()
+	cfg := config.Default()
+	cfg.LimitsTracking = true
+	cfg.EnforceLimits = true
+	SetConfig(cfg)
+	t.Cleanup(func() {
+		SetConfig(prevCfg)
+		agy.InvalidateLimits()
+	})
+
+	descRaw, err := HandleMethod(pluginabi.MethodQuotaDescribe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var descEnv struct {
+		Result pluginabi.QuotaDescribeResponse
+	}
+	if err := json.Unmarshal(descRaw, &descEnv); err != nil || !descEnv.Result.SupportsReset {
+		t.Fatalf("quota.describe = %s (err=%v), want SupportsReset=true", descRaw, err)
+	}
+
+	home := t.TempDir()
+	accCfg := cfg
+	accCfg.AccountHome = home
+	calls := stubLimits(t, agy.Limits{
+		Groups: []agy.LimitGroup{{
+			Name:        "Gemini Models",
+			Description: "Models within this group: Gemini 4 Hydrogen",
+			Buckets:     []agy.LimitBucket{{ID: "g-5h", Window: "5h", RemainingFraction: func() *float64 { v := 0.8; return &v }()}},
+		}},
+	}, nil)
+	_, _, _ = agy.CurrentLimits(accCfg)
+	// Record runtime exhaustion via HandleExecutionError.
+	_ = agy.HandleExecutionError(accCfg, "gemini-4-hydrogen", &pluginabi.Error{
+		Code:              "agy_rate_limit",
+		Message:           "quota reached",
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: 600,
+	})
+	if pe := agy.CachedExhaustedModelError(cfg, config.SessionHome(home), "agy/gemini-4-hydrogen"); pe == nil {
+		t.Fatal("expected runtime cooldown to block model before quota.reset")
+	}
+
+	resetReq, _ := json.Marshal(pluginabi.QuotaResetRequest{
+		Metadata: map[string]any{"type": "agy", "home": home},
+	})
+	resetRaw, err := HandleMethod(pluginabi.MethodQuotaReset, resetReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resetEnv struct {
+		Result pluginabi.QuotaResetResponse
+	}
+	if err := json.Unmarshal(resetRaw, &resetEnv); err != nil || !resetEnv.Result.Success {
+		t.Fatalf("quota.reset = %s (err=%v), want Success=true", resetRaw, err)
+	}
+	if pe := agy.CachedExhaustedModelError(cfg, config.SessionHome(home), "agy/gemini-4-hydrogen"); pe != nil {
+		t.Fatalf("expected runtime cooldown to be cleared after quota.reset, got %#v", pe)
+	}
+	// Limits should also have been marked stale so next lookup refreshes.
+	_, _, _ = agy.CurrentLimits(accCfg)
+	if *calls < 2 {
+		t.Fatalf("expected quota.reset to mark limits stale (calls=%d)", *calls)
+	}
+}

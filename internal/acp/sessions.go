@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
 // agy keeps every conversation on disk, so a session that left the in-memory cache (idle eviction,
@@ -234,6 +236,23 @@ func (idx *persistentIndex[T]) get(key string) (T, bool) {
 	return v, true
 }
 
+func (idx *persistentIndex[T]) removeWhere(match func(T) bool) int {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.loadLocked()
+	removed := 0
+	for _, k := range idx.lru.Keys() {
+		if v, ok := idx.lru.Peek(k); ok && match(v) {
+			idx.lru.Remove(k)
+			removed++
+		}
+	}
+	if removed > 0 {
+		idx.markDirtyLocked()
+	}
+	return removed
+}
+
 func (idx *persistentIndex[T]) nonEmpty() bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -295,6 +314,33 @@ func LookupAffinity(transcriptKey string) string {
 
 func HasAffinity() bool {
 	return acpAffinityIndex.nonEmpty()
+}
+
+// ClearAffinityForHome removes all transcript affinity entries pinned to homeHash.
+func ClearAffinityForHome(homeHash string) int {
+	if homeHash == "" {
+		return 0
+	}
+	return acpAffinityIndex.removeWhere(func(v savedACPAffinity) bool {
+		return v.Home == homeHash
+	})
+}
+
+// ClearAffinityOnFatalError evicts ACP transcript affinity pinned to cfg's account
+// when execution hits a credential-scoped fatal error such as tos_violation or
+// account-level credit exhaustion.
+func ClearAffinityOnFatalError(cfg config.Config, err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe == nil {
+		return false
+	}
+	if pe.Code != "tos_violation" && !pe.CredentialScoped {
+		return false
+	}
+	return ClearAffinityForHome(config.SessionHome(cfg.AccountHome)) > 0
 }
 
 // FlushSessionIndexes persists any dirty ACP session or affinity entries to disk.

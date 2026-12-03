@@ -645,3 +645,46 @@ func TestACPSessionTTLsAndCacheSizeFollowConfig(t *testing.T) {
 		t.Fatal("expected newest session within cache cap 16 to remain")
 	}
 }
+
+func TestClearAffinityOnFatalError(t *testing.T) {
+	ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+
+	cfgA := config.Default()
+	cfgA.AccountHome = filepath.Join(t.TempDir(), "acct-a")
+	cfgB := config.Default()
+	cfgB.AccountHome = filepath.Join(t.TempDir(), "acct-b")
+	hashA := config.SessionHome(cfgA.AccountHome)
+	hashB := config.SessionHome(cfgB.AccountHome)
+
+	SaveAffinity("tx-a1", hashA)
+	SaveAffinity("tx-a2", hashA)
+	SaveAffinity("tx-b1", hashB)
+
+	// Non-fatal model rate limit must keep affinity intact.
+	if ClearAffinityOnFatalError(cfgA, pluginabi.NewRetryableError("agy_rate_limit", "rate limited", http.StatusTooManyRequests)) {
+		t.Fatal("non-fatal error must not clear affinity")
+	}
+	if LookupAffinity("tx-a1") != hashA {
+		t.Fatal("expected tx-a1 affinity to remain after non-fatal error")
+	}
+
+	// tos_violation must evict all affinity entries for acct-a only.
+	if !ClearAffinityOnFatalError(cfgA, &pluginabi.Error{Code: "tos_violation", HTTPStatus: http.StatusForbidden, CredentialScoped: true}) {
+		t.Fatal("expected tos_violation to clear affinity for acct-a")
+	}
+	if LookupAffinity("tx-a1") != "" || LookupAffinity("tx-a2") != "" {
+		t.Fatal("expected acct-a affinity entries to be cleared")
+	}
+	if LookupAffinity("tx-b1") != hashB {
+		t.Fatal("expected acct-b affinity to stay intact")
+	}
+
+	// Credential-scoped 429 must also clear affinity for acct-b.
+	if !ClearAffinityOnFatalError(cfgB, &pluginabi.Error{Code: "agy_rate_limit", HTTPStatus: http.StatusTooManyRequests, CredentialScoped: true}) {
+		t.Fatal("expected credential_scoped error to clear affinity for acct-b")
+	}
+	if LookupAffinity("tx-b1") != "" {
+		t.Fatal("expected acct-b affinity entry to be cleared")
+	}
+}

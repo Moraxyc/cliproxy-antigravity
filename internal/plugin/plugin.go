@@ -324,6 +324,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		return pluginabi.OKEnvelope(pluginabi.QuotaDescribeResponse{
 			SupportedProviders: []string{config.ProviderID, "antigravity"},
 			DisplayName:        "Antigravity CLI",
+			SupportsReset:      true,
 		})
 
 	case pluginabi.MethodQuotaFetch:
@@ -411,9 +412,22 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		return pluginabi.OKEnvelope(agy.RefreshAuth(req))
 
 	case pluginabi.MethodQuotaReset:
+		var req pluginabi.QuotaResetRequest
+		if len(request) > 0 {
+			if err := json.Unmarshal(request, &req); err != nil {
+				return nil, pluginabi.NewError("invalid_request", "could not decode quota reset request: "+err.Error(), http.StatusBadRequest)
+			}
+		}
+		agy.RememberAuthDir(req.Host.AuthDir)
+		config.RememberHostProxyURL(req.Host.ProxyURL)
+		cfg, err := config.WithAccount(config.Current(), req.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		cleared := agy.ResetAccountRuntimeCooldown(cfg)
 		return pluginabi.OKEnvelope(pluginabi.QuotaResetResponse{
-			Success: false,
-			Message: "Antigravity quota cannot be reset by the plugin; it refreshes on the schedule reported by agy",
+			Success: true,
+			Message: fmt.Sprintf("cleared %d local runtime cooldown entry(ies) and marked Antigravity usage limits stale; remote quota still refreshes on Google's schedule", cleared),
 		})
 
 	case pluginabi.MethodPluginQuiesce:

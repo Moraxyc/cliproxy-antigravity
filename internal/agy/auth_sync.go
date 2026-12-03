@@ -276,17 +276,22 @@ func AuthFileIssued(home string) bool {
 	return err == nil
 }
 
-// EnabledAgyHomes lists the homes of enabled, signed-in agy credentials, deduped.
-// An empty entry is the process HOME, which a credential without a home runs against.
-func EnabledAgyHomes(authDir string) ([]string, bool) {
-	records, _, ok := listAgyAuthRecords(authDir)
-	if !ok {
-		return nil, false
+func isAccountHealthyForCatalog(rec agyAuthRecord) bool {
+	if rec.Disabled || rec.Unavailable {
+		return false
 	}
+	status := strings.TrimSpace(rec.Status)
+	if strings.EqualFold(status, "error") || strings.EqualFold(status, "disabled") {
+		return false
+	}
+	return true
+}
+
+func agyHomesFromRecords(records []agyAuthRecord, include func(agyAuthRecord) bool) []string {
 	var homes []string
 	seen := map[string]bool{}
 	for _, rec := range records {
-		if rec.Disabled {
+		if !include(rec) {
 			continue
 		}
 		home := ""
@@ -307,7 +312,29 @@ func EnabledAgyHomes(authDir string) ([]string, bool) {
 			homes = append(homes, home)
 		}
 	}
-	return homes, true
+	return homes
+}
+
+// EnabledAgyHomes lists the homes of enabled, signed-in agy credentials, deduped.
+// An empty entry is the process HOME, which a credential without a home runs against.
+func EnabledAgyHomes(authDir string) ([]string, bool) {
+	records, _, ok := listAgyAuthRecords(authDir)
+	if !ok {
+		return nil, false
+	}
+	return agyHomesFromRecords(records, func(rec agyAuthRecord) bool {
+		return !rec.Disabled
+	}), true
+}
+
+// HealthyAgyHomes lists the homes of enabled, signed-in agy credentials that are
+// not marked unavailable or errored by the host.
+func HealthyAgyHomes(authDir string) (homes []string, hasRecords bool, ok bool) {
+	records, _, ok := listAgyAuthRecords(authDir)
+	if !ok {
+		return nil, false, false
+	}
+	return agyHomesFromRecords(records, isAccountHealthyForCatalog), len(records) > 0, true
 }
 
 func StateDir(home string) string {

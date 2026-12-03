@@ -204,6 +204,18 @@ func formatQuotaResetMessage(detail string, reset, now time.Time) string {
 	)
 }
 
+// ResetAccountRuntimeCooldown clears local runtime exhaustion entries for cfg's
+// account and marks its cached /usage limits stale so the next check refreshes.
+func ResetAccountRuntimeCooldown(cfg config.Config) int {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	cleared := len(c.runtimeExhausted)
+	clear(c.runtimeExhausted)
+	c.stale = true
+	c.Unlock()
+	return cleared
+}
+
 // CheckModelLimits rejects a request up front when the model's quota group is known to be exhausted.
 func CheckModelLimits(cfg config.Config, nativeModel string) error {
 	if !cfg.LimitsTracking || !cfg.EnforceLimits {

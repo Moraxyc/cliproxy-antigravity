@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -321,5 +322,71 @@ func TestLimitsCachedPerAccount(t *testing.T) {
 	_, _, _ = CurrentLimits(a)
 	if len(homes) != 2 || homes[0] != "/accounts/a" || homes[1] != "/accounts/b" {
 		t.Fatalf("expected one fetch per account, got %v", homes)
+	}
+}
+
+func TestHealthyAgyHomesAndCachedEnabledModelsExcludeUnavailable(t *testing.T) {
+	homeOK := t.TempDir()
+	homeBad := t.TempDir()
+	signInAccount(t, homeOK, "ok@example.com")
+	signInAccount(t, homeBad, "bad@example.com")
+	pluginabi.RegisterHostCaller(agyStubHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(pluginabi.HostAuthListResponse{Files: []pluginabi.HostAuthFileEntry{
+				{AuthIndex: "idx-ok", Name: "ok.json", Provider: "agy", Status: "active", Unavailable: false},
+				{AuthIndex: "idx-bad", Name: "bad.json", Provider: "agy", Status: "error", Unavailable: true},
+			}})
+		case pluginabi.MethodHostAuthGet:
+			req := payload.(pluginabi.HostAuthGetRequest)
+			h := homeOK
+			if req.AuthIndex == "idx-bad" {
+				h = homeBad
+			}
+			raw, _ := json.Marshal(map[string]any{"type": "agy", "home": h})
+			return json.Marshal(pluginabi.HostAuthGetResponse{AuthIndex: req.AuthIndex, JSON: raw})
+		default:
+			return json.RawMessage("{}"), nil
+		}
+	}))
+	t.Cleanup(func() { pluginabi.RegisterHostCaller(nil) })
+
+	homes, hasRecords, ok := HealthyAgyHomes("")
+	if !ok || !hasRecords || len(homes) != 1 || homes[0] != homeOK {
+		t.Fatalf("HealthyAgyHomes = (%v, %v, %v), want ([%s], true, true)", homes, hasRecords, ok, homeOK)
+	}
+
+	InvalidateModels()
+	t.Cleanup(InvalidateModels)
+	cfg := config.Default()
+	cfgOK := cfg
+	cfgOK.AccountHome = homeOK
+	cfgBad := cfg
+	cfgBad.AccountHome = homeBad
+	modelCatalog.Lock()
+	modelCatalog.entries[CatalogKey(cfgOK)] = &catalogEntry{
+		home:      homeOK,
+		fetchedAt: time.Now(),
+		models:    []pluginabi.ModelInfo{{ID: "agy/model-ok", Name: "agy/model-ok"}},
+	}
+	modelCatalog.entries[CatalogKey(cfgBad)] = &catalogEntry{
+		home:      homeBad,
+		fetchedAt: time.Now(),
+		models:    []pluginabi.ModelInfo{{ID: "agy/model-bad", Name: "agy/model-bad"}},
+	}
+	modelCatalog.Unlock()
+
+	got := CachedEnabledModels(cfg)
+	var foundOK, foundBad bool
+	for _, m := range got {
+		if m.ID == "agy/model-ok" {
+			foundOK = true
+		}
+		if m.ID == "agy/model-bad" {
+			foundBad = true
+		}
+	}
+	if !foundOK || foundBad {
+		t.Fatalf("CachedEnabledModels should include healthy and exclude unavailable/error account: %#v", got)
 	}
 }
