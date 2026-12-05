@@ -15,6 +15,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -688,5 +689,100 @@ func TestAccountsHostModelsAndResetCooldownRoute(t *testing.T) {
 	}
 	if pe := agy.CachedExhaustedModelError(cfg, config.SessionHome(acctHome), "agy/gemini-4-hydrogen"); pe != nil {
 		t.Fatalf("local cooldown still active after reset-cooldown: %#v", pe)
+	}
+}
+
+func TestExecutorReportsUsageMeasurementsNonStreamAndStream(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stub agy binary is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "agy")
+	script := "#!/bin/sh\n" +
+		"cat >/dev/null\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"stream-json\" ]; then\n" +
+		"    printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"printf '%s\\n' '{\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stubLimits(t, fixtureLimits(t), nil)
+	prevCfg := config.Current()
+	cfg := config.Default()
+	cfg.BinaryPath = bin
+	cfg.Mode = config.ModePrint
+	cfg.MaxPromptBytes = 32
+	cfg.MaxPromptAction = config.PromptActionStage
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(prevCfg) })
+
+	if _, _, err := agy.CurrentLimits(cfg); err != nil {
+		t.Fatalf("CurrentLimits: %v", err)
+	}
+
+	payload := []byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"this prompt is definitely larger than 32 bytes so it stages"}]}`)
+	nonStreamResp, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+		Model:   "agy/gemini-3.8-flash",
+		Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteNonStream: %v", err)
+	}
+	gotNonStream := map[string]pluginabi.UsageMeasurement{}
+	for _, m := range nonStreamResp.UsageMeasurements {
+		gotNonStream[m.Name] = m
+	}
+	if gotNonStream["quota_remaining_7d"].Unit != "fraction" || gotNonStream["quota_remaining_5h"].Unit != "fraction" {
+		t.Fatalf("non-stream quota measurements = %#v", nonStreamResp.UsageMeasurements)
+	}
+	if m, ok := gotNonStream["staged_prompt_bytes"]; !ok || m.Unit != "bytes" || m.Value == nil || *m.Value <= 32 {
+		t.Fatalf("non-stream staged_prompt_bytes = %#v", nonStreamResp.UsageMeasurements)
+	}
+
+	streamDone := make(chan error, 1)
+	origEmit := openai.StreamEmitChunk
+	origClose := openai.StreamClose
+	openai.StreamEmitChunk = func(string, []byte) error { return nil }
+	openai.StreamClose = func(_ string, err error) {
+		select {
+		case streamDone <- err:
+		default:
+		}
+	}
+	t.Cleanup(func() {
+		openai.StreamEmitChunk = origEmit
+		openai.StreamClose = origClose
+	})
+
+	streamReq, _ := json.Marshal(pluginabi.ExecutorRequest{
+		StreamID: "s-meas-print",
+		Model:    "agy/gemini-3.8-flash",
+		Metadata: map[string]any{"request_path": "/v1/chat/completions"},
+		Payload:  payload,
+	})
+	rawStreamResp, err := HandleMethod(pluginabi.MethodExecutorExecuteStream, streamReq)
+	if err != nil {
+		t.Fatalf("MethodExecutorExecuteStream: %v", err)
+	}
+	if closeErr := <-streamDone; closeErr != nil {
+		t.Fatalf("stream close err = %v", closeErr)
+	}
+	var env struct {
+		OK     bool                             `json:"ok"`
+		Result pluginabi.ExecutorStreamResponse `json:"result"`
+	}
+	if err := json.Unmarshal(rawStreamResp, &env); err != nil {
+		t.Fatal(err)
+	}
+	gotStream := map[string]pluginabi.UsageMeasurement{}
+	for _, m := range env.Result.UsageMeasurements {
+		gotStream[m.Name] = m
+	}
+	if gotStream["quota_remaining_7d"].Unit != "fraction" || gotStream["quota_remaining_5h"].Unit != "fraction" || gotStream["staged_prompt_bytes"].Unit != "bytes" {
+		t.Fatalf("stream measurements = %#v", env.Result.UsageMeasurements)
 	}
 }

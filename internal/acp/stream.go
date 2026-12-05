@@ -152,7 +152,13 @@ func runACPStream(
 			return
 		}
 	}
-	if err := out.Emit(map[string]any{}, &finishReason, nil); err != nil {
+	var finishMeasurements []pluginabi.UsageMeasurement
+	if stagedBytes != nil {
+		finishMeasurements = agy.StagedPromptMeasurements(stagedBytes())
+	}
+	// Attach measurements on the finish_reason emit (not host.stream.close) so
+	// CLIProxyAPI records them atomically before terminalDelivered can finalize the collector.
+	if err := out.EmitWithMeasurements(map[string]any{}, &finishReason, nil, finishMeasurements); err != nil {
 		out.CloseError(err)
 		return
 	}

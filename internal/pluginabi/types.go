@@ -3,7 +3,9 @@ package pluginabi
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -303,20 +305,94 @@ type ModelRouteResponse struct {
 	Reason     string
 }
 
+// UsageMeasurement reports an optional upstream-metered usage value alongside
+// standard token accounting (CLIProxyAPI v8.1.16+). The host canonically
+// namespaces metric names as "<pluginID>:<metric>" and preserves explicit zeros.
+type UsageMeasurement struct {
+	Name  string   `json:"name"`
+	Value *float64 `json:"value"`
+	Unit  string   `json:"unit,omitempty"`
+}
+
+func Float64Ptr(v float64) *float64 {
+	return &v
+}
+
+func (m UsageMeasurement) Clone() UsageMeasurement {
+	var val *float64
+	if m.Value != nil {
+		v := *m.Value
+		val = &v
+	}
+	return UsageMeasurement{
+		Name:  m.Name,
+		Value: val,
+		Unit:  m.Unit,
+	}
+}
+
+func CloneUsageMeasurements(items []UsageMeasurement) []UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]UsageMeasurement, len(items))
+	for i := range items {
+		out[i] = items[i].Clone()
+	}
+	return out
+}
+
+// MergeUsageMeasurements merges measurement slices by trimmed name (last-write-wins,
+// preserving insertion order), dropping nil or non-finite values.
+func MergeUsageMeasurements(groups ...[]UsageMeasurement) []UsageMeasurement {
+	var out []UsageMeasurement
+	indexByName := map[string]int{}
+	for _, items := range groups {
+		for _, item := range items {
+			name := strings.TrimSpace(item.Name)
+			if name == "" || item.Value == nil {
+				continue
+			}
+			val := *item.Value
+			if math.IsNaN(val) || math.IsInf(val, 0) {
+				continue
+			}
+			if val == 0 {
+				val = 0
+			}
+			entry := UsageMeasurement{
+				Name:  name,
+				Value: Float64Ptr(val),
+				Unit:  strings.TrimSpace(item.Unit),
+			}
+			if idx, exists := indexByName[name]; exists {
+				out[idx] = entry
+				continue
+			}
+			indexByName[name] = len(out)
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 type ExecutorResponse struct {
-	Payload  []byte         `json:"Payload"`
-	Headers  http.Header    `json:"Headers,omitempty"`
-	Metadata map[string]any `json:"Metadata,omitempty"`
+	Payload           []byte             `json:"Payload"`
+	Headers           http.Header        `json:"Headers,omitempty"`
+	Metadata          map[string]any     `json:"Metadata,omitempty"`
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 type ExecutorStreamResponse struct {
-	Headers http.Header   `json:"headers,omitempty"`
-	Chunks  []StreamChunk `json:"chunks,omitempty"`
+	Headers           http.Header        `json:"headers,omitempty"`
+	Chunks            []StreamChunk      `json:"chunks,omitempty"`
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 type StreamChunk struct {
-	Payload []byte
-	Err     error
+	Payload           []byte
+	Err               error
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 type ExecutorHTTPResponse struct {
@@ -326,9 +402,11 @@ type ExecutorHTTPResponse struct {
 }
 
 type StreamEmitRequest struct {
-	StreamID string `json:"stream_id"`
-	Payload  []byte `json:"payload,omitempty"`
-	Error    string `json:"error,omitempty"`
+	StreamID          string             `json:"stream_id"`
+	Payload           []byte             `json:"payload,omitempty"`
+	Error             string             `json:"error,omitempty"`
+	ErrorDetail       *EnvelopeError     `json:"error_detail,omitempty"`
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 type StreamCloseRequest struct {
@@ -336,7 +414,8 @@ type StreamCloseRequest struct {
 	Error    string `json:"error,omitempty"`
 	// ErrorDetail keeps the HTTP status, code and retry-after that Error alone cannot carry.
 	// Hosts that predate it fall back to Error.
-	ErrorDetail *EnvelopeError `json:"error_detail,omitempty"`
+	ErrorDetail       *EnvelopeError     `json:"error_detail,omitempty"`
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 type HostContextDoneRequest struct {

@@ -53,25 +53,45 @@ func SafeGo(name string, fn func()) {
 }
 
 func EmitStreamChunk(streamID string, payload []byte) error {
+	return EmitStreamChunkWithMeasurements(streamID, payload, nil)
+}
+
+// EmitStreamChunkWithMeasurements emits a stream payload chunk and optional
+// upstream-metered usage measurements atomically in stream order.
+func EmitStreamChunkWithMeasurements(streamID string, payload []byte, measurements []UsageMeasurement) error {
 	if strings.TrimSpace(streamID) == "" {
 		return fmt.Errorf("plugin stream id is required")
 	}
-	_, err := CallHost(MethodHostStreamEmit, StreamEmitRequest{StreamID: streamID, Payload: payload})
+	_, err := CallHost(MethodHostStreamEmit, StreamEmitRequest{
+		StreamID:          streamID,
+		Payload:           payload,
+		UsageMeasurements: CloneUsageMeasurements(measurements),
+	})
 	return err
 }
 
 // CloseStream ends a plugin stream; a non-nil err is reported with its status, code and retry-after.
 func CloseStream(streamID string, err error) {
+	_ = CloseStreamWithMeasurements(streamID, err, nil)
+}
+
+// CloseStreamWithMeasurements ends a plugin stream with optional error and
+// usage measurements, surfacing any host close error (such as post-finalization rejection).
+func CloseStreamWithMeasurements(streamID string, err error, measurements []UsageMeasurement) error {
 	if strings.TrimSpace(streamID) == "" {
-		return
+		return nil
 	}
-	req := StreamCloseRequest{StreamID: streamID}
+	req := StreamCloseRequest{
+		StreamID:          streamID,
+		UsageMeasurements: CloneUsageMeasurements(measurements),
+	}
 	if err != nil {
 		pe := AsError(err)
 		req.Error = strings.TrimSpace(pe.Message)
 		req.ErrorDetail = pe.EnvelopeError()
 	}
-	_, _ = CallHost(MethodHostStreamClose, req)
+	_, callErr := CallHost(MethodHostStreamClose, req)
+	return callErr
 }
 
 // FinishStream emits the SSE [DONE] sentinel on translated routes and closes

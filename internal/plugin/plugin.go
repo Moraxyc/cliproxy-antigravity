@@ -195,6 +195,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 			}
 			headers := http.Header{"Content-Type": []string{"text/event-stream"}}
 			agy.MergeHeaders(headers, agy.LimitHeaders(cfg, opts.NativeModel))
+			streamMeasurements := agy.LimitMeasurements(cfg, opts.NativeModel)
 			if cfg.IsACPFat() {
 				prepared, err := acp.PrepareFatStream(req, cfg, opts)
 				if err != nil {
@@ -208,7 +209,10 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 					defer acp.EndWork()
 					prepared.Execute(watchCtx)
 				})
-				return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
+				return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{
+					Headers:           headers,
+					UsageMeasurements: streamMeasurements,
+				})
 			}
 			handoff = true
 			pluginabi.SafeGo("executeStreamACP", func() {
@@ -216,7 +220,10 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 				defer acp.EndWork()
 				acp.ExecuteStreamContext(watchCtx, req, cfg, opts)
 			})
-			return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
+			return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{
+				Headers:           headers,
+				UsageMeasurements: streamMeasurements,
+			})
 		}
 		run, err := PrepareAgyExecutionContext(watchCtx, req)
 		if err != nil {
@@ -254,7 +261,13 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		if run.stagedBytes > 0 {
 			headers.Set(agytypes.PromptStagedHeader, fmt.Sprintf("%d", run.stagedBytes))
 		}
-		return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{Headers: headers})
+		return pluginabi.OKEnvelope(pluginabi.ExecutorStreamResponse{
+			Headers: headers,
+			UsageMeasurements: pluginabi.MergeUsageMeasurements(
+				agy.LimitMeasurements(run.cfg, run.opts.NativeModel),
+				agy.StagedPromptMeasurements(run.stagedBytes),
+			),
+		})
 
 	case pluginabi.MethodExecutorCountTokens:
 		var req pluginabi.ExecutorRequest

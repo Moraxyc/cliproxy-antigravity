@@ -2,6 +2,7 @@ package openai
 
 import (
 	"errors"
+	"reflect"
 	"sync"
 	"time"
 
@@ -9,8 +10,9 @@ import (
 )
 
 var (
-	StreamEmitChunk = pluginabi.EmitStreamChunk
-	StreamClose     = pluginabi.CloseStream
+	StreamEmitChunk                 = pluginabi.EmitStreamChunk
+	StreamEmitChunkWithMeasurements func(string, []byte, []pluginabi.UsageMeasurement) error
+	StreamClose                     = pluginabi.CloseStream
 )
 
 // ChatStream writes Chat Completions chunks to a plugin stream. The role chunk waits
@@ -26,8 +28,9 @@ type ChatStream struct {
 	rawChunks      bool
 	sentRole       bool
 	closed         bool
-	emitChunk      func(string, []byte) error
-	closeStream    func(string, error)
+	emitChunk                 func(string, []byte) error
+	emitChunkWithMeasurements func(string, []byte, []pluginabi.UsageMeasurement) error
+	closeStream               func(string, error)
 	keepaliveStop  chan struct{}
 	keepaliveErr   error
 	keepaliveOnce  sync.Once
@@ -36,6 +39,17 @@ type ChatStream struct {
 
 func NewChatStream(req pluginabi.ExecutorRequest, conversationID string) *ChatStream {
 	path, _ := req.Metadata["request_path"].(string)
+	emitWithMeasurements := StreamEmitChunkWithMeasurements
+	if emitWithMeasurements == nil {
+		if reflect.ValueOf(StreamEmitChunk).Pointer() == reflect.ValueOf(pluginabi.EmitStreamChunk).Pointer() {
+			emitWithMeasurements = pluginabi.EmitStreamChunkWithMeasurements
+		} else {
+			baseEmit := StreamEmitChunk
+			emitWithMeasurements = func(streamID string, payload []byte, _ []pluginabi.UsageMeasurement) error {
+				return baseEmit(streamID, payload)
+			}
+		}
+	}
 	return &ChatStream{
 		streamID:       req.StreamID,
 		completionID:   newCompletionID(),
@@ -44,9 +58,10 @@ func NewChatStream(req pluginabi.ExecutorRequest, conversationID string) *ChatSt
 		conversationID: conversationID,
 		// The OpenAI HTTP handlers frame plain JSON chunks and send [DONE].
 		// Other entrypoints may translate these chunks as SSE, so keep that framing.
-		rawChunks:   path == "/v1/chat/completions" || path == "/v1/completions",
-		emitChunk:   StreamEmitChunk,
-		closeStream: StreamClose,
+		rawChunks:                 path == "/v1/chat/completions" || path == "/v1/completions",
+		emitChunk:                 StreamEmitChunk,
+		emitChunkWithMeasurements: emitWithMeasurements,
+		closeStream:               StreamClose,
 	}
 }
 
@@ -62,31 +77,42 @@ func (s *ChatStream) HasSent() bool {
 	return s.sentRole
 }
 
-func (s *ChatStream) sendLocked(delta map[string]any, finishReason *string, usage map[string]any) error {
+func (s *ChatStream) sendLocked(delta map[string]any, finishReason *string, usage map[string]any, measurements []pluginabi.UsageMeasurement) error {
 	chunk := MakeChatChunk(s.completionID, s.created, s.model, delta, finishReason, usage, s.conversationID)
 	if !s.rawChunks {
 		chunk = append(append([]byte("data: "), chunk...), '\n', '\n')
 	}
+	if len(measurements) > 0 && s.emitChunkWithMeasurements != nil {
+		return s.emitChunkWithMeasurements(s.streamID, chunk, measurements)
+	}
 	return s.emitChunk(s.streamID, chunk)
 }
 
-func (s *ChatStream) emitLocked(delta map[string]any, finishReason *string, usage map[string]any) error {
+func (s *ChatStream) emitLocked(delta map[string]any, finishReason *string, usage map[string]any, measurements []pluginabi.UsageMeasurement) error {
 	if s.closed {
 		return errors.New("stream already closed")
 	}
 	if !s.sentRole {
-		if err := s.sendLocked(map[string]any{"role": "assistant"}, nil, nil); err != nil {
+		if err := s.sendLocked(map[string]any{"role": "assistant"}, nil, nil, nil); err != nil {
 			return err
 		}
 		s.sentRole = true
 	}
-	return s.sendLocked(delta, finishReason, usage)
+	return s.sendLocked(delta, finishReason, usage, measurements)
 }
 
 func (s *ChatStream) Emit(delta map[string]any, finishReason *string, usage map[string]any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.emitLocked(delta, finishReason, usage)
+	return s.emitLocked(delta, finishReason, usage, nil)
+}
+
+// EmitWithMeasurements emits one chunk with optional upstream-metered usage
+// measurements attached to the same host.stream.emit call.
+func (s *ChatStream) EmitWithMeasurements(delta map[string]any, finishReason *string, usage map[string]any, measurements []pluginabi.UsageMeasurement) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.emitLocked(delta, finishReason, usage, measurements)
 }
 
 func (s *ChatStream) KeepaliveFailure() error {
@@ -106,7 +132,7 @@ func (s *ChatStream) emitKeepalive(stop <-chan struct{}) error {
 	if s.closed {
 		return nil
 	}
-	if err := s.emitLocked(map[string]any{"content": ""}, nil, nil); err != nil {
+	if err := s.emitLocked(map[string]any{"content": ""}, nil, nil, nil); err != nil {
 		s.keepaliveErr = err
 		return err
 	}

@@ -3,6 +3,7 @@ package pluginabi
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"testing"
 )
@@ -125,5 +126,99 @@ func TestExecutorRequestDecodesAuthMetadata(t *testing.T) {
 	}
 	if req.AuthMetadata["home"] != "/accounts/a" {
 		t.Fatalf("AuthMetadata = %#v", req.AuthMetadata)
+	}
+}
+
+type streamTestHostCaller func(method string, payload any) (json.RawMessage, error)
+
+func (f streamTestHostCaller) Call(method string, payload any) (json.RawMessage, error) {
+	return f(method, payload)
+}
+
+func TestUsageMeasurementsWireFormatAndStreamCallbacks(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	merged := MergeUsageMeasurements(
+		[]UsageMeasurement{
+			{Name: "quota_remaining_5h", Value: Float64Ptr(0.5), Unit: "fraction"},
+			{Name: "ignored_nil", Value: nil, Unit: "fraction"},
+			{Name: "ignored_nan", Value: Float64Ptr(math.NaN()), Unit: "fraction"},
+			{Name: "ignored_inf", Value: Float64Ptr(math.Inf(1)), Unit: "fraction"},
+			{Name: "zero_value", Value: &negZero, Unit: "fraction"},
+		},
+		[]UsageMeasurement{
+			{Name: "quota_remaining_5h", Value: Float64Ptr(0.25), Unit: "fraction"},
+			{Name: "staged_prompt_bytes", Value: Float64Ptr(2048), Unit: "bytes"},
+		},
+	)
+	if len(merged) != 3 {
+		t.Fatalf("merged = %#v, want 3 items", merged)
+	}
+	if merged[0].Name != "quota_remaining_5h" || *merged[0].Value != 0.25 || merged[0].Unit != "fraction" {
+		t.Fatalf("merged[0] = %#v", merged[0])
+	}
+	if merged[1].Name != "zero_value" || *merged[1].Value != 0 || math.Signbit(*merged[1].Value) {
+		t.Fatalf("merged[1] = %#v, want positive zero", merged[1])
+	}
+	if merged[2].Name != "staged_prompt_bytes" || *merged[2].Value != 2048 || merged[2].Unit != "bytes" {
+		t.Fatalf("merged[2] = %#v", merged[2])
+	}
+
+	rawExec, err := json.Marshal(ExecutorResponse{
+		Payload:           []byte(`{"ok":true}`),
+		UsageMeasurements: merged,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedExec ExecutorResponse
+	if err := json.Unmarshal(rawExec, &decodedExec); err != nil {
+		t.Fatal(err)
+	}
+	if len(decodedExec.UsageMeasurements) != 3 || *decodedExec.UsageMeasurements[1].Value != 0 {
+		t.Fatalf("decoded ExecutorResponse = %#v", decodedExec)
+	}
+
+	rawStream, err := json.Marshal(ExecutorStreamResponse{UsageMeasurements: merged[:1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedStream ExecutorStreamResponse
+	if err := json.Unmarshal(rawStream, &decodedStream); err != nil {
+		t.Fatal(err)
+	}
+	if len(decodedStream.UsageMeasurements) != 1 || decodedStream.UsageMeasurements[0].Name != "quota_remaining_5h" {
+		t.Fatalf("decoded ExecutorStreamResponse = %#v", decodedStream)
+	}
+
+	var gotEmit StreamEmitRequest
+	var gotClose StreamCloseRequest
+	closeErr := errors.New("stream s-1 is not open")
+	RegisterHostCaller(streamTestHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		raw, _ := json.Marshal(payload)
+		switch method {
+		case MethodHostStreamEmit:
+			_ = json.Unmarshal(raw, &gotEmit)
+			return json.RawMessage(`{}`), nil
+		case MethodHostStreamClose:
+			_ = json.Unmarshal(raw, &gotClose)
+			return nil, closeErr
+		default:
+			t.Fatalf("unexpected host method %q", method)
+			return nil, nil
+		}
+	}))
+	t.Cleanup(func() { RegisterHostCaller(nil) })
+
+	if err := EmitStreamChunkWithMeasurements("s-1", []byte("data: {}\n\n"), merged[:1]); err != nil {
+		t.Fatalf("EmitStreamChunkWithMeasurements: %v", err)
+	}
+	if gotEmit.StreamID != "s-1" || string(gotEmit.Payload) != "data: {}\n\n" || len(gotEmit.UsageMeasurements) != 1 || *gotEmit.UsageMeasurements[0].Value != 0.25 {
+		t.Fatalf("gotEmit = %#v", gotEmit)
+	}
+	if err := CloseStreamWithMeasurements("s-1", nil, merged[2:]); !errors.Is(err, closeErr) {
+		t.Fatalf("CloseStreamWithMeasurements err = %v, want %v", err, closeErr)
+	}
+	if gotClose.StreamID != "s-1" || len(gotClose.UsageMeasurements) != 1 || gotClose.UsageMeasurements[0].Name != "staged_prompt_bytes" {
+		t.Fatalf("gotClose = %#v", gotClose)
 	}
 }

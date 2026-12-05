@@ -449,4 +449,43 @@ func TestCachedExhaustedModelError(t *testing.T) {
 	}
 }
 
+func TestLimitAndStagedPromptMeasurements(t *testing.T) {
+	stubLimits(t, fixtureLimits(t), nil)
+	cfg := config.Default()
+	if _, _, err := CurrentLimits(cfg); err != nil {
+		t.Fatalf("CurrentLimits: %v", err)
+	}
+
+	gemini := LimitMeasurements(cfg, "gemini-3.8-flash")
+	if len(gemini) != 2 {
+		t.Fatalf("gemini measurements = %#v, want 2", gemini)
+	}
+	if gemini[0].Name != "quota_remaining_7d" || gemini[0].Unit != "fraction" || gemini[0].Value == nil || *gemini[0].Value <= 0.9 {
+		t.Fatalf("gemini[0] = %#v", gemini[0])
+	}
+	if gemini[1].Name != "quota_remaining_5h" || gemini[1].Unit != "fraction" || gemini[1].Value == nil || *gemini[1].Value <= 0.99 {
+		t.Fatalf("gemini[1] = %#v", gemini[1])
+	}
+
+	// Claude group has explicit 0 on weekly and disabled on 5h: zero preserved, disabled omitted.
+	claude := LimitMeasurements(cfg, "claude-sonnet-4-6")
+	if len(claude) != 1 || claude[0].Name != "quota_remaining_7d" || claude[0].Value == nil || *claude[0].Value != 0 || claude[0].Unit != "fraction" {
+		t.Fatalf("claude measurements = %#v, want explicit 0 on quota_remaining_7d only", claude)
+	}
+
+	disabledCfg := cfg
+	disabledCfg.LimitsTracking = false
+	if got := LimitMeasurements(disabledCfg, "gemini-3.8-flash"); len(got) != 0 {
+		t.Fatalf("limits_tracking=false measurements = %#v, want empty", got)
+	}
+
+	if got := StagedPromptMeasurements(0); len(got) != 0 {
+		t.Fatalf("StagedPromptMeasurements(0) = %#v, want empty", got)
+	}
+	staged := StagedPromptMeasurements(163840)
+	if len(staged) != 1 || staged[0].Name != "staged_prompt_bytes" || staged[0].Unit != "bytes" || staged[0].Value == nil || *staged[0].Value != 163840 {
+		t.Fatalf("StagedPromptMeasurements(163840) = %#v", staged)
+	}
+}
+
 func float64Ptr(v float64) *float64 { return &v }

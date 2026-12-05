@@ -482,6 +482,54 @@ func LimitHeaders(cfg config.Config, nativeModel string) http.Header {
 	return h
 }
 
+// LimitMeasurements returns structured quota remaining fractions for the
+// requested model's limit group from the already-cached limits snapshot (no
+// blocking agy call). Explicit zeros are preserved.
+func LimitMeasurements(cfg config.Config, nativeModel string) []pluginabi.UsageMeasurement {
+	if !cfg.LimitsTracking {
+		return nil
+	}
+	group := CachedLimits(cfg).GroupForModel(nativeModel)
+	if group == nil {
+		return nil
+	}
+	var out []pluginabi.UsageMeasurement
+	seen := map[string]bool{}
+	for _, b := range group.Buckets {
+		if b.Disabled || b.RemainingFraction == nil {
+			continue
+		}
+		val := *b.RemainingFraction
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			continue
+		}
+		label := AntigravityQuotaWindowLabel(b.Window, b.Name)
+		if label == "" || seen[label] {
+			continue
+		}
+		seen[label] = true
+		out = append(out, pluginabi.UsageMeasurement{
+			Name:  "quota_remaining_" + label,
+			Value: pluginabi.Float64Ptr(val),
+			Unit:  "fraction",
+		})
+	}
+	return out
+}
+
+// StagedPromptMeasurements returns a staged_prompt_bytes measurement when an
+// oversized prompt was staged to disk.
+func StagedPromptMeasurements(stagedBytes int) []pluginabi.UsageMeasurement {
+	if stagedBytes <= 0 {
+		return nil
+	}
+	return []pluginabi.UsageMeasurement{{
+		Name:  "staged_prompt_bytes",
+		Value: pluginabi.Float64Ptr(float64(stagedBytes)),
+		Unit:  "bytes",
+	}}
+}
+
 func AntigravityQuotaWindowLabel(window, displayName string) string {
 	switch strings.ToLower(strings.TrimSpace(window)) {
 	case "5h", "five-hour", "five_hour":

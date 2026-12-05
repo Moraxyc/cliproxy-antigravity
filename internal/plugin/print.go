@@ -161,6 +161,10 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 			Payload:  payload,
 			Headers:  headers,
 			Metadata: metadata,
+			UsageMeasurements: pluginabi.MergeUsageMeasurements(
+				agy.LimitMeasurements(cfg, opts.NativeModel),
+				agy.StagedPromptMeasurements(result.StagedBytes),
+			),
 		}, nil
 	}
 
@@ -217,6 +221,10 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		Payload:  payload,
 		Headers:  headers,
 		Metadata: metadata,
+		UsageMeasurements: pluginabi.MergeUsageMeasurements(
+			agy.LimitMeasurements(cfg, opts.NativeModel),
+			agy.StagedPromptMeasurements(run.stagedBytes),
+		),
 	}, nil
 }
 

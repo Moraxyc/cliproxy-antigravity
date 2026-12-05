@@ -248,6 +248,50 @@ func TestToolStreamFilter(t *testing.T) {
 	}
 }
 
+func TestChatStreamEmitWithMeasurements(t *testing.T) {
+	origEmit := StreamEmitChunk
+	origEmitMeas := StreamEmitChunkWithMeasurements
+	origClose := StreamClose
+	t.Cleanup(func() {
+		StreamEmitChunk = origEmit
+		StreamEmitChunkWithMeasurements = origEmitMeas
+		StreamClose = origClose
+	})
+
+	var gotPayloads []string
+	var gotMeas []pluginabi.UsageMeasurement
+	StreamEmitChunk = func(_ string, payload []byte) error {
+		gotPayloads = append(gotPayloads, string(payload))
+		return nil
+	}
+	StreamEmitChunkWithMeasurements = func(_ string, payload []byte, measurements []pluginabi.UsageMeasurement) error {
+		gotPayloads = append(gotPayloads, string(payload))
+		gotMeas = append(gotMeas, measurements...)
+		return nil
+	}
+	StreamClose = func(string, error) {}
+
+	out := NewChatStream(pluginabi.ExecutorRequest{
+		StreamID: "s-meas",
+		Model:    "agy/default",
+		Metadata: map[string]any{"request_path": "/v1/chat/completions"},
+	}, "")
+	finish := "stop"
+	if err := out.EmitWithMeasurements(map[string]any{}, &finish, nil, []pluginabi.UsageMeasurement{{
+		Name:  "staged_prompt_bytes",
+		Value: pluginabi.Float64Ptr(4096),
+		Unit:  "bytes",
+	}}); err != nil {
+		t.Fatalf("EmitWithMeasurements: %v", err)
+	}
+	if len(gotPayloads) != 2 || !strings.Contains(gotPayloads[1], `"finish_reason":"stop"`) {
+		t.Fatalf("gotPayloads = %v, want role + finish_reason", gotPayloads)
+	}
+	if len(gotMeas) != 1 || gotMeas[0].Name != "staged_prompt_bytes" || gotMeas[0].Value == nil || *gotMeas[0].Value != 4096 {
+		t.Fatalf("gotMeas = %#v", gotMeas)
+	}
+}
+
 func TestToolCallPrefixState(t *testing.T) {
 	tests := map[string]ToolPrefixState{
 		"":                  toolPrefixPending,
