@@ -19,6 +19,18 @@ All notable changes to this project will be documented here.
 
 - Preserved silent ACP stream retries when leading deltas were buffered by `StreamGuard` or `ToolStreamFilter` and no SSE chunk had been emitted yet, resetting stream filter state before retry.
 
+## [0.8.0] - 2026-12-05
+
+### Changed
+
+- Fetch account quotas with the official `agy usage --json` command. Older CLI builds that reject the subcommand fall back to the read-only `/usage` command (#62).
+
+### Fixed
+
+- `mode: acp` (`acp-thin`) now honors `max_prompt_action: stage` (the default): a prompt over `max_prompt_bytes` is written to a private temp file that `agy` reads in full instead of being sent inline where `agy` drops its tail. Reused sessions stay reused and stage only the new messages; non-streaming responses report `X-AGY-Prompt-Staged` / `agy_prompt_staged_bytes` and empty staged replies return `EmptyResponseErrorForStaged` (#57).
+- The 1-hour cleanup sweep of abandoned staged prompts no longer removes turn directories of turns still running (`print_timeout` above `1h`), covering both private temp staging (`print` / `acp-thin`) and `cpa-stage/` (`acp-fat`) (#57).
+- Model metadata reports effort levels derived from each model's discovered `agy` variants (#54).
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed

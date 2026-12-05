@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
@@ -262,5 +263,41 @@ func TestACPSystemPromptAppendBudgetUnderErrorAndStage(t *testing.T) {
 	}
 	if !strings.Contains(sysPrompt, bigDev) || blocks[0]["text"] != "hi" {
 		t.Fatalf("unexpected split output: sysLen=%d user=%v", len(sysPrompt), blocks[0]["text"])
+	}
+}
+
+func TestWriteACPStagedPromptSweepSkipsActiveTurns(t *testing.T) {
+	cfg := config.Config{Workdir: t.TempDir(), AccountHome: "/run/agy/alice"}
+	active, err := WriteStagedPrompt(cfg, "long turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := StageDir(cfg)
+	abandoned := filepath.Join(base, "turn-abandoned")
+	if err := os.Mkdir(abandoned, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, dir := range []string{filepath.Dir(active), abandoned} {
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := WriteStagedPrompt(cfg, "another request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("sweep removed the staged ACP prompt of a running turn: %v", err)
+	}
+	if _, err := os.Stat(abandoned); !os.IsNotExist(err) {
+		t.Fatalf("abandoned ACP staging directory was not swept: %v", err)
+	}
+
+	RemoveStagedPrompt(cfg, active)
+	RemoveStagedPrompt(cfg, next)
+	if entries, _ := os.ReadDir(base); len(entries) != 0 {
+		t.Fatalf("ACP staging root not empty: %v", entries)
 	}
 }

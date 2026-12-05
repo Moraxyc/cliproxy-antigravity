@@ -48,11 +48,11 @@ plugins:
 | `dangerously_skip_permissions` | `false` | Passes `--dangerously-skip-permissions` to auto-approve `agy` tool permission prompts. Keep `false` unless intended. |
 | `sandbox` | `false` | Passes `--sandbox` to `agy`. |
 | `reasoning_effort` | empty | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Alias: `effort`. Empty uses per-model defaults. |
-| `limits_tracking` | `true` | Tracks Antigravity usage limits via `agy /usage` (consumes no tokens). |
-| `limits_refresh_interval` | `1m` | Cache TTL for `agy /usage` results (minimum `10s`). Also refreshed after quota errors. |
+| `limits_tracking` | `true` | Tracks Antigravity usage limits via `agy usage --json` (falling back to `/usage` on older CLI builds; consumes no tokens). |
+| `limits_refresh_interval` | `1m` | Cache TTL for `agy usage --json` results (minimum `10s`). Also refreshed after quota errors. |
 | `enforce_limits` | `false` | Rejects requests with retryable HTTP `429` (`agy_quota_exhausted`) when the model's quota group is known exhausted, without spawning `agy`. Off by default because paid plans may fall back to AI credits. |
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
-| `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a staged file in `print` and `acp-fat`, falling back to `413` on write failure; in `acp` / `acp-thin` stays inline with a warning) or `error` (non-retryable HTTP `413` `request_scoped` in all modes). |
+| `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`) or `error` (non-retryable HTTP `413` `request_scoped` in all modes). |
 | `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `15s`; `0s` disables). |
 | `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse and JSON tool calls), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, thinking stream, and `tag` tool calls). Requests with `conversation_id` always use `print`. |
 | `conv_debug_file` | empty | Optional JSONL file path logging ACP session lookup/store fingerprints (contains message excerpts; enable only for short debugging). |

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -23,6 +24,9 @@ func PromptStagingDir() string {
 
 // StagingDirOverride lets tests isolate the staging root.
 var StagingDirOverride string
+
+// activeStagedDirs holds the turn directories still in use, which the sweep must not remove.
+var activeStagedDirs sync.Map
 
 // EnsurePrivateStagingDir creates the staging root and refuses to use one another
 // local user could control. MkdirAll keeps an existing directory's mode and owner,
@@ -111,11 +115,15 @@ func WritePromptFile(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Sweep directories left behind by a crashed turn.
+	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
 	if entries, readErr := os.ReadDir(base); readErr == nil {
 		for _, entry := range entries {
+			stale := filepath.Join(base, entry.Name())
+			if _, active := activeStagedDirs.Load(stale); active {
+				continue
+			}
 			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+				_ = os.RemoveAll(stale)
 			}
 		}
 	}
@@ -139,6 +147,7 @@ func WritePromptFile(prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
+	activeStagedDirs.Store(dir, struct{}{})
 	return path, nil
 }
 
@@ -148,6 +157,7 @@ func RemoveStagedPrompt(path string) {
 		return
 	}
 	dir := filepath.Dir(path)
+	activeStagedDirs.Delete(dir)
 	// Only clean up directories this plugin created.
 	if filepath.Dir(dir) == PromptStagingDir() && strings.HasPrefix(filepath.Base(dir), "turn-") {
 		_ = os.RemoveAll(dir)

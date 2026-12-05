@@ -44,13 +44,13 @@ For new chats without `conversation_id`, CLIProxyAPI selects an eligible account
 
 ## Usage Limits & Quota Headers
 
-With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quotas per model group via `agy /usage` and exposes them in three ways:
+With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quotas per model group via `agy usage --json` (falling back to `/usage` on older CLI builds) and exposes them in three ways:
 
 1. **Management API**:
    - `GET /v0/management/agy/limits` (add `?refresh=1` to bypass the cache)
    - `GET /v0/management/agy/accounts` (per-account limits, host runtime status, and host-registered models with `Cache-Control: no-store`; add `?refresh=1` to refresh)
    - `POST /v0/management/agy/accounts/reset-cooldown` (clears plugin local cooldown cache and calls `host.routing.reset_cooldown` for the matching `auth_index` or `file` without modifying token files)
-2. **CLIProxyAPI Quota API**: implements `quota_provider` (`quota.identifier`, `quota.describe`, `quota.fetch`, `quota.reset`), backing `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota`. `quota.reset` clears the plugin's local runtime exhaustion cache and marks `/usage` limits stale (remote Antigravity quota still refreshes on Google's schedule).
+2. **CLIProxyAPI Quota API**: implements `quota_provider` (`quota.identifier`, `quota.describe`, `quota.fetch`, `quota.reset`), backing `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota`. `quota.reset` clears the plugin's local runtime exhaustion cache and marks cached usage limits stale (remote Antigravity quota still refreshes on Google's schedule).
 3. **Response Headers** (forwarded when `requests.passthrough-headers: true` is set in CLIProxyAPI):
    - `X-AGY-Limit-Group`
    - `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset` (and `5h` / window equivalents)

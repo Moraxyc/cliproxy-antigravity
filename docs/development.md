@@ -7,7 +7,7 @@
 - `internal/agytypes/` — Shared backend wire types, header constants, and stateless request/string helpers.
 - `internal/config/` — YAML parsing, validation, binary allowlist, sensitive-word obfuscation/replacement, and platform staging directory privacy checks.
 - `internal/proc/` — Active process registry and Unix/Windows process-group & PTY management.
-- `internal/agy/` — `agy` CLI execution, model catalog discovery & cache, `/usage` limit tracking & runtime cooldowns, OAuth login, account reconciliation, and embedded `assets/accounts_page.html`.
+- `internal/agy/` — `agy` CLI execution, model catalog discovery & cache, `agy usage --json` (with `/usage` fallback) limit tracking & runtime cooldowns, OAuth login, account reconciliation, and embedded `assets/accounts_page.html`.
 - `internal/media/` — Multimodal attachment staging, reference-counted `.cliproxy_media` cache, and remote URL SSRF validation.
 - `internal/openai/` — Chat Completions codec, prompt rendering & `print` staging, SSE stream filter, `<tool_call>` tag parser, and `tool_calls` JSON repair.
 - `internal/acp/` — Shared resident `agy acp` pool (`pool.go`) and JSON-RPC transport (`client.go`), warning guard (`guard.go`), in-memory conversation cache (`conv_cache.go`), turn runner (`turn.go`), mode dispatcher (`dispatch.go`), plus independent `acp-thin` (`thin.go`) and `acp-fat` (`fat_plan.go`, `fat_exec.go`, `sessions.go`, `stage.go`) orchestration.

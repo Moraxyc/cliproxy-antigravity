@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -17,6 +18,9 @@ import (
 // file tool. A sandboxed agy must see the same path; each account gets its own subdirectory so a
 // deployment can expose only that account's dir to its agy.
 const StageDirName = "cpa-stage"
+
+// activeACPStagedDirs holds live turn directories under cpa-stage so the 1h sweep never deletes an active turn.
+var activeACPStagedDirs sync.Map
 
 func StageDir(cfg config.Config) string {
 	if strings.TrimSpace(cfg.Workdir) == "" {
@@ -48,8 +52,15 @@ func WriteStagedPrompt(cfg config.Config, prompt string) (string, error) {
 	}
 	if entries, readErr := os.ReadDir(base); readErr == nil {
 		for _, entry := range entries {
-			if info, statErr := entry.Info(); statErr == nil && strings.HasPrefix(entry.Name(), "turn-") && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+			if !strings.HasPrefix(entry.Name(), "turn-") {
+				continue
+			}
+			stale := filepath.Join(base, entry.Name())
+			if _, active := activeACPStagedDirs.Load(stale); active {
+				continue
+			}
+			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
+				_ = os.RemoveAll(stale)
 			}
 		}
 	}
@@ -76,11 +87,16 @@ func WriteStagedPrompt(cfg config.Config, prompt string) (string, error) {
 		}
 		return "", closeErr
 	}
+	activeACPStagedDirs.Store(dir, struct{}{})
 	return path, nil
 }
 
 func RemoveStagedPrompt(cfg config.Config, path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
 	dir := filepath.Dir(path)
+	activeACPStagedDirs.Delete(dir)
 	if base := StageDir(cfg); base != "" && filepath.Dir(dir) == base && strings.HasPrefix(filepath.Base(dir), "turn-") {
 		_ = os.RemoveAll(dir)
 	}

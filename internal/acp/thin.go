@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
@@ -17,59 +18,95 @@ import (
 
 // Upstream-aligned ACP ("acp-thin" / "acp") orchestration:
 // - in-memory session reuse only (no disk session index or soft affinity)
-// - inline prompt only (no systemPrompt.append, no sensitive_* sanitization, no cpa-stage)
+// - no systemPrompt.append, no sensitive_* sanitization, no cpa-stage
+// - oversized prompts stage to the private temp dir (matching print mode and upstream acp)
 // - JSON tool-call protocol locked (no tag protocol)
 // - no agent_thought_chunk forwarding
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
 type thinPlan struct {
-	full       []media.PromptBlock
-	hasFull    bool
-	follow     []media.PromptBlock
-	reuse      *Conv
-	scope      string
-	tools      []json.RawMessage
-	messages   []openai.Message
-	chatReq    openai.CompletionRequest
-	opts       agytypes.Options
-	cfg        config.Config
-	debug      string
-	callbackID string
-	mediaRefs  []string
+	full              []media.PromptBlock
+	hasFull           bool
+	follow            []media.PromptBlock
+	reuse             *Conv
+	scope             string
+	tools             []json.RawMessage
+	messages          []openai.Message
+	chatReq           openai.CompletionRequest
+	opts              agytypes.Options
+	cfg               config.Config
+	debug             string
+	callbackID        string
+	mediaRefs         []string
+	staged            []string
+	fullStagedBytes   int
+	followStagedBytes int
+	activeStagedBytes int
 }
 
-func buildThinBlocks(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
-	return buildThinBlocksWithCallback("", chatReq, opts, cfg)
-}
-
-func buildThinBlocksWithCallback(callbackID string, chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config) ([]media.PromptBlock, []string, error) {
-	var attachments []media.PromptBlock
-	prompt, err := openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, config.ToolCallFormatJSON)
-	if err != nil {
-		return nil, nil, err
+// applyPromptLimit rejects or stages text over max_prompt_bytes: agy acp drops the tail of long inline input.
+func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (string, int, error) {
+	limit := p.cfg.MaxPromptBytes
+	if limit <= 0 || len(text) <= limit {
+		return text, 0, nil
 	}
-	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
-		if cfg.MaxPromptAction == config.PromptActionError {
-			media.ReleaseRefs(media.PathsFromBlocks(attachments))
-			pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("rejecting oversized acp-thin prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-			return nil, nil, openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+	kind, toolCount := "prompt", len(p.tools)
+	if followUp {
+		kind = "follow-up prompt"
+	}
+	if p.cfg.MaxPromptAction == config.PromptActionError {
+		pluginabi.HostLog(p.callbackID, "warn", fmt.Sprintf("rejecting oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(text), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
+		return "", 0, openai.PromptTooLargeError(len(text), limit, messages, toolCount)
+	}
+	hasTools := toolCount > 0
+	if !followUp {
+		if replaced := openai.ApplyStagedReadPolicy(text, hasTools); replaced != text {
+			text = replaced
+		} else if hasTools {
+			text = openai.ApplyStagedReadPolicy(text, false)
 		}
-		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("warning: acp-thin prompt is %d bytes (> max_prompt_bytes=%d) and does not stage to disk; use mode: acp-fat or max_prompt_action: error", len(prompt), cfg.MaxPromptBytes), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes})
+	}
+	staged := openai.SanitizeStagedPrompt(text)
+	path, err := openai.WritePromptFile(staged)
+	if err != nil {
+		return "", 0, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
+	}
+	p.staged = append(p.staged, path)
+	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
+	if followUp {
+		return FollowUpHandoffPrompt(path, len(staged), hasTools, config.ToolCallFormatJSON), len(staged), nil
+	}
+	return openai.FileHandoffPrompt(path, len(staged), hasTools, config.ToolCallFormatJSON), len(staged), nil
+}
+
+func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {
+	var attachments []media.PromptBlock
+	prompt, err := openai.BuildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, config.ToolCallFormatJSON)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	prompt, stagedBytes, err := p.applyPromptLimit(prompt, len(p.chatReq.Messages), false)
+	if err != nil {
+		media.ReleaseRefs(media.PathsFromBlocks(attachments))
+		return nil, nil, 0, err
 	}
 	blocks := []media.PromptBlock{{"type": "text", "text": prompt}}
-	return append(blocks, attachments...), media.PathsFromBlocks(attachments), nil
+	return append(blocks, attachments...), media.PathsFromBlocks(attachments), stagedBytes, nil
 }
 
 func (p *thinPlan) ensureFull() ([]media.PromptBlock, error) {
 	if p.hasFull {
+		p.activeStagedBytes = p.fullStagedBytes
 		return p.full, nil
 	}
-	full, paths, err := buildThinBlocksWithCallback(p.callbackID, p.chatReq, p.opts, p.cfg)
+	full, paths, stagedBytes, err := buildThinBlocks(p)
 	if err != nil {
 		return nil, err
 	}
 	p.full = full
 	p.hasFull = true
+	p.fullStagedBytes = stagedBytes
+	p.activeStagedBytes = stagedBytes
 	p.mediaRefs = append(p.mediaRefs, paths...)
 	return p.full, nil
 }
@@ -79,6 +116,10 @@ func (p *thinPlan) Release() {
 		media.ReleaseRefs(p.mediaRefs)
 		p.mediaRefs = nil
 	}
+	for _, path := range p.staged {
+		openai.RemoveStagedPrompt(path)
+	}
+	p.staged = nil
 }
 
 func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*thinPlan, error) {
@@ -115,17 +156,16 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 		var attachments []media.PromptBlock
 		following := chatReq.Messages[last+1:]
 		text, err := openai.BuildFollowUpPrompt(following, len(chatReq.Tools) > 0, cfg.Workdir, &attachments, config.ToolCallFormatJSON)
-		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
-			if cfg.MaxPromptAction == config.PromptActionError {
+		stagedBytes := 0
+		if err == nil {
+			if text, stagedBytes, err = plan.applyPromptLimit(text, len(following), true); err != nil {
 				media.ReleaseRefs(media.PathsFromBlocks(attachments))
-				pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("rejecting oversized acp-thin follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(following), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(text), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-				err = openai.PromptTooLargeError(len(text), cfg.MaxPromptBytes, len(following), len(chatReq.Tools))
-			} else {
-				pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("warning: acp-thin follow-up prompt is %d bytes (> max_prompt_bytes=%d) and does not stage to disk; use mode: acp-fat or max_prompt_action: error", len(text), cfg.MaxPromptBytes), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(text), "max_prompt_bytes": cfg.MaxPromptBytes})
 			}
 		}
 		if err == nil {
 			plan.reuse = conv
+			plan.followStagedBytes = stagedBytes
+			plan.activeStagedBytes = stagedBytes
 			plan.follow = append([]media.PromptBlock{{"type": "text", "text": text}}, attachments...)
 			plan.mediaRefs = append(plan.mediaRefs, media.PathsFromBlocks(attachments)...)
 			return plan, nil
@@ -136,6 +176,7 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
 	}
+	plan.activeStagedBytes = plan.fullStagedBytes
 	return plan, nil
 }
 
@@ -194,10 +235,18 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		}
 		return !hasStreamCallbacks || !emitted
 	}
+	if plan.reuse != nil {
+		plan.activeStagedBytes = plan.followStagedBytes
+	} else {
+		plan.activeStagedBytes = plan.fullStagedBytes
+	}
 	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, onPromptStart, plan.reuse)
 	if err != nil && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || (plan.reuse != nil && sessionGone(err))) {
 		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, onPromptStart, nil)
+	}
+	if err == nil {
+		result.StagedBytes = plan.activeStagedBytes
 	}
 	return result, conv, err
 }
@@ -224,6 +273,7 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 		if blocks, err = plan.ensureFull(); err != nil {
 			return agytypes.Result{}, nil, err, false
 		}
+		plan.activeStagedBytes = plan.fullStagedBytes
 		info, err := c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), "")
 		if err != nil {
 			return agytypes.Result{}, nil, c.wrapErr(err), !c.alive()
@@ -284,7 +334,7 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 	defer plan.Release()
 
 	runACPStream(
-		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false, nil,
+		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false, func() int { return plan.activeStagedBytes },
 		func(ctx context.Context, onDelta, _ func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 			return runThin(ctx, cfg, opts, plan, onDelta, onPromptStart, canRetry)
 		},

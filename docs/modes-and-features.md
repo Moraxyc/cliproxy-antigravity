@@ -7,7 +7,7 @@
 | Process model | Spawns `agy --output-format json|stream-json` per request | Resident `agy acp` stdio process per enabled account home | Same shared resident `agy acp` pool |
 | Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | Inline JSON-RPC `session/new` + `session/prompt` | `session/new` (with `_meta.antigravity.systemPrompt.append`) / `session/resume` / `session/prompt` |
 | Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | In-memory transcript-fingerprinted cache (30m idle TTL, max 256) | In-memory cache + disk index (`acp-sessions.json`, 7d TTL / 2048 cap) + soft affinity (`acp-affinity.json`) |
-| Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Inline with warning under `stage`; HTTP `413` under `error` | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`) or HTTP `413` (`error`) |
+| Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Private temp file (`stage`) or HTTP `413` (`error`) | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`) or HTTP `413` (`error`) |
 | Client tools | Default `tag` (`json` configurable) | Locked to `json` (```` ```tool_calls ````) | Default `tag` (`json` configurable) |
 | Multimodal blocks | Images (`image_url`) | Images + `input_audio`, `video_url`/`input_video`, `file`/`input_file` | Same as `acp-thin` |
 | Thinking output | From `agy` response when present | Off (`agent_thought_chunk` ignored) | `agent_thought_chunk` forwarded as `reasoning_content` |
@@ -31,11 +31,11 @@
 
 - **`max_prompt_action: stage`** (default):
   - Control bytes and invalid UTF-8 are sanitized before writing.
-  - In `print` mode, the full prompt is written to a private temp file (validated `0700` owned by the current user on Unix; under `%LOCALAPPDATA%` or user profile on Windows).
-  - In `acp-fat` mode, the full prompt (or oversized follow-up) is written under `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` so `agy` can read it inside its session workdir without a permission prompt. Stale `turn-*` directories older than 1 hour are swept automatically.
-  - In `acp` / `acp-thin` mode, oversized prompts are not staged to disk under `stage` (a warning is logged; use `mode: acp-fat` for staging or `max_prompt_action: error` for HTTP `413`).
+  - In `print` and `acp` / `acp-thin` modes, the full prompt (or only new messages on a reused `acp-thin` session) is written to a private temp file (validated `0700` owned by the current user on Unix; under `%LOCALAPPDATA%` or user profile on Windows). In `acp-thin`, reading outside `workdir` still requires `agy`'s active permission mode to allow it (otherwise permission prompts are cancelled unless `dangerously_skip_permissions` is set).
+  - In `acp-fat` mode, the full prompt (or oversized follow-up) is written under `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` so `agy` can read it inside its session workdir without a permission prompt.
+  - Abandoned `turn-*` directories older than 1 hour are swept automatically while active turn directories remain protected.
   - `agy` receives a short handoff prompt instructing it to read only that single file in full.
-  - In `print` and `acp-fat` modes, responses carry `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` headers (including pre-stream SSE headers) and `agy_prompt_bytes` / `agy_prompt_staged_bytes` metadata. `acp-fat` also reports `X-AGY-ACP-Session` (`reuse`, `resume`, or `replay`) and `agy_acp_session` metadata.
+  - In `print` and `acp-fat` modes, responses carry `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` headers (including pre-stream SSE headers) and `agy_prompt_bytes` / `agy_prompt_staged_bytes` metadata. `acp-thin` reports `X-AGY-Prompt-Staged` / `agy_prompt_staged_bytes` on non-streaming responses and `EmptyResponseErrorForStaged` on empty staged replies. `acp-fat` also reports `X-AGY-ACP-Session` (`reuse`, `resume`, or `replay`) and `agy_acp_session` metadata.
 - **`max_prompt_action: error`**: rejects oversized turns with non-retryable HTTP `413` (`request_scoped`) in both `print` and `acp` modes so clients compact before retrying.
 - **`executor.count_tokens`**: always measures the full un-staged conversation without writing temp files or rejecting under `max_prompt_action: error`.
 - **`stream_keepalive_interval`**: emits no-op streaming content deltas (`""`) every `15s` (default) after turn initialization so proxies do not drop long staged turns.

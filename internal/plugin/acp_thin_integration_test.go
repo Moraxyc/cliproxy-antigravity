@@ -107,7 +107,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 			cfg.DisableSystemPromptAppend = false
 			cfg.ToolCallFormat = config.ToolCallFormatTag
 			cfg.SensitiveWords = []string{"SECRET_MARKER"}
-			cfg.MaxPromptBytes = 1000
+			cfg.MaxPromptBytes = 150000
 			cfg.MaxPromptAction = config.PromptActionStage
 			SetConfig(cfg)
 
@@ -272,6 +272,43 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 			}
 			if !strings.Contains(streamed.String(), "<tool_call name=") {
 				t.Fatalf("acp-thin stream dropped literal <tool_call> text, got %q", streamed.String())
+			}
+
+			// 4. Oversized prompt under max_prompt_action: stage stages to the private temp dir (not cpa-stage)
+			// and reports X-AGY-Prompt-Staged / agy_prompt_staged_bytes on non-streaming responses.
+			stagingDir := filepath.Join(t.TempDir(), "cliproxy-prompts")
+			prevStaging := openai.StagingDirOverride
+			openai.StagingDirOverride = stagingDir
+			t.Cleanup(func() { openai.StagingDirOverride = prevStaging })
+			_ = os.Remove(filepath.Join(cfg.Workdir, "emit_tag.flag"))
+			_ = os.WriteFile(promptLog, nil, 0o600)
+			stageCfg := cfg
+			stageCfg.MaxPromptBytes = 1000
+			stageCfg.MaxPromptAction = config.PromptActionStage
+			SetConfig(stageCfg)
+			respStaged, err := ExecuteNonStream(pluginabi.ExecutorRequest{
+				Model:        "agy/gemini-4-hydrogen",
+				AuthMetadata: authMeta,
+				Payload:      payload1,
+			})
+			if err != nil {
+				t.Fatalf("staged non-stream failed: %v", err)
+			}
+			if respStaged.Headers.Get("X-AGY-Prompt-Staged") == "" {
+				t.Fatalf("missing X-AGY-Prompt-Staged header: %v", respStaged.Headers)
+			}
+			if stagedMeta, _ := respStaged.Metadata["agy_prompt_staged_bytes"].(int); stagedMeta <= 1000 {
+				t.Fatalf("agy_prompt_staged_bytes = %v, want > 1000", respStaged.Metadata["agy_prompt_staged_bytes"])
+			}
+			stagedPromptRaw, _ := os.ReadFile(promptLog)
+			if !strings.Contains(string(stagedPromptRaw), "READ THIS FIRST") {
+				t.Fatalf("expected staged handoff prompt, got: %s", string(stagedPromptRaw))
+			}
+			if _, statErr := os.Stat(filepath.Join(cfg.Workdir, acp.StageDirName)); !os.IsNotExist(statErr) {
+				t.Fatalf("acp-thin must not create cpa-stage dir, stat err=%v", statErr)
+			}
+			if entries, _ := os.ReadDir(stagingDir); len(entries) != 0 {
+				t.Fatalf("temp staging dir not cleaned up after turn: %v", entries)
 			}
 		})
 	}

@@ -83,7 +83,8 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 	cfg := config.Default()
 	cfg.Mode = config.ModeACPThin
 	cfg.ToolCallFormat = config.ToolCallFormatTag
-	blocks, paths, err := buildThinBlocks(chatReq, agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg)
+	plan := &thinPlan{chatReq: chatReq, tools: chatReq.Tools, opts: agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg: cfg}
+	blocks, paths, _, err := buildThinBlocks(plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,28 +98,116 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 	}
 }
 
+func useTempOpenAIStagingDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "cliproxy-prompts")
+	prev := openai.StagingDirOverride
+	openai.StagingDirOverride = dir
+	t.Cleanup(func() { openai.StagingDirOverride = prev })
+	return dir
+}
+
+func stagedPathFromThinHandoff(t *testing.T, handoff string) string {
+	t.Helper()
+	const marker = "in the file "
+	start := strings.Index(handoff, marker)
+	if start < 0 {
+		t.Fatalf("handoff does not name a file: %q", handoff)
+	}
+	rest := handoff[start+len(marker):]
+	end := strings.Index(rest, " .")
+	if end <= 0 {
+		t.Fatalf("handoff path delimiter missing: %q", handoff)
+	}
+	return rest[:end]
+}
+
 func TestThinPlanOversizedStageVsError(t *testing.T) {
+	stagingRoot := useTempOpenAIStagingDir(t)
 	workdir := t.TempDir()
 	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
 	blob := strings.Repeat("x", 30000)
 	fullReq := pluginabi.ExecutorRequest{
 		Model:   "agy/gemini-4-hydrogen",
-		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + blob + `"}]}`),
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + blob + ` END-OF-REQUEST"}]}`),
 	}
 
-	// Under max_prompt_action: stage, acp-thin stays inline and never writes cpa-stage.
+	// Under max_prompt_action: stage, acp-thin stages to the private temp dir (never cpa-stage).
 	stageCfg := config.Config{BinaryPath: "agy", Mode: config.ModeACPThin, Workdir: workdir, MaxPromptBytes: 20000, MaxPromptAction: config.PromptActionStage}
 	plan, err := planThinRequest(fullReq, opts, stageCfg)
 	if err != nil {
-		t.Fatalf("acp-thin with stage action should stay inline, got err: %v", err)
+		t.Fatalf("acp-thin with stage action should stage oversized prompt, got err: %v", err)
 	}
-	defer plan.Release()
-	text, _ := plan.full[0]["text"].(string)
-	if !strings.Contains(text, blob) || strings.Contains(text, "READ THIS FIRST") {
-		t.Fatalf("acp-thin unexpectedly staged prompt: %.200s", text)
+	handoff, _ := plan.full[0]["text"].(string)
+	if len(plan.full) != 1 || len(handoff) > 4096 || strings.Contains(handoff, blob) || !strings.Contains(handoff, "READ THIS FIRST") {
+		t.Fatalf("expected short handoff block, got %d blocks and %d bytes", len(plan.full), len(handoff))
+	}
+	stagedPath := stagedPathFromThinHandoff(t, handoff)
+	staged, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatalf("staged file missing: %v", err)
+	}
+	if !strings.Contains(string(staged), openai.ReadPolicy(true, false)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
+		t.Fatalf("staged file missing staged read policy or request tail (%d bytes)", len(staged))
+	}
+	if plan.activeStagedBytes != len(staged) {
+		t.Fatalf("activeStagedBytes = %d, want %d", plan.activeStagedBytes, len(staged))
 	}
 	if _, statErr := os.Stat(filepath.Join(workdir, StageDirName)); !os.IsNotExist(statErr) {
 		t.Fatalf("acp-thin must not create cpa-stage dir, stat err=%v", statErr)
+	}
+	plan.Release()
+	if entries, _ := os.ReadDir(stagingRoot); len(entries) != 0 {
+		t.Fatalf("staging root not empty after Release: %v", entries)
+	}
+
+	// max_prompt_bytes=0 keeps the prompt inline.
+	inlineCfg := stageCfg
+	inlineCfg.MaxPromptBytes = 0
+	inlinePlan, err := planThinRequest(fullReq, opts, inlineCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inlinePlan.Release()
+	if text, _ := inlinePlan.full[0]["text"].(string); !strings.Contains(text, blob) || inlinePlan.activeStagedBytes != 0 {
+		t.Fatalf("max_prompt_bytes=0 must keep prompt inline, activeStagedBytes=%d", inlinePlan.activeStagedBytes)
+	}
+
+	// Reused session with oversized follow-up stages only the new messages and stays reused.
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+	prior := []openai.Message{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"hello"`)},
+	}
+	stageClient := &acpClient{dead: make(chan struct{}), in: nopWriteCloser{}, cmd: &exec.Cmd{}}
+	stageKey := ThinConvKey(thinConvScope(stageCfg, opts), nil, prior)
+	PutConv(stageKey, &Conv{client: stageClient, sessionID: "sess-thin-stage"})
+	stageFollowReq := pluginabi.ExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + ` FOLLOW-END"}]}`),
+	}
+	followPlan, err := planThinRequest(stageFollowReq, opts, stageCfg)
+	if err != nil {
+		t.Fatalf("oversized thin follow-up should stage, got err: %v", err)
+	}
+	if followPlan.reuse == nil || followPlan.reuse.sessionID != "sess-thin-stage" {
+		t.Fatalf("expected reused thin session, got %+v", followPlan.reuse)
+	}
+	followHandoff, _ := followPlan.follow[0]["text"].(string)
+	followStaged, err := os.ReadFile(stagedPathFromThinHandoff(t, followHandoff))
+	if err != nil {
+		t.Fatalf("staged follow-up file missing: %v", err)
+	}
+	if strings.Contains(string(followStaged), "hello") || !strings.Contains(string(followStaged), "FOLLOW-END") {
+		t.Fatalf("staged follow-up should hold only new messages, got %d bytes", len(followStaged))
+	}
+	if followPlan.activeStagedBytes != len(followStaged) {
+		t.Fatalf("follow activeStagedBytes = %d, want %d", followPlan.activeStagedBytes, len(followStaged))
+	}
+	followPlan.Release()
+	if entries, _ := os.ReadDir(stagingRoot); len(entries) != 0 {
+		t.Fatalf("staging root not empty after follow-up Release: %v", entries)
 	}
 
 	// Under max_prompt_action: error, acp-thin rejects oversized full and follow-up prompts with 413 and restores cached session.

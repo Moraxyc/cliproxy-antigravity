@@ -22,13 +22,13 @@ Google Antigravity
 > [!IMPORTANT]
 > **Authentication, account sessions, model access, permissions, and communication with Antigravity remain managed by the official `agy` CLI.**
 >
-> Unlike proxy integrations that extract, copy, or directly handle Google OAuth credentials or session tokens, `cliproxy-antigravity` interacts exclusively through the documented `agy` CLI interfaces (`agy -p`, `agy acp`, `agy models`, `agy /usage`).
+> Unlike proxy integrations that extract, copy, or directly handle Google OAuth credentials or session tokens, `cliproxy-antigravity` interacts exclusively through the documented `agy` CLI interfaces (`agy -p`, `agy acp`, `agy models`, `agy usage --json`).
 
 > [!NOTE]
 > **About this fork:** This repository (`Moraxyc/cliproxy-antigravity`) is a maintained fork of [`adeebahmad01/cliproxy-antigravity`](https://github.com/adeebahmad01/cliproxy-antigravity) and is **regularly synced with upstream**.
 >
 > **Added in this fork:**
-> - **Split ACP profiles (`acp-thin` vs `acp-fat`)**: `mode: acp` (alias `acp-thin`) stays aligned with upstream (`agy acp` in-memory session reuse, inline prompts, JSON tool calls, no disk state, plus the inline `⚠` quota guard). Opt into `mode: acp-fat` for fork extensions: `systemPrompt.append` split (`system_prompt_append`), system-prompt sanitization (`sensitive_*`), persistent `session/resume` (`acp-sessions.json`), soft transcript affinity (`acp-affinity.json` + `X-AGY-ACP-Transcript`), per-account staging (`cpa-stage/`), `reasoning_content` from `agent_thought_chunk`, and Magic Context tag stripping.
+> - **Split ACP profiles (`acp-thin` vs `acp-fat`)**: `mode: acp` (alias `acp-thin`) stays aligned with upstream (`agy acp` in-memory session reuse, private temp-file staging for oversized prompts, JSON tool calls, no persistent disk state, plus the inline `⚠` quota guard). Opt into `mode: acp-fat` for fork extensions: `systemPrompt.append` split (`system_prompt_append`), system-prompt sanitization (`sensitive_*`), persistent `session/resume` (`acp-sessions.json`), soft transcript affinity (`acp-affinity.json` + `X-AGY-ACP-Transcript`), per-account workdir staging (`cpa-stage/`), `reasoning_content` from `agent_thought_chunk`, and Magic Context tag stripping.
 > - **Tool-calling & stream reliability**: Zero-escape `<tool_call>` XML tag protocol (default in `print` and `acp-fat`; `acp-thin` locks `json`), fenced `tool_calls` JSON repair/normalization, and streaming fence buffering.
 > - **Quota & model metadata**: `X-Antigravity-Quota-{5h,1d,7d}-{Remaining-Fraction,Reset}` response headers, `Retry-After` extraction and runtime group cooldowns (including ACP inline `⚠` warning banners), and populated `ContextLength` / `MaxCompletionTokens` limits for `gemini-*`, `claude-*`, and `gpt-oss-*`.
 > - **Modular layout & Nix toolchain**: `cmd/plugin/` + `internal/` Go package layout, Nix Flake (`nix build`, `nix flake check`, Zig CC portable cross-builds), and Nix-based CI/Release workflows.
@@ -42,6 +42,7 @@ Google Antigravity
 - **Official Antigravity CLI** installed and reachable as `agy` (`agy.exe` on Windows), or configured via `binary_path`
 - **At least one signed-in `agy` account** (see [Accounts & Quotas](docs/accounts-and-quotas.md))
 - Supported platforms: **Linux** (`amd64`, `arm64`), **macOS** (`amd64`, `arm64`), **Windows** (`amd64`, `arm64`)
+- **Docker deployments**: `agy` must be runnable inside the CLIProxyAPI container (installed in the image or mounted at `binary_path`), with the account home persisted in a volume so logins survive container recreation.
 
 ## Quick Start
 

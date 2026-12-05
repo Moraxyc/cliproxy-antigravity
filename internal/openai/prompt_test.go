@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -401,5 +402,41 @@ func TestSanitizeStagedPromptAndWritePromptFile(t *testing.T) {
 	}
 	if string(raw) != want {
 		t.Fatalf("staged file content = %q, want %q", string(raw), want)
+	}
+}
+
+// The sweep removes abandoned directories but never one a running turn still reads.
+func TestWritePromptFileSweepSkipsActiveTurns(t *testing.T) {
+	useTempStagingDir(t)
+	active, err := WritePromptFile("long turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abandoned := filepath.Join(PromptStagingDir(), "turn-abandoned")
+	if err := os.Mkdir(abandoned, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, dir := range []string{filepath.Dir(active), abandoned} {
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := WritePromptFile("another request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("sweep removed the staged prompt of a running turn: %v", err)
+	}
+	if _, err := os.Stat(abandoned); !os.IsNotExist(err) {
+		t.Fatalf("abandoned staging directory was not swept: %v", err)
+	}
+
+	RemoveStagedPrompt(active)
+	RemoveStagedPrompt(next)
+	if entries, _ := os.ReadDir(PromptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty: %v", entries)
 	}
 }
