@@ -339,5 +339,6 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 			return runThin(ctx, cfg, opts, plan, onDelta, onPromptStart, canRetry)
 		},
 		plan.retainConv,
+		plan.Release,
 	)
 }

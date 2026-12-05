@@ -277,9 +277,8 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 			// 4. Oversized prompt under max_prompt_action: stage stages to the private temp dir (not cpa-stage)
 			// and reports X-AGY-Prompt-Staged / agy_prompt_staged_bytes on non-streaming responses.
 			stagingDir := filepath.Join(t.TempDir(), "cliproxy-prompts")
-			prevStaging := openai.StagingDirOverride
-			openai.StagingDirOverride = stagingDir
-			t.Cleanup(func() { openai.StagingDirOverride = prevStaging })
+			prevStaging := openai.SetStagingDirOverride(stagingDir)
+			t.Cleanup(func() { openai.SetStagingDirOverride(prevStaging) })
 			_ = os.Remove(filepath.Join(cfg.Workdir, "emit_tag.flag"))
 			_ = os.WriteFile(promptLog, nil, 0o600)
 			stageCfg := cfg

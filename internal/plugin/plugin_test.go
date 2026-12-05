@@ -696,6 +696,7 @@ func TestExecutorReportsUsageMeasurementsNonStreamAndStream(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stub agy binary is a shell script")
 	}
+	useTempStagingDir(t)
 	bin := filepath.Join(t.TempDir(), "agy")
 	script := "#!/bin/sh\n" +
 		"cat >/dev/null\n" +
@@ -770,6 +771,9 @@ func TestExecutorReportsUsageMeasurementsNonStreamAndStream(t *testing.T) {
 	}
 	if closeErr := <-streamDone; closeErr != nil {
 		t.Fatalf("stream close err = %v", closeErr)
+	}
+	if entries, err := os.ReadDir(openai.PromptStagingDir()); err != nil || len(entries) != 0 {
+		t.Fatalf("staged prompt still present after stream close: entries=%v err=%v", entries, err)
 	}
 	var env struct {
 		OK     bool                             `json:"ok"`

@@ -215,6 +215,7 @@ func (s *FatStream) Execute(parentCtx context.Context) {
 			return Run(ctx, s.cfg, s.opts, s.plan, onDelta, onThought, onPromptStart, canRetry)
 		},
 		s.plan.retainConv,
+		s.Release,
 	)
 }
 

@@ -33,6 +33,7 @@ func runACPStream(
 	stagedBytes func() int,
 	run acpStreamRunner,
 	retain acpRetainFunc,
+	release func(),
 ) {
 	out := openai.NewChatStream(req, "")
 	defer out.StopKeepalive()
@@ -70,6 +71,9 @@ func runACPStream(
 		func() bool { return !out.HasSent() },
 	)
 	out.StopKeepalive()
+	if release != nil {
+		release()
+	}
 	if kErr := out.KeepaliveFailure(); kErr != nil {
 		closeConvSession(conv)
 		out.CloseError(kErr)

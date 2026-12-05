@@ -12,18 +12,33 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 )
 
+var (
+	stagingDirMu       sync.RWMutex
+	stagingDirOverride string
+)
+
+// SetStagingDirOverride sets the staging root override (used by tests) and returns
+// the previous override value.
+func SetStagingDirOverride(dir string) string {
+	stagingDirMu.Lock()
+	prev := stagingDirOverride
+	stagingDirOverride = dir
+	stagingDirMu.Unlock()
+	return prev
+}
+
 // PromptStagingDir returns the staging root. Every turn gets its own directory
 // inside it, so one staged prompt can never be listed, replaced, or deleted via a
 // predictable name.
 func PromptStagingDir() string {
-	if StagingDirOverride != "" {
-		return StagingDirOverride
+	stagingDirMu.RLock()
+	override := stagingDirOverride
+	stagingDirMu.RUnlock()
+	if override != "" {
+		return override
 	}
 	return filepath.Join(os.TempDir(), "cliproxy-prompts")
 }
-
-// StagingDirOverride lets tests isolate the staging root.
-var StagingDirOverride string
 
 // activeStagedDirs holds the turn directories still in use, which the sweep must not remove.
 var activeStagedDirs sync.Map
@@ -157,9 +172,9 @@ func RemoveStagedPrompt(path string) {
 		return
 	}
 	dir := filepath.Dir(path)
-	activeStagedDirs.Delete(dir)
+	_, wasActive := activeStagedDirs.LoadAndDelete(dir)
 	// Only clean up directories this plugin created.
-	if filepath.Dir(dir) == PromptStagingDir() && strings.HasPrefix(filepath.Base(dir), "turn-") {
+	if strings.HasPrefix(filepath.Base(dir), "turn-") && (wasActive || filepath.Dir(dir) == PromptStagingDir()) {
 		_ = os.RemoveAll(dir)
 		return
 	}

@@ -29,13 +29,12 @@ func stagedRequest(t *testing.T, bytes int) pluginabi.ExecutorRequest {
 
 func useTempStagingDir(t *testing.T) {
 	t.Helper()
-	previous := openai.StagingDirOverride
 	dir := filepath.Join(t.TempDir(), "cliproxy-prompts")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	openai.StagingDirOverride = dir
-	t.Cleanup(func() { openai.StagingDirOverride = previous })
+	previous := openai.SetStagingDirOverride(dir)
+	t.Cleanup(func() { openai.SetStagingDirOverride(previous) })
 }
 
 func stagedPathFromHandoff(t *testing.T, handoff string) string {
@@ -468,6 +467,7 @@ func TestExecuteStreamCancelsSilentAgyOnHostContextWait(t *testing.T) {
 		mu.Unlock()
 	}
 
+	useTempStagingDir(t)
 	cfg := config.Default()
 	cfg.BinaryPath = bin
 	cfg.PrintTimeout = "30s"

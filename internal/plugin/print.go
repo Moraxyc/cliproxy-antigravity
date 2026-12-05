@@ -238,9 +238,14 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	if run.cleanup != nil {
-		defer run.cleanup()
+	cleanup := func() {
+		if run.cleanup != nil {
+			fn := run.cleanup
+			run.cleanup = nil
+			fn()
+		}
 	}
+	defer cleanup()
 	streamID := req.StreamID
 	cfg, opts := run.cfg, run.opts
 
@@ -248,17 +253,20 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	defer cancel()
 	cmd, err := agy.NewCommand(ctx, cfg, opts, run.prompt)
 	if err != nil {
+		cleanup()
 		openai.StreamClose(streamID, err)
 		return
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cleanup()
 		openai.StreamClose(streamID, err)
 		return
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		cleanup()
 		openai.StreamClose(streamID, handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(err, stderr.String())))
 		return
 	}
@@ -310,9 +318,10 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 			if event.StepUpdate.StepType == "agent_response" && event.StepUpdate.TextDelta != "" {
 				if pending := filter.Feed(event.StepUpdate.TextDelta); pending != "" {
 					if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
-						out.CloseError(err)
 						proc.KillProcessTree(cmd)
 						_ = cmd.Wait()
+						cleanup()
+						out.CloseError(err)
 						return
 					}
 				}
@@ -339,6 +348,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	out.StopKeepalive()
 	scanErr := scanner.Err()
 	waitErr := cmd.Wait()
+	cleanup()
 	if kErr := out.KeepaliveFailure(); kErr != nil {
 		out.CloseError(kErr)
 		return

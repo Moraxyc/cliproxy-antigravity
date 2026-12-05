@@ -158,13 +158,12 @@ func TestToolInstructionPinsExactNames(t *testing.T) {
 
 func useTempStagingDir(t *testing.T) {
 	t.Helper()
-	previous := StagingDirOverride
 	dir := filepath.Join(t.TempDir(), "cliproxy-prompts")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	StagingDirOverride = dir
-	t.Cleanup(func() { StagingDirOverride = previous })
+	previous := SetStagingDirOverride(dir)
+	t.Cleanup(func() { SetStagingDirOverride(previous) })
 }
 
 func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
@@ -325,7 +324,6 @@ func TestEnsurePrivateStagingDirRejectsLoosePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows reports 0777 for every writable directory")
 	}
-	previous := StagingDirOverride
 	base := t.TempDir()
 	dir := filepath.Join(base, "cliproxy-prompts")
 	if err := os.MkdirAll(dir, 0o777); err != nil {
@@ -334,8 +332,8 @@ func TestEnsurePrivateStagingDirRejectsLoosePermissions(t *testing.T) {
 	if err := os.Chmod(dir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	StagingDirOverride = dir
-	t.Cleanup(func() { StagingDirOverride = previous })
+	previous := SetStagingDirOverride(dir)
+	t.Cleanup(func() { SetStagingDirOverride(previous) })
 
 	if _, err := EnsurePrivateStagingDir(); err == nil {
 		t.Fatal("expected a 0777 staging directory to be rejected")
@@ -438,5 +436,24 @@ func TestWritePromptFileSweepSkipsActiveTurns(t *testing.T) {
 	RemoveStagedPrompt(next)
 	if entries, _ := os.ReadDir(PromptStagingDir()); len(entries) != 0 {
 		t.Fatalf("staging root not empty: %v", entries)
+	}
+}
+
+func TestRemoveStagedPromptCleansActiveDirAfterOverrideChange(t *testing.T) {
+	useTempStagingDir(t)
+	origRoot := PromptStagingDir()
+
+	path, err := WritePromptFile("payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	otherRoot := filepath.Join(t.TempDir(), "other-prompts")
+	prev := SetStagingDirOverride(otherRoot)
+	t.Cleanup(func() { SetStagingDirOverride(prev) })
+
+	RemoveStagedPrompt(path)
+	if entries, err := os.ReadDir(origRoot); err != nil || len(entries) != 0 {
+		t.Fatalf("original staging root not empty after override change: entries=%v err=%v", entries, err)
 	}
 }

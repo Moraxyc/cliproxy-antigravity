@@ -101,9 +101,8 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 func useTempOpenAIStagingDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "cliproxy-prompts")
-	prev := openai.StagingDirOverride
-	openai.StagingDirOverride = dir
-	t.Cleanup(func() { openai.StagingDirOverride = prev })
+	prev := openai.SetStagingDirOverride(dir)
+	t.Cleanup(func() { openai.SetStagingDirOverride(prev) })
 	return dir
 }
 
