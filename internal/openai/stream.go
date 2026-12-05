@@ -19,22 +19,22 @@ var (
 // for the first real output (or keepalive tick after startup) so startup errors can
 // still reach the host's retry path.
 type ChatStream struct {
-	mu             sync.Mutex
-	streamID       string
-	completionID   string
-	created        int64
-	model          string
-	conversationID string
-	rawChunks      bool
-	sentRole       bool
-	closed         bool
+	mu                        sync.Mutex
+	streamID                  string
+	completionID              string
+	created                   int64
+	model                     string
+	conversationID            string
+	rawChunks                 bool
+	sentRole                  bool
+	closed                    bool
 	emitChunk                 func(string, []byte) error
 	emitChunkWithMeasurements func(string, []byte, []pluginabi.UsageMeasurement) error
 	closeStream               func(string, error)
-	keepaliveStop  chan struct{}
-	keepaliveErr   error
-	keepaliveOnce  sync.Once
-	keepaliveWG    sync.WaitGroup
+	keepaliveStop             chan struct{}
+	keepaliveErr              error
+	keepaliveOnce             sync.Once
+	keepaliveWG               sync.WaitGroup
 }
 
 func NewChatStream(req pluginabi.ExecutorRequest, conversationID string) *ChatStream {
