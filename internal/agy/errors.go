@@ -131,6 +131,17 @@ func isAccountCreditExhaustion(msg string) bool {
 	return strings.Contains(lower, "credits balance") || strings.Contains(lower, "credit balance") || strings.Contains(lower, "spend cap") || strings.Contains(lower, "prepaid balance")
 }
 
+// IsTOSViolationReason reports whether a structured Google RPC / agy ErrorInfo
+// reason indicates an account-level Terms-of-Service suspension.
+func IsTOSViolationReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsTOSViolationMessage reports whether an agy error describes an account-level
 // Terms-of-Service suspension returned by Antigravity.
 func IsTOSViolationMessage(msg string) bool {
@@ -268,7 +279,7 @@ func ClassifyError(err error, stderr string) error {
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
-			return classify403(msg, strings.EqualFold(strings.TrimSpace(structured.Reason), "TOS_VIOLATION"), strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"))
+			return classify403(msg, IsTOSViolationReason(structured.Reason), strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"))
 		case structured.Status == "DEADLINE_EXCEEDED" || structured.Reason == "print_timeout":
 			return &pluginabi.Error{Code: "agy_timeout", Message: agytypes.NonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
 		case structured.ErrorCode == http.StatusServiceUnavailable || strings.EqualFold(strings.TrimSpace(structured.Status), "UNAVAILABLE"):

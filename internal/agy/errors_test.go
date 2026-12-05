@@ -25,6 +25,28 @@ func TestClassifyErrorTOSViolationPrecedesQuotaAndAuthKeywords(t *testing.T) {
 	if plain.Code != "agy_permission_denied" || plain.HTTPStatus != http.StatusForbidden || plain.CredentialScoped {
 		t.Fatalf("unexpected plain permission_denied classification: %#v", plain)
 	}
+
+	for _, reason := range []string{
+		"TOS_VIOLATION",
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+		" tos_violation_contact_support ",
+	} {
+		if !IsTOSViolationReason(reason) {
+			t.Fatalf("IsTOSViolationReason(%q) = false, want true", reason)
+		}
+		stderr := "AGY_ERROR: " + `{"short_error":"Access denied. Contact support.","status":"PERMISSION_DENIED","error_code":403,"reason":"` + reason + `"}`
+		got := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), stderr))
+		if got.Code != "tos_violation" || got.HTTPStatus != http.StatusForbidden || !got.CredentialScoped || !got.Retryable {
+			t.Fatalf("structured reason %q classified as %#v, want 403 tos_violation", reason, got)
+		}
+	}
+
+	otherStderr := "AGY_ERROR: " + `{"short_error":"Access denied.","status":"PERMISSION_DENIED","error_code":403,"reason":"PROJECT_DISABLED"}`
+	gotOther := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), otherStderr))
+	if gotOther.Code != "agy_permission_denied" || gotOther.HTTPStatus != http.StatusForbidden || gotOther.CredentialScoped {
+		t.Fatalf("structured non-ToS 403 classified as %#v, want agy_permission_denied", gotOther)
+	}
 }
 
 func TestExtractRetryAfterSecondsJSONFields(t *testing.T) {
