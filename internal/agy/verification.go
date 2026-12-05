@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	ErrorCodeVerificationRequired = "agy_verification_required"
+	ErrorCodeVerificationRequired = "validation_required"
 
 	verificationLogMaxAge    = 10 * time.Minute
 	verificationLogTailBytes = 256 << 10
@@ -40,8 +40,7 @@ func IsVerificationRequiredMessage(msg string) bool {
 	if norm == "" {
 		return false
 	}
-	if strings.Contains(norm, "validation_required") ||
-		strings.Contains(norm, ErrorCodeVerificationRequired) ||
+	if strings.Contains(norm, ErrorCodeVerificationRequired) ||
 		strings.Contains(norm, "verify your account to continue") ||
 		strings.Contains(norm, "please verify your account in your browser to continue") ||
 		strings.Contains(norm, "verification required. please complete verification") {

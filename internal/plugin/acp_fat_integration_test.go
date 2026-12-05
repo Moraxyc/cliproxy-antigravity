@@ -1252,8 +1252,8 @@ done
 		t.Fatalf("MethodExecutorExecuteStream failed: %v", err)
 	}
 	pe := pluginabi.AsError(<-streamDone)
-	if pe.Code != "agy_verification_required" || pe.HTTPStatus != 403 || !pe.Retryable || !pe.CredentialScoped {
-		t.Fatalf("expected 403 agy_verification_required stream close, got %#v", pe)
+	if pe.Code != "validation_required" || pe.HTTPStatus != 403 || !pe.Retryable || !pe.CredentialScoped {
+		t.Fatalf("expected 403 validation_required stream close, got %#v", pe)
 	}
 	if !strings.Contains(pe.Message, verifyURL) {
 		t.Fatalf("expected verification URL %q in stream error message %q", verifyURL, pe.Message)
@@ -1271,8 +1271,8 @@ done
 		Payload:      payload,
 	})
 	peNonStream := pluginabi.AsError(err)
-	if peNonStream.Code != "agy_verification_required" || peNonStream.HTTPStatus != 403 || !peNonStream.Retryable || !peNonStream.CredentialScoped {
-		t.Fatalf("expected 403 agy_verification_required non-stream error, got %#v", peNonStream)
+	if peNonStream.Code != "validation_required" || peNonStream.HTTPStatus != 403 || !peNonStream.Retryable || !peNonStream.CredentialScoped {
+		t.Fatalf("expected 403 validation_required non-stream error, got %#v", peNonStream)
 	}
 	if !strings.Contains(peNonStream.Message, verifyURL) {
 		t.Fatalf("expected verification URL %q in non-stream error message %q", verifyURL, peNonStream.Message)

@@ -313,9 +313,8 @@
 
   function isVerificationStatus(acc) {
     const msg = (acc.status_message || '').toLowerCase();
-    return msg.includes('agy_verification_required') ||
+    return msg.includes('validation_required') ||
       msg.includes('verification required') ||
-      msg.includes('validation_required') ||
       msg.includes('verify your account to continue') ||
       msg.includes('not eligible for antigravity');
   }

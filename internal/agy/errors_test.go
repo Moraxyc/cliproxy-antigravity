@@ -160,6 +160,9 @@ func TestClassifyErrorVerificationRequiredAndLogEnrichment(t *testing.T) {
 		"     Alternatively, try signing in with another personal Google account.\n\n" +
 		"     Please verify your account in your browser to continue:\n" +
 		"     " + eligURL
+	if ErrorCodeVerificationRequired != "validation_required" {
+		t.Fatalf("ErrorCodeVerificationRequired = %q, want validation_required", ErrorCodeVerificationRequired)
+	}
 	pe := pluginabi.AsError(ClassifyError(errors.New(eligMsg), ""))
 	if pe.Code != ErrorCodeVerificationRequired || pe.HTTPStatus != http.StatusForbidden || !pe.Retryable || !pe.CredentialScoped {
 		t.Fatalf("eligibility classification = %#v", pe)
