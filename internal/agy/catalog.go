@@ -276,7 +276,7 @@ func DiscoverCatalogWithDiscovererContext(parentCtx context.Context, cfg config.
 
 	if discoverer != nil {
 		if discovered, mapping, err := discoverer(parentCtx, cfg); err == nil {
-			models = append(models, discovered...)
+			models = MergeCatalogModels(discovered, models)
 			MergeDiscoveredNativeMap(nativeByID, mapping)
 			discoveryComplete = true
 		}
@@ -303,7 +303,7 @@ func DiscoverCatalogWithDiscovererContext(parentCtx context.Context, cfg config.
 			discovered, mapping := ParseModelLines(stdout.String())
 			// Only a clean exit means the listing is complete.
 			if waitErr == nil && len(discovered) > 0 {
-				models = append(models, discovered...)
+				models = MergeCatalogModels(discovered, models)
 				MergeDiscoveredNativeMap(nativeByID, mapping)
 				discoveryComplete = true
 			}

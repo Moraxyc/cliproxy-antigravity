@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -127,5 +128,41 @@ func TestCloneModelsFillsKnownLimits(t *testing.T) {
 	}
 	if out[1].ContextLength != 1000000 || out[2].ContextLength != 0 || out[3].ContextLength != 5 {
 		t.Fatalf("unexpected limits: %+v", out)
+	}
+}
+
+func TestDiscoverCatalogDeduplicatesBuiltinAndDiscoveredModels(t *testing.T) {
+	useTempModelCache(t)
+	cfg := config.Config{BinaryPath: "agy"}
+	models, _, ok := DiscoverCatalogWithDiscovererContext(context.Background(), cfg, func(_ context.Context, _ config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
+		return []pluginabi.ModelInfo{
+			{ID: "gemini-3.8-flash", DisplayName: "Discovered Flash"},
+			{ID: "agy/gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+			{ID: "agy/gemini-4-neon", DisplayName: "Duplicate Neon"},
+		}, map[string]string{"gemini-3.8-flash": "gemini-3.8-flash", "agy/gemini-4-neon": "gemini-4-neon"}, nil
+	})
+	if !ok {
+		t.Fatal("expected discovery to succeed")
+	}
+
+	seen := map[string]int{}
+	byID := map[string]pluginabi.ModelInfo{}
+	for _, m := range models {
+		seen[m.ID]++
+		byID[m.ID] = m
+	}
+	for id, count := range seen {
+		if count != 1 {
+			t.Fatalf("model %q appeared %d times in discovered catalog", id, count)
+		}
+	}
+	if got := byID["gemini-3.8-flash"].DisplayName; got != "Discovered Flash" {
+		t.Fatalf("gemini-3.8-flash DisplayName = %q, want Discovered Flash", got)
+	}
+	if got := byID["agy/gemini-4-neon"].DisplayName; got != "Gemini 4 Neon" {
+		t.Fatalf("agy/gemini-4-neon DisplayName = %q, want Gemini 4 Neon", got)
+	}
+	if _, ok := byID["agy/default"]; !ok {
+		t.Fatal("expected builtin agy/default to remain in catalog")
 	}
 }
