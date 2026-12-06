@@ -293,6 +293,7 @@ type ExecutorRequest struct {
 type ModelRouteRequest struct {
 	RequestedModel     string
 	AvailableProviders []string
+	Alt                string
 	Headers            http.Header
 	Body               []byte
 	Metadata           map[string]any

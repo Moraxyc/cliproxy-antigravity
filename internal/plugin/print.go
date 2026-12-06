@@ -130,6 +130,9 @@ func handleExecutionError(cfg config.Config, nativeModel string, err error) erro
 }
 
 func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse, error) {
+	if err := validateExecutorAlt(req.Alt); err != nil {
+		return pluginabi.ExecutorResponse{}, err
+	}
 	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 	defer stopWatch()
 

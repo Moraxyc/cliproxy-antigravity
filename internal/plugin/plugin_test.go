@@ -912,3 +912,42 @@ func TestExecutorReportsUsageMeasurementsNonStreamAndStream(t *testing.T) {
 		t.Fatalf("stream measurements = %#v", env.Result.UsageMeasurements)
 	}
 }
+
+func TestExecutorRejectsResponsesCompactAlt(t *testing.T) {
+	if err := validateExecutorAlt(""); err != nil {
+		t.Fatalf("empty alt should be allowed: %v", err)
+	}
+	if err := validateExecutorAlt("sse"); err != nil {
+		t.Fatalf("sse alt should be allowed: %v", err)
+	}
+
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hi"}]}`)
+	execReq, _ := json.Marshal(pluginabi.ExecutorRequest{
+		Model:   "agy/default",
+		Alt:     "responses/compact",
+		Payload: payload,
+	})
+	if _, err := HandleMethod(pluginabi.MethodExecutorExecute, execReq); err == nil {
+		t.Fatal("expected non-stream responses/compact to fail")
+	} else {
+		pe := pluginabi.AsError(err)
+		if pe.Code != pluginabi.ErrorCodeNotImplemented || pe.HTTPStatus != http.StatusNotImplemented {
+			t.Fatalf("non-stream error = %#v, want not_implemented/501", pe)
+		}
+	}
+
+	streamReq, _ := json.Marshal(pluginabi.ExecutorRequest{
+		StreamID: "s-compact",
+		Model:    "agy/default",
+		Alt:      "RESPONSES/COMPACT",
+		Payload:  payload,
+	})
+	if _, err := HandleMethod(pluginabi.MethodExecutorExecuteStream, streamReq); err == nil {
+		t.Fatal("expected stream responses/compact to fail")
+	} else {
+		pe := pluginabi.AsError(err)
+		if pe.Code != pluginabi.ErrorCodeNotImplemented || pe.HTTPStatus != http.StatusNotImplemented {
+			t.Fatalf("stream error = %#v, want not_implemented/501", pe)
+		}
+	}
+}

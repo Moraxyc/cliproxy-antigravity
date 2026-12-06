@@ -68,6 +68,17 @@ func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi
 	return opts, isACP
 }
 
+func validateExecutorAlt(alt string) error {
+	if strings.EqualFold(strings.TrimSpace(alt), "responses/compact") {
+		return pluginabi.NewError(
+			pluginabi.ErrorCodeNotImplemented,
+			"responses/compact is not supported by cliproxy-antigravity",
+			http.StatusNotImplemented,
+		)
+	}
+	return nil
+}
+
 func Shutdown() {
 	proc.Active.KillAll()
 	acp.CloseAll()
@@ -172,6 +183,9 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		var req pluginabi.ExecutorRequest
 		if err := json.Unmarshal(request, &req); err != nil {
 			return nil, pluginabi.NewError("invalid_request", "could not decode streaming executor request: "+err.Error(), http.StatusBadRequest)
+		}
+		if err := validateExecutorAlt(req.Alt); err != nil {
+			return nil, err
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
 			return nil, pluginabi.NewError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", http.StatusInternalServerError)
