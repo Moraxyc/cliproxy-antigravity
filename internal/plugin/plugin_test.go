@@ -4,12 +4,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -375,18 +377,46 @@ func TestAccountsManagementRoutes(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"type": "agy", "email": "a@example.com", "home": home})
 	_ = os.WriteFile(filepath.Join(authDir, "antigravity-a@example.com.json"), raw, 0o600)
 	_ = os.WriteFile(filepath.Join(authDir, "codex-b.json"), []byte(`{"type":"codex"}`), 0o600)
-	stubLimits(t, fixtureLimits(t), nil)
+	calls := stubLimits(t, fixtureLimits(t), nil)
 
+	// Default accounts list is lazy and never probes limits.
 	resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/accounts"})
 	var report agy.AccountsReport
 	if err := json.Unmarshal(resp.Body, &report); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d err=%v body=%s", resp.StatusCode, err, resp.Body)
 	}
-	if len(report.Accounts) != 1 || !report.Accounts[0].SignedIn || len(report.Accounts[0].Groups) != 2 {
-		t.Fatalf("report = %#v", report)
+	if len(report.Accounts) != 1 || !report.Accounts[0].SignedIn || len(report.Accounts[0].Groups) != 0 {
+		t.Fatalf("lazy report = %#v", report)
+	}
+	if *calls != 0 {
+		t.Fatalf("lazy listing probed limits %d times", *calls)
 	}
 	if resp.Headers.Get("Cache-Control") != "no-store" {
 		t.Fatal("account details must not be stored by HTTP caches")
+	}
+
+	// Explicit ?limits=1 probes limits and populates the cache.
+	eager := HandleManagement(pluginabi.ManagementRequest{
+		Method: "GET",
+		Path:   "/v0/management/agy/accounts",
+		Query:  map[string][]string{"limits": {"1"}},
+	})
+	var eagerReport agy.AccountsReport
+	if err := json.Unmarshal(eager.Body, &eagerReport); err != nil || eager.StatusCode != http.StatusOK {
+		t.Fatalf("eager status=%d err=%v body=%s", eager.StatusCode, err, eager.Body)
+	}
+	if len(eagerReport.Accounts) != 1 || len(eagerReport.Accounts[0].Groups) != 2 || *calls != 1 {
+		t.Fatalf("eager report = %#v calls=%d", eagerReport, *calls)
+	}
+
+	// Subsequent default listing returns cached limits without probing again.
+	warm := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/accounts"})
+	var warmReport agy.AccountsReport
+	if err := json.Unmarshal(warm.Body, &warmReport); err != nil || warm.StatusCode != http.StatusOK {
+		t.Fatalf("warm status=%d err=%v body=%s", warm.StatusCode, err, warm.Body)
+	}
+	if len(warmReport.Accounts) != 1 || len(warmReport.Accounts[0].Groups) != 2 || *calls != 1 {
+		t.Fatalf("warm report = %#v calls=%d", warmReport, *calls)
 	}
 
 	page := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/cliproxy-antigravity/accounts"})
@@ -400,6 +430,98 @@ func TestAccountsManagementRoutes(t *testing.T) {
 	}
 	if resp := HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/cliproxy-antigravity/agy/accounts"}); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("resource prefix leaked account data: status %d", resp.StatusCode)
+	}
+}
+
+func TestAccountLimitsRoute(t *testing.T) {
+	authDir := t.TempDir()
+	agy.SetAuthDir(authDir)
+	t.Cleanup(func() { agy.SetAuthDir("") })
+	home := t.TempDir()
+	signInAccount(t, home, "one@example.com")
+	raw, _ := json.Marshal(map[string]any{"type": "agy", "email": "one@example.com", "home": home})
+	file := "antigravity-one@example.com.json"
+	_ = os.WriteFile(filepath.Join(authDir, file), raw, 0o600)
+	_ = os.WriteFile(filepath.Join(authDir, "codex-other.json"), []byte(`{"type":"codex"}`), 0o600)
+	calls := stubLimits(t, fixtureLimits(t), nil)
+
+	limitsRoute := func(query map[string][]string) pluginabi.ManagementResponse {
+		return HandleManagement(pluginabi.ManagementRequest{Method: "GET", Path: "/v0/management/agy/limits", Query: query})
+	}
+
+	resp := limitsRoute(map[string][]string{"file": {file}})
+	var report LimitsReport
+	if err := json.Unmarshal(resp.Body, &report); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d err=%v body=%s", resp.StatusCode, err, resp.Body)
+	}
+	if len(report.Groups) != 2 || report.FetchedAt == "" || *calls != 1 {
+		t.Fatalf("report=%#v calls=%d", report, *calls)
+	}
+	if resp.Headers.Get("Cache-Control") != "no-store" {
+		t.Fatal("account limits must not be stored by HTTP caches")
+	}
+
+	// Second call reuses cache.
+	_ = limitsRoute(map[string][]string{"file": {file}})
+	if *calls != 1 {
+		t.Fatalf("cached limits fetched again: calls=%d", *calls)
+	}
+
+	// refresh=1 bypasses cache.
+	_ = limitsRoute(map[string][]string{"file": {file}, "refresh": {"1"}})
+	if *calls != 2 {
+		t.Fatalf("refresh did not refetch: calls=%d", *calls)
+	}
+
+	for _, bad := range []string{"../secret.json", "sub/a.json", "note.txt", "missing.json", "codex-other.json"} {
+		if resp := limitsRoute(map[string][]string{"file": {bad}}); resp.StatusCode < 400 {
+			t.Fatalf("file %q accepted: status=%d body=%s", bad, resp.StatusCode, resp.Body)
+		}
+	}
+}
+
+func TestAccountsListLimitsBoundedConcurrency(t *testing.T) {
+	authDir := t.TempDir()
+	agy.SetAuthDir(authDir)
+	t.Cleanup(func() { agy.SetAuthDir("") })
+	for i := range 8 {
+		home := t.TempDir()
+		email := fmt.Sprintf("u%d@example.com", i)
+		signInAccount(t, home, email)
+		raw, _ := json.Marshal(map[string]any{"type": "agy", "email": email, "home": home})
+		_ = os.WriteFile(filepath.Join(authDir, fmt.Sprintf("antigravity-u%d.json", i)), raw, 0o600)
+	}
+
+	var inFlight, maxInFlight atomic.Int32
+	prev := agy.FetchLimitsFunc
+	agy.FetchLimitsFunc = func(cfg config.Config) (agy.Limits, error) {
+		cur := inFlight.Add(1)
+		for {
+			prevMax := maxInFlight.Load()
+			if cur <= prevMax || maxInFlight.CompareAndSwap(prevMax, cur) {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+		inFlight.Add(-1)
+		return fixtureLimits(t), nil
+	}
+	agy.InvalidateLimits()
+	t.Cleanup(func() {
+		agy.FetchLimitsFunc = prev
+		agy.InvalidateLimits()
+	})
+
+	resp := HandleManagement(pluginabi.ManagementRequest{
+		Method: "GET",
+		Path:   "/v0/management/agy/accounts",
+		Query:  map[string][]string{"limits": {"1"}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, resp.Body)
+	}
+	if got := maxInFlight.Load(); got > 4 {
+		t.Fatalf("max concurrent limits probes = %d, want <= 4", got)
 	}
 }
 

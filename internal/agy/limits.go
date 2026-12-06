@@ -281,6 +281,18 @@ func InvalidateLimits() {
 	limitsState.Unlock()
 }
 
+// PeekLimits returns already-cached limits without starting a refresh so account
+// listing never spawns an agy process per account.
+func PeekLimits(cfg config.Config) (*Limits, time.Time) {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	if c.binaryPath != cfg.BinaryPath {
+		return nil, time.Time{}
+	}
+	return c.limits, c.fetchedAt
+}
+
 // MarkLimitsStale forces the next lookup to refresh, e.g. after agy reports a quota error.
 func MarkLimitsStale() {
 	limitsState.Lock()

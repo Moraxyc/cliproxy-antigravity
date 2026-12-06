@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,8 @@ const (
 	AccountsManagementPath    = "/agy/accounts"
 	AccountsResetCooldownPath = "/agy/accounts/reset-cooldown"
 	AccountsResourcePath      = "/accounts"
+
+	maxConcurrentLimitsProbes = 4
 )
 
 type AccountReport struct {
@@ -67,11 +70,11 @@ type AccountsReport struct {
 	Accounts    []AccountReport `json:"accounts"`
 }
 
-func ListAccounts(cfg config.Config, authDir string, refresh bool) AccountsReport {
-	return ListAccountsContext(context.Background(), cfg, authDir, refresh)
+func ListAccounts(cfg config.Config, authDir string, probeLimits, refresh bool) AccountsReport {
+	return ListAccountsContext(context.Background(), cfg, authDir, probeLimits, refresh)
 }
 
-func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string, refresh bool) AccountsReport {
+func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string, probeLimits, refresh bool) AccountsReport {
 	report := AccountsReport{Tracking: cfg.LimitsTracking, Accounts: []AccountReport{}}
 	report.AccountsDir, _ = AccountsDirFor(cfg)
 	records, _, _ := listAgyAuthRecords(authDir)
@@ -128,6 +131,23 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 	if !cfg.LimitsTracking {
 		return report
 	}
+	if !probeLimits && !refresh {
+		for i := range report.Accounts {
+			acc := &report.Accounts[i]
+			if acc.Error != "" || !acc.SignedIn || acc.Disabled {
+				continue
+			}
+			accCfg, _ := config.WithAccount(cfg, map[string]any{"home": acc.Home})
+			if limits, fetchedAt := PeekLimits(accCfg); limits != nil {
+				acc.Groups = limits.Groups
+				if !fetchedAt.IsZero() {
+					acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+				}
+			}
+		}
+		return report
+	}
+	sem := make(chan struct{}, maxConcurrentLimitsProbes)
 	var wg sync.WaitGroup
 	for i := range report.Accounts {
 		acc := &report.Accounts[i]
@@ -137,6 +157,13 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				acc.Error = ctx.Err().Error()
+				return
+			}
 			accCfg, _ := config.WithAccount(cfg, map[string]any{"home": acc.Home})
 			if refresh {
 				MarkAccountLimitsStale(accCfg)
@@ -155,6 +182,46 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 	}
 	wg.Wait()
 	return report
+}
+
+// AccountLimitsContext fetches usage limits for a single agy auth file on demand.
+func AccountLimitsContext(ctx context.Context, cfg config.Config, authDir, file string, refresh bool) (*Limits, time.Time, int, error) {
+	trimmed := strings.TrimSpace(file)
+	name := filepath.Base(trimmed)
+	if trimmed == "" || name != trimmed || strings.ContainsAny(trimmed, "/\\") || !strings.HasSuffix(strings.ToLower(name), ".json") {
+		return nil, time.Time{}, http.StatusBadRequest, errors.New("invalid account file")
+	}
+	records, _, _ := listAgyAuthRecords(authDir)
+	var matched *agyAuthRecord
+	for i := range records {
+		rec := &records[i]
+		if rec.Name == name {
+			matched = rec
+			break
+		}
+		if matched == nil && strings.EqualFold(rec.Name, name) {
+			matched = rec
+		}
+	}
+	if matched == nil {
+		return nil, time.Time{}, http.StatusNotFound, errors.New("Antigravity account not found")
+	}
+	accCfg, err := config.WithAccount(cfg, map[string]any{"home": matched.Home})
+	if err != nil {
+		return nil, time.Time{}, http.StatusBadRequest, err
+	}
+	if !cfg.LimitsTracking {
+		return nil, time.Time{}, http.StatusOK, nil
+	}
+	if refresh {
+		MarkAccountLimitsStale(accCfg)
+	}
+	limits, fetchedAt, err := CurrentLimitsContext(ctx, accCfg)
+	status := http.StatusOK
+	if err != nil && limits == nil {
+		status = http.StatusBadGateway
+	}
+	return limits, fetchedAt, status, err
 }
 
 // ResetAccountCooldown clears the plugin's local runtime exhaustion cache for one

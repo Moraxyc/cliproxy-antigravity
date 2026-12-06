@@ -56,17 +56,15 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 	if method != "" && method != http.MethodGet {
 		return jsonManagementResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
-	refresh := false
-	if v := firstQueryValue(req.Query, "refresh"); v != "" && v != "0" && !strings.EqualFold(v, "false") {
-		refresh = true
-	}
+	refresh := queryBool(req.Query, "refresh")
 
 	switch path {
 	case LimitsManagementPath:
 	case agy.AccountsManagementPath:
+		probeLimits := queryBool(req.Query, "limits") || refresh
 		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 		defer stopWatch()
-		resp := jsonManagementResponse(http.StatusOK, agy.ListAccountsContext(watchCtx, config.Current(), agy.CurrentAuthDir(), refresh))
+		resp := jsonManagementResponse(http.StatusOK, agy.ListAccountsContext(watchCtx, config.Current(), agy.CurrentAuthDir(), probeLimits, refresh))
 		resp.Headers.Set("Cache-Control", "no-store")
 		return resp
 	default:
@@ -74,15 +72,40 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 	}
 
 	cfg := config.Current()
+	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
+	defer stopWatch()
+	if file := firstQueryValue(req.Query, "file"); file != "" {
+		limits, fetchedAt, status, err := agy.AccountLimitsContext(watchCtx, cfg, agy.CurrentAuthDir(), file, refresh)
+		if status == http.StatusBadRequest || status == http.StatusNotFound {
+			resp := jsonManagementResponse(status, map[string]string{"error": err.Error()})
+			resp.Headers.Set("Cache-Control", "no-store")
+			return resp
+		}
+		report := LimitsReport{Provider: config.ProviderID, Tracking: cfg.LimitsTracking, Groups: []agy.LimitGroup{}}
+		if limits != nil {
+			report.Description = limits.Description
+			report.Groups = limits.Groups
+		}
+		if !fetchedAt.IsZero() {
+			report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+		}
+		if err != nil {
+			report.Error = err.Error()
+		}
+		resp := jsonManagementResponse(status, report)
+		resp.Headers.Set("Cache-Control", "no-store")
+		return resp
+	}
+
 	report := LimitsReport{Provider: config.ProviderID, Tracking: cfg.LimitsTracking, Groups: []agy.LimitGroup{}}
 	if !cfg.LimitsTracking {
-		return jsonManagementResponse(http.StatusOK, report)
+		resp := jsonManagementResponse(http.StatusOK, report)
+		resp.Headers.Set("Cache-Control", "no-store")
+		return resp
 	}
 	if refresh {
 		agy.MarkAccountLimitsStale(cfg)
 	}
-	watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
-	defer stopWatch()
 	limits, fetchedAt, err := agy.CurrentLimitsContext(watchCtx, cfg)
 	if limits != nil {
 		report.Description = limits.Description
@@ -98,7 +121,14 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 			status = http.StatusBadGateway
 		}
 	}
-	return jsonManagementResponse(status, report)
+	resp := jsonManagementResponse(status, report)
+	resp.Headers.Set("Cache-Control", "no-store")
+	return resp
+}
+
+func queryBool(query map[string][]string, key string) bool {
+	v := firstQueryValue(query, key)
+	return v != "" && v != "0" && !strings.EqualFold(v, "false")
 }
 
 func firstQueryValue(query map[string][]string, key string) string {
