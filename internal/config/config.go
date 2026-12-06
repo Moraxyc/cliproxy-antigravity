@@ -64,6 +64,7 @@ type Config struct {
 	ACPSessionIdleTTL         time.Duration
 	ACPOneShotSessionTTL      time.Duration
 	ACPSessionCacheSize       int
+	ACPMaxWorkers             int
 	DisableSystemPromptAppend bool
 	ToolCallFormat            string
 	SensitiveWords            []string

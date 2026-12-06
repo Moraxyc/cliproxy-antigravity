@@ -197,9 +197,11 @@ func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 
 func TestACPQuiesceAndShutdown(t *testing.T) {
 	cfg, pidLog, _, _ := setupFakeACP(t)
-	if _, err := acp.Acquire(cfg); err != nil {
+	_, release, err := acp.AcquireLease(cfg)
+	if err != nil {
 		t.Fatal(err)
 	}
+	release()
 	if _, err := os.Stat(pidLog); err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +210,54 @@ func TestACPQuiesceAndShutdown(t *testing.T) {
 	}
 	if err := acp.BeginWork(); err == nil {
 		t.Fatal("expected ACP work to be rejected after quiesce/shutdown")
+	}
+}
+
+func TestACPMaxWorkersConfigReloadTrimsIdle(t *testing.T) {
+	base, pidLog, _, _ := setupFakeACP(t)
+	cfgA := base
+	cfgA.AccountHome = t.TempDir()
+	cfgB := base
+	cfgB.AccountHome = t.TempDir()
+
+	_, relA, err := acp.AcquireLease(cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relA()
+	time.Sleep(15 * time.Millisecond)
+	_, relB, err := acp.AcquireLease(cfgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relB()
+
+	// Lowering acp_max_workers to 1 trims the older idle resident (cfgA) without restarting cfgB.
+	lowered := base
+	lowered.ACPMaxWorkers = 1
+	SetConfig(lowered)
+
+	// Acquiring cfgB must reuse its existing resident (no new process PID).
+	pidsBefore, _ := os.ReadFile(pidLog)
+	_, relB2, err := acp.AcquireLease(cfgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relB2()
+	pidsAfterB, _ := os.ReadFile(pidLog)
+	if string(pidsBefore) != string(pidsAfterB) {
+		t.Fatalf("expected cfgB resident to be reused after lowering cap; pids before=%q after=%q", pidsBefore, pidsAfterB)
+	}
+
+	// Acquiring cfgA must start a new resident because cfgA was evicted.
+	_, relA2, err := acp.AcquireLease(cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relA2()
+	pidsAfterA, _ := os.ReadFile(pidLog)
+	if string(pidsAfterA) == string(pidsAfterB) {
+		t.Fatalf("expected evicted cfgA resident to restart on re-acquire; pids=%q", pidsAfterA)
 	}
 }
 

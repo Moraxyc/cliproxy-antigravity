@@ -85,6 +85,7 @@ func runACPStream(
 	if err != nil {
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, err)
 		ClearAffinityOnFatalError(cfg, handled)
+		RetireAccountOnError(cfg, handled)
 		if out.HasSent() {
 			pe := pluginabi.AsError(handled)
 			if pe.Code == "agy_execution_error" || pe.Code == "agy_cancelled" || pe.Code == pluginabi.ErrorCodeTransientTransport {
@@ -107,6 +108,7 @@ func runACPStream(
 		closeConvSession(conv)
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, acpErr)
 		ClearAffinityOnFatalError(cfg, handled)
+		RetireAccountOnError(cfg, handled)
 		out.CloseError(handled)
 		return
 	}

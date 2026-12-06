@@ -105,6 +105,7 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 func handleExecutionError(cfg config.Config, nativeModel string, err error) error {
 	handled := agy.HandleExecutionError(cfg, nativeModel, err)
 	acp.ClearAffinityOnFatalError(cfg, handled)
+	acp.RetireAccountOnError(cfg, handled)
 	return handled
 }
 

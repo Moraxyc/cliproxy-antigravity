@@ -81,14 +81,16 @@ func DiscoverModelsContext(parentCtx context.Context, cfg config.Config) ([]plug
 	}
 	defer EndWork()
 
-	c := livePooled(cfg)
+	c, release := livePooledLease(cfg)
 	switch {
 	case c != nil:
+		defer release()
 	case cfg.AccountHome != "" || processHomeServesRequests():
 		var err error
-		if c, err = Acquire(cfg); err != nil {
+		if c, release, err = AcquireLease(cfg); err != nil {
 			return nil, nil, err
 		}
+		defer release()
 	default:
 		temp, err := startACP(cfg, "discovery", true)
 		if err != nil {
@@ -99,9 +101,9 @@ func DiscoverModelsContext(parentCtx context.Context, cfg config.Config) ([]plug
 			temp.shutdown(errors.New("discovery finished"))
 		}()
 		c = temp
+		c.busy.Add(1)
+		defer c.busy.Add(-1)
 	}
-	c.busy.Add(1)
-	defer c.busy.Add(-1)
 	ctx, cancel := context.WithTimeout(parentCtx, acpDiscoverTimeout)
 	defer cancel()
 	cwd := ResolveSessionWorkdir(cfg.Workdir)

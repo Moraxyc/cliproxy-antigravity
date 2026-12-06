@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -112,52 +114,227 @@ func ResolveSessionWorkdir(workdir string) string {
 	return string(filepath.Separator)
 }
 
-// Acquire returns the live resident client for cfg's account, starting one when needed.
-func Acquire(cfg config.Config) (*acpClient, error) {
-	key := acpPoolKey(cfg)
-	acpPool.Lock()
-	if acpPool.retired {
-		acpPool.Unlock()
-		return nil, pluginabi.NewRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
+func releaseFunc(c *acpClient) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.lastUsed.Store(time.Now().UnixNano())
+			if c.busy.Add(-1) == 0 && c.pooled {
+				if maxWorkers := config.Current().ACPMaxWorkers; maxWorkers > 0 {
+					TrimIdleWorkers(maxWorkers)
+				}
+			}
+		})
 	}
-	if c := acpPool.clients[key]; c != nil && c.alive() {
-		acpPool.Unlock()
-		return c, nil
-	}
-	if pending := acpPool.starting[key]; pending != nil {
-		acpPool.Unlock()
-		<-pending.done
-		return pending.client, pending.err
-	}
-	gen := acpPool.generation
-	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
-	acpPool.starting[key] = pending
-	acpPool.Unlock()
+}
 
-	client, err := startACP(cfg, key, false)
-
-	acpPool.Lock()
-	delete(acpPool.temps, client)
-	stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
-	if acpPool.starting[key] == pending {
-		delete(acpPool.starting, key)
+func closeEvictedClients(evicted []*acpClient, reason string) {
+	for _, c := range evicted {
+		c := c
+		pluginabi.SafeGo("evictACP", func() {
+			c.shutdown(errors.New(reason))
+		})
 	}
-	if err == nil && !stillValid {
-		err = pluginabi.NewRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
-		if client != nil {
-			go client.shutdown(err)
-			client = nil
+}
+
+// evictIdleLocked removes dead residents and excess idle (busy == 0) residents
+// beyond max, oldest first. Must be called with acpPool locked.
+func evictIdleLocked(keep string, max int) []*acpClient {
+	if max <= 0 {
+		return nil
+	}
+	var evicted []*acpClient
+	for key, c := range acpPool.clients {
+		if !c.alive() {
+			delete(acpPool.clients, key)
+			evicted = append(evicted, c)
 		}
 	}
-	if err == nil && stillValid {
-		client.pooled = true
-		client.generation = gen
-		acpPool.clients[key] = client
+	overflow := len(acpPool.clients) - max
+	if overflow <= 0 {
+		return evicted
 	}
-	pending.client, pending.err = client, err
+	candidates := make([]*acpClient, 0, len(acpPool.clients))
+	for key, c := range acpPool.clients {
+		if key == keep || c.busy.Load() > 0 || !c.alive() {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].lastUsed.Load() < candidates[j].lastUsed.Load()
+	})
+	if overflow > len(candidates) {
+		overflow = len(candidates)
+	}
+	for _, c := range candidates[:overflow] {
+		delete(acpPool.clients, c.key)
+		evicted = append(evicted, c)
+	}
+	return evicted
+}
+
+// TrimIdleWorkers evicts least-recently-used idle workers when the pool exceeds max.
+func TrimIdleWorkers(max int) {
+	if max <= 0 {
+		return
+	}
+	acpPool.Lock()
+	var evicted []*acpClient
+	if len(acpPool.clients) > max {
+		evicted = evictIdleLocked("", max)
+	}
 	acpPool.Unlock()
-	close(pending.done)
-	return pending.client, pending.err
+	closeEvictedClients(evicted, "agy acp worker evicted by acp_max_workers")
+}
+
+// reserveClient increments c.busy under acpPool.Lock so LRU eviction or retirement
+// cannot select c between reservation and execution.
+func reserveClient(c *acpClient) (func(), bool) {
+	if c == nil {
+		return nil, false
+	}
+	acpPool.Lock()
+	if acpPool.retired || !c.alive() {
+		acpPool.Unlock()
+		return nil, false
+	}
+	if c.pooled && acpPool.clients[c.key] != c {
+		acpPool.Unlock()
+		return nil, false
+	}
+	c.busy.Add(1)
+	c.lastUsed.Store(time.Now().UnixNano())
+	acpPool.Unlock()
+	return releaseFunc(c), true
+}
+
+// AcquireLease returns the live resident client for cfg's account with busy
+// reserved under acpPool.Lock, starting one when needed.
+func AcquireLease(cfg config.Config) (*acpClient, func(), error) {
+	key := acpPoolKey(cfg)
+	// Read the cap before locking acpPool so lock order stays configState -> acpPool.
+	maxWorkers := config.Current().ACPMaxWorkers
+	for {
+		acpPool.Lock()
+		if acpPool.retired {
+			acpPool.Unlock()
+			return nil, nil, pluginabi.NewRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
+		}
+		if c := acpPool.clients[key]; c != nil && c.alive() {
+			c.busy.Add(1)
+			c.lastUsed.Store(time.Now().UnixNano())
+			acpPool.Unlock()
+			return c, releaseFunc(c), nil
+		}
+		if pending := acpPool.starting[key]; pending != nil {
+			acpPool.Unlock()
+			<-pending.done
+			if pending.err != nil {
+				return nil, nil, pending.err
+			}
+			// Re-check and reserve under acpPool.Lock so eviction cannot race with a waiter.
+			continue
+		}
+		gen := acpPool.generation
+		pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
+		acpPool.starting[key] = pending
+		acpPool.Unlock()
+
+		client, err := startACP(cfg, key, false)
+
+		var evicted []*acpClient
+		acpPool.Lock()
+		delete(acpPool.temps, client)
+		stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
+		if acpPool.starting[key] == pending {
+			delete(acpPool.starting, key)
+		}
+		if err == nil && !stillValid {
+			err = pluginabi.NewRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
+			if client != nil {
+				go client.shutdown(err)
+				client = nil
+			}
+		}
+		if err == nil && stillValid {
+			client.pooled = true
+			client.generation = gen
+			client.busy.Add(1)
+			client.lastUsed.Store(time.Now().UnixNano())
+			acpPool.clients[key] = client
+			evicted = evictIdleLocked(key, maxWorkers)
+		}
+		pending.client, pending.err = client, err
+		acpPool.Unlock()
+		closeEvictedClients(evicted, "agy acp worker evicted by acp_max_workers")
+		close(pending.done)
+		if err != nil {
+			return nil, nil, err
+		}
+		return client, releaseFunc(client), nil
+	}
+}
+
+func sameAccountHome(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sa, sb := config.SessionHome(a), config.SessionHome(b)
+	return sa != "" && sa == sb
+}
+
+// RetireAccount closes the resident(s) of one account once in-flight turns finish.
+func RetireAccount(home, reason string) {
+	if reason == "" {
+		reason = "agy acp account retired"
+	}
+	var retired []*acpClient
+	acpPool.Lock()
+	for key, pending := range acpPool.starting {
+		if sameAccountHome(pending.home, home) {
+			delete(acpPool.starting, key)
+		}
+	}
+	for key, c := range acpPool.clients {
+		if sameAccountHome(c.home, home) {
+			delete(acpPool.clients, key)
+			retired = append(retired, c)
+		}
+	}
+	acpPool.Unlock()
+	for _, c := range retired {
+		c := c
+		pluginabi.SafeGo("retireACPAccount", func() {
+			for c.busy.Load() > 0 {
+				time.Sleep(50 * time.Millisecond)
+			}
+			c.shutdown(errors.New(reason))
+		})
+	}
+}
+
+// RetireAccountOnError retires the account's resident ACP worker once in-flight
+// turns finish when err reflects a terminal credential error or sustained quota
+// cooldown, reclaiming resident memory while the account is cooling.
+func RetireAccountOnError(cfg config.Config, err error) {
+	if err == nil {
+		return
+	}
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) {
+		return
+	}
+	switch {
+	case pe.Code == "tos_violation",
+		pe.Code == agy.ErrorCodeVerificationRequired,
+		pe.Code == "agy_authentication_error":
+		RetireAccount(cfg.AccountHome, "agy acp account unavailable: "+pe.Code)
+	case pe.HTTPStatus == http.StatusTooManyRequests &&
+		pe.Code != pluginabi.ErrorCodeTransientRateLimit &&
+		(pe.CredentialScoped || pe.RetryAfterSeconds >= 60):
+		RetireAccount(cfg.AccountHome, "agy acp account cooling down")
+	}
 }
 
 // RetireExcept closes the residents of homes outside keep once their turns finish.
@@ -198,6 +375,21 @@ func livePooled(cfg config.Config) *acpClient {
 		return c
 	}
 	return nil
+}
+
+// livePooledLease returns the running resident for cfg's account with busy reserved.
+func livePooledLease(cfg config.Config) (*acpClient, func()) {
+	acpPool.Lock()
+	defer acpPool.Unlock()
+	if acpPool.retired {
+		return nil, nil
+	}
+	if c := acpPool.clients[acpPoolKey(cfg)]; c != nil && c.alive() {
+		c.busy.Add(1)
+		c.lastUsed.Store(time.Now().UnixNano())
+		return c, releaseFunc(c)
+	}
+	return nil, nil
 }
 
 // PoolGeneration returns the current resident pool generation.

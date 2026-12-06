@@ -387,3 +387,25 @@ func TestParseACPSessionSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestParseACPMaxWorkers(t *testing.T) {
+	if def := Default(); def.ACPMaxWorkers != 0 {
+		t.Fatalf("default ACPMaxWorkers = %d, want 0", def.ACPMaxWorkers)
+	}
+	cfg, err := Parse([]byte("acp_max_workers: 5\n"))
+	if err != nil || cfg.ACPMaxWorkers != 5 {
+		t.Fatalf("Parse(5) = (%d, %v), want (5, nil)", cfg.ACPMaxWorkers, err)
+	}
+	zero, err := Parse([]byte("acp_max_workers: 0\n"))
+	if err != nil || zero.ACPMaxWorkers != 0 {
+		t.Fatalf("Parse(0) = (%d, %v), want (0, nil)", zero.ACPMaxWorkers, err)
+	}
+	if ACPSettingsChanged(zero, cfg) {
+		t.Fatal("changing acp_max_workers must not trigger full resident pool restart")
+	}
+	for _, bad := range []string{"acp_max_workers: -1", "acp_max_workers: many"} {
+		if _, err := Parse([]byte(bad + "\n")); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}

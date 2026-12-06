@@ -258,18 +258,20 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 	if reuse != nil {
 		blocks = plan.follow
 		c, sessionID = reuse.client, reuse.sessionID
-		c.busy.Add(1)
-		defer c.busy.Add(-1)
-		if !c.alive() {
+		release, ok := reserveClient(c)
+		if !ok {
 			return agytypes.Result{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
+		defer release()
 	} else {
-		var err error
-		if c, err = Acquire(cfg); err != nil {
+		var (
+			release func()
+			err     error
+		)
+		if c, release, err = AcquireLease(cfg); err != nil {
 			return agytypes.Result{}, nil, err, false
 		}
-		c.busy.Add(1)
-		defer c.busy.Add(-1)
+		defer release()
 		if blocks, err = plan.ensureFull(); err != nil {
 			return agytypes.Result{}, nil, err, false
 		}

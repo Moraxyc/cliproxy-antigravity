@@ -340,6 +340,12 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: invalid acp_session_cache_size %q: must be an integer from 16 to 10000", lineNo, value)
 			}
 			cfg.ACPSessionCacheSize = parsed
+		case "acp_max_workers":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return Config{}, fmt.Errorf("line %d: invalid acp_max_workers %q: must be 0 (unlimited) or a positive integer", lineNo, value)
+			}
+			cfg.ACPMaxWorkers = parsed
 		case "accounts_dir":
 			cleaned, err := ValidateWorkdir(value)
 			if err != nil {

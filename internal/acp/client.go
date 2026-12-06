@@ -126,13 +126,14 @@ func (m acpModelSet) has(id string) bool {
 }
 
 type acpClient struct {
-	key     string
-	home    string
-	busy    atomic.Int64
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	writeCh chan acpWriteReq
-	next    atomic.Int64
+	key      string
+	home     string
+	busy     atomic.Int64
+	lastUsed atomic.Int64 // unix nanos of last reserve/release, for LRU worker eviction
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	writeCh  chan acpWriteReq
+	next     atomic.Int64
 
 	mu       sync.Mutex
 	pending  map[int64]chan acpReply
