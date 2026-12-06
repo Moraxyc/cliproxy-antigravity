@@ -482,6 +482,18 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	if capErr.Code != "agy_service_unavailable" || capErr.HTTPStatus != http.StatusServiceUnavailable || !capErr.Retryable {
 		t.Fatalf("unexpected capacity warning classification: %#v", capErr)
 	}
+	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	licErr := pluginabi.AsError(ClassifyWarningReply(licenseBanner))
+	if licErr.Code != "agy_license_unavailable" || licErr.HTTPStatus != http.StatusServiceUnavailable || !licErr.Retryable || licErr.RetryAfterSeconds != 30 {
+		t.Fatalf("unexpected license warning classification: %#v", licErr)
+	}
+	midTurnLic := pluginabi.AsError(ClassifyWarningReply("Partial output.\n\n" + licenseBanner + "\n"))
+	if midTurnLic.Code != "agy_license_unavailable" || midTurnLic.HTTPStatus != http.StatusServiceUnavailable || !midTurnLic.Retryable || midTurnLic.RetryAfterSeconds != 30 {
+		t.Fatalf("unexpected mid-turn license warning classification: %#v", midTurnLic)
+	}
+	if err := ClassifyWarningReply("⚠ Reminder: check the MIT license header before publishing."); err != nil {
+		t.Fatalf("ordinary license prose misclassified: %v", err)
+	}
 	verErr := pluginabi.AsError(ClassifyWarningReply("⚠ Verification Required"))
 	if verErr.Code != agy.ErrorCodeVerificationRequired || verErr.HTTPStatus != http.StatusForbidden || !verErr.Retryable || !verErr.CredentialScoped {
 		t.Fatalf("unexpected verification warning classification: %#v", verErr)
@@ -507,6 +519,14 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	turnErr := pluginabi.AsError(ClassifyWarningReplyForTurn(warnCfg, &Conv{sessionID: "sess-warn"}, "⚠ Verification Required"))
 	if turnErr.Code != agy.ErrorCodeVerificationRequired || !strings.Contains(turnErr.Message, logURL) {
 		t.Fatalf("ClassifyWarningReplyForTurn = %#v, want URL %q", turnErr, logURL)
+	}
+
+	gNBSP := &StreamGuard{}
+	if got := gNBSP.Feed("\u00a0" + licenseBanner); got != "" {
+		t.Fatalf("expected leading NBSP + ⚠ license banner to hold, got %q", got)
+	}
+	if nbspErr := pluginabi.AsError(ClassifyWarningReply(gNBSP.Flush())); nbspErr.Code != "agy_license_unavailable" || nbspErr.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("NBSP license banner classification = %#v", nbspErr)
 	}
 
 	g1 := &StreamGuard{}

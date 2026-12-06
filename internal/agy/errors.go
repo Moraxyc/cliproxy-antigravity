@@ -156,6 +156,16 @@ func IsTOSViolationMessage(msg string) bool {
 		(strings.Contains(norm, "disabled") || strings.Contains(norm, "submit an appeal"))
 }
 
+// IsLicenseUnavailableMessage reports whether an agy error or warning banner
+// indicates an invalid/missing product license entitlement check. Because agy
+// can emit this intermittently on healthy credentials, it is classified as a
+// retryable 503 with a short cooldown rather than disabling the account.
+func IsLicenseUnavailableMessage(msg string) bool {
+	norm := strings.Join(strings.Fields(strings.ToLower(msg)), " ")
+	return strings.Contains(norm, "valid license of this product") ||
+		(strings.Contains(norm, "valid license") && strings.Contains(norm, "request a license"))
+}
+
 // IsPermissionDeniedMessage reports whether an agy error indicates HTTP 403 /
 // PERMISSION_DENIED or a Terms-of-Service suspension.
 func IsPermissionDeniedMessage(msg string) bool {
@@ -274,6 +284,12 @@ func ClassifyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
+		case IsLicenseUnavailableMessage(msg) || IsLicenseUnavailableMessage(structured.ShortError):
+			detail := msg
+			if !IsLicenseUnavailableMessage(detail) {
+				detail = structured.ShortError
+			}
+			return classifyLicenseUnavailable(detail)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable, retryAfter)
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
@@ -294,6 +310,8 @@ func ClassifyError(err error, stderr string) error {
 		return classify403(msg, false, false)
 	case IsVerificationRequiredMessage(msg):
 		return classify403(msg, false, true)
+	case IsLicenseUnavailableMessage(msg):
+		return classifyLicenseUnavailable(msg)
 	case IsServerCapacityMessage(msg):
 		return classify503(msg, retryAfter)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
@@ -330,6 +348,18 @@ func classify403(msg string, structuredTOS, structuredValidation bool) *pluginab
 		Code:       "agy_permission_denied",
 		Message:    agytypes.NonEmpty(msg, "Antigravity denied the request"),
 		HTTPStatus: http.StatusForbidden,
+	}
+}
+
+const licenseUnavailableCooldownSeconds = 30
+
+func classifyLicenseUnavailable(msg string) *pluginabi.Error {
+	return &pluginabi.Error{
+		Code:              "agy_license_unavailable",
+		Message:           agytypes.NonEmpty(msg, "Antigravity account does not have a valid license"),
+		HTTPStatus:        http.StatusServiceUnavailable,
+		Retryable:         true,
+		RetryAfterSeconds: licenseUnavailableCooldownSeconds,
 	}
 }
 

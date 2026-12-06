@@ -205,3 +205,27 @@ func TestClassifyErrorVerificationRequiredAndLogEnrichment(t *testing.T) {
 		t.Fatalf("expected session-scoped log lookup to skip old-plt, got %q", enriched.Message)
 	}
 }
+
+func TestClassifyErrorLicenseUnavailable(t *testing.T) {
+	banner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	pe := pluginabi.AsError(ClassifyError(errors.New(banner), ""))
+	if pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 30 {
+		t.Fatalf("plain license banner = %#v, want agy_license_unavailable/503 retryable=true after=30", pe)
+	}
+
+	multiline := "⚠ You do not have a valid license\n of this product. Please contact your administrator to request a license."
+	peMulti := pluginabi.AsError(ClassifyError(errors.New(multiline), ""))
+	if peMulti.Code != "agy_license_unavailable" || peMulti.HTTPStatus != http.StatusServiceUnavailable || !peMulti.Retryable || peMulti.RetryAfterSeconds != 30 {
+		t.Fatalf("multiline license banner = %#v", peMulti)
+	}
+
+	structuredStderr := "AGY_ERROR: " + `{"short_error":"You do not have a valid license of this product.","status":"PERMISSION_DENIED","error_code":403,"retryable":false}`
+	peStruct := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), structuredStderr))
+	if peStruct.Code != "agy_license_unavailable" || peStruct.HTTPStatus != http.StatusServiceUnavailable || !peStruct.Retryable || peStruct.RetryAfterSeconds != 30 {
+		t.Fatalf("structured license error = %#v", peStruct)
+	}
+
+	if IsLicenseUnavailableMessage("This repository uses the MIT license.") {
+		t.Fatal("ordinary prose mentioning license must not match IsLicenseUnavailableMessage")
+	}
+}

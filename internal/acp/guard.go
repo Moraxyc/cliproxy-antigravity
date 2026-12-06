@@ -83,6 +83,7 @@ func classifyACPBanner(banner string, strict bool) error {
 	}
 	if agy.IsTOSViolationMessage(banner) ||
 		agy.IsVerificationRequiredMessage(banner) ||
+		agy.IsLicenseUnavailableMessage(banner) ||
 		agy.IsServerCapacityMessage(banner) ||
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "individual quota reached") ||
