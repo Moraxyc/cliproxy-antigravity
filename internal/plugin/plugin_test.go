@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -948,6 +949,77 @@ func TestExecutorRejectsResponsesCompactAlt(t *testing.T) {
 		pe := pluginabi.AsError(err)
 		if pe.Code != pluginabi.ErrorCodeNotImplemented || pe.HTTPStatus != http.StatusNotImplemented {
 			t.Fatalf("stream error = %#v, want not_implemented/501", pe)
+		}
+	}
+}
+
+func TestAuthRefreshValidatesLocalSignInAndEvictsCatalog(t *testing.T) {
+	useTempModelCache(t)
+	agy.InvalidateModels()
+	t.Cleanup(agy.InvalidateModels)
+
+	root := t.TempDir()
+	signedInHome := filepath.Join(root, "signed-in")
+	if err := os.MkdirAll(agy.StateDir(signedInHome), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agy.StateDir(signedInHome), "antigravity-oauth-token"), []byte(`{"access_token":"ok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signedOutHome := filepath.Join(root, "signed-out")
+	if err := os.MkdirAll(signedOutHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed catalog for signedOutHome to verify failed refresh evicts it.
+	cfgOut := config.Default()
+	cfgOut.AccountHome = signedOutHome
+	_, _, _ = agy.LoadCatalogWithDiscovererContext(t.Context(), cfgOut, func(_ context.Context, _ config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
+		return []pluginabi.ModelInfo{{ID: "agy/test-model", Name: "agy/test-model"}}, map[string]string{"agy/test-model": "test-model"}, nil
+	})
+
+	okReq, _ := json.Marshal(pluginabi.AuthRefreshRequest{
+		Metadata: map[string]any{"type": config.ProviderID, "home": signedInHome, "email": "ok@example.com"},
+	})
+	raw, err := HandleMethod(pluginabi.MethodAuthRefresh, okReq)
+	if err != nil {
+		t.Fatalf("MethodAuthRefresh(signed-in) err = %v", err)
+	}
+	var env struct {
+		OK     bool                          `json:"ok"`
+		Result pluginabi.AuthRefreshResponse `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK || env.Result.Auth.Provider != config.ProviderID {
+		t.Fatalf("MethodAuthRefresh(signed-in) = %s, err=%v", string(raw), err)
+	}
+
+	failReq, _ := json.Marshal(pluginabi.AuthRefreshRequest{
+		Metadata: map[string]any{"type": config.ProviderID, "home": signedOutHome},
+	})
+	if _, err := HandleMethod(pluginabi.MethodAuthRefresh, failReq); err == nil {
+		t.Fatal("expected signed-out account refresh to fail")
+	} else {
+		pe := pluginabi.AsError(err)
+		if pe.Code != "agy_authentication_error" || pe.HTTPStatus != http.StatusUnauthorized {
+			t.Fatalf("signed-out refresh error = %#v, want agy_authentication_error/401", pe)
+		}
+	}
+	if homes := agy.CatalogHomesForTest(); len(homes) != 0 {
+		t.Fatalf("expected signed-out home catalog to be evicted, remaining = %v", homes)
+	}
+
+	// Empty home checks process HOME.
+	t.Setenv("HOME", signedOutHome)
+	t.Setenv("USERPROFILE", signedOutHome)
+	procFailReq, _ := json.Marshal(pluginabi.AuthRefreshRequest{
+		Metadata: map[string]any{"type": config.ProviderID},
+	})
+	if _, err := HandleMethod(pluginabi.MethodAuthRefresh, procFailReq); err == nil {
+		t.Fatal("expected signed-out process HOME refresh to fail")
+	} else {
+		pe := pluginabi.AsError(err)
+		if pe.Code != "agy_authentication_error" || pe.HTTPStatus != http.StatusUnauthorized {
+			t.Fatalf("process HOME refresh error = %#v, want agy_authentication_error/401", pe)
 		}
 	}
 }

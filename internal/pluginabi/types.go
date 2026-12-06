@@ -732,6 +732,7 @@ type AuthLoginPollResponse struct {
 type AuthRefreshRequest struct {
 	StorageJSON    []byte
 	Metadata       map[string]any
+	Host           HostConfigSummary
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 

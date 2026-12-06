@@ -273,7 +273,12 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 	if !errors.As(err, &pe) {
 		return err
 	}
-	if pe.Code == ErrorCodeVerificationRequired {
+	switch pe.Code {
+	case "tos_violation", "agy_authentication_error":
+		InvalidateAccountModels(cfg.AccountHome)
+		return err
+	case ErrorCodeVerificationRequired:
+		InvalidateAccountModels(cfg.AccountHome)
 		return EnrichVerificationError(cfg, "", "", err)
 	}
 	if pe.HTTPStatus != http.StatusTooManyRequests || pe.Code == pluginabi.ErrorCodeTransientRateLimit {

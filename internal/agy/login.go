@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -79,7 +80,7 @@ func AuthData(fileName string, meta map[string]any) pluginabi.AuthData {
 	}
 }
 
-func RefreshAuth(req pluginabi.AuthRefreshRequest) pluginabi.AuthRefreshResponse {
+func RefreshAuth(req pluginabi.AuthRefreshRequest) (pluginabi.AuthRefreshResponse, error) {
 	meta := req.Metadata
 	if meta == nil {
 		_ = json.Unmarshal(req.StorageJSON, &meta)
@@ -87,8 +88,25 @@ func RefreshAuth(req pluginabi.AuthRefreshRequest) pluginabi.AuthRefreshResponse
 	if meta == nil {
 		meta = map[string]any{"type": config.ProviderID}
 	}
+	rawHome, _ := meta["home"].(string)
+	if strings.TrimSpace(rawHome) != "" {
+		home, err := config.ValidateWorkdir(rawHome)
+		if err != nil {
+			return pluginabi.AuthRefreshResponse{}, pluginabi.NewError("agy_authentication_error", "invalid Antigravity account home: "+err.Error(), http.StatusUnauthorized)
+		}
+		if !AccountSignedIn(home) {
+			InvalidateAccountModels(home)
+			return pluginabi.AuthRefreshResponse{}, pluginabi.NewError("agy_authentication_error", "Antigravity CLI account is not signed in under "+home, http.StatusUnauthorized)
+		}
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil || !AccountSignedIn(home) {
+			InvalidateAccountModels("")
+			return pluginabi.AuthRefreshResponse{}, pluginabi.NewError("agy_authentication_error", "Antigravity CLI is not signed in", http.StatusUnauthorized)
+		}
+	}
 	auth := AuthData("", meta)
-	return pluginabi.AuthRefreshResponse{Auth: auth, NextRefreshAfter: auth.NextRefreshAfter}
+	return pluginabi.AuthRefreshResponse{Auth: auth, NextRefreshAfter: auth.NextRefreshAfter}, nil
 }
 
 type loginSession struct {

@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -227,5 +228,50 @@ func TestClassifyErrorLicenseUnavailable(t *testing.T) {
 
 	if IsLicenseUnavailableMessage("This repository uses the MIT license.") {
 		t.Fatal("ordinary prose mentioning license must not match IsLicenseUnavailableMessage")
+	}
+}
+
+func TestHandleExecutionErrorEvictsFailingAccountCatalog(t *testing.T) {
+	useTempModelCache(t)
+	InvalidateModels()
+	t.Cleanup(InvalidateModels)
+
+	homeA := filepath.Join(t.TempDir(), "acct-a")
+	homeB := filepath.Join(t.TempDir(), "acct-b")
+	cfgA := config.Default()
+	cfgA.AccountHome = homeA
+	cfgB := config.Default()
+	cfgB.AccountHome = homeB
+
+	stubDiscover := func(_ context.Context, cfg config.Config) ([]pluginabi.ModelInfo, map[string]string, error) {
+		return []pluginabi.ModelInfo{{ID: "agy/test-model", Name: "agy/test-model"}}, map[string]string{"agy/test-model": "test-model"}, nil
+	}
+	if _, _, ok := LoadCatalogWithDiscovererContext(context.Background(), cfgA, stubDiscover); !ok {
+		t.Fatal("expected cfgA catalog load to succeed")
+	}
+	if _, _, ok := LoadCatalogWithDiscovererContext(context.Background(), cfgB, stubDiscover); !ok {
+		t.Fatal("expected cfgB catalog load to succeed")
+	}
+
+	_ = HandleExecutionError(cfgA, "test-model", &pluginabi.Error{
+		Code:             "tos_violation",
+		Message:          "service disabled for violation of Terms of Service",
+		HTTPStatus:       http.StatusForbidden,
+		CredentialScoped: true,
+	})
+
+	homes := CatalogHomesForTest()
+	if len(homes) != 1 || homes[0] != homeB {
+		t.Fatalf("remaining catalog homes after tos_violation on A = %v, want [%s]", homes, homeB)
+	}
+
+	// Reload A and verify validation_required also evicts only A.
+	if _, _, ok := LoadCatalogWithDiscovererContext(context.Background(), cfgA, stubDiscover); !ok {
+		t.Fatal("expected cfgA catalog reload to succeed")
+	}
+	_ = HandleExecutionError(cfgA, "test-model", NewVerificationRequiredError("Verification required", ""))
+	homes = CatalogHomesForTest()
+	if len(homes) != 1 || homes[0] != homeB {
+		t.Fatalf("remaining catalog homes after validation_required on A = %v, want [%s]", homes, homeB)
 	}
 }

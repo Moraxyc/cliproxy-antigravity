@@ -65,6 +65,25 @@ func InvalidateModels() {
 	modelCatalog.Unlock()
 }
 
+func sameCatalogHome(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sa, sb := config.SessionHome(a), config.SessionHome(b)
+	return sa != "" && sa == sb
+}
+
+// InvalidateAccountModels drops in-memory catalog entries for one account home.
+func InvalidateAccountModels(home string) {
+	modelCatalog.Lock()
+	for key, entry := range modelCatalog.entries {
+		if sameCatalogHome(entry.home, home) {
+			delete(modelCatalog.entries, key)
+		}
+	}
+	modelCatalog.Unlock()
+}
+
 func CatalogConfigs(cfg config.Config) []config.Config {
 	if cfg.AccountHome != "" {
 		return []config.Config{cfg}

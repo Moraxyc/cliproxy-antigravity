@@ -445,7 +445,20 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 				return nil, pluginabi.NewError("invalid_request", "could not decode auth refresh request: "+err.Error(), http.StatusBadRequest)
 			}
 		}
-		return pluginabi.OKEnvelope(agy.RefreshAuth(req))
+		agy.RememberAuthDir(req.Host.AuthDir)
+		config.RememberHostProxyURL(req.Host.ProxyURL)
+		resp, err := agy.RefreshAuth(req)
+		if err != nil {
+			meta := req.Metadata
+			if meta == nil && len(req.StorageJSON) > 0 {
+				_ = json.Unmarshal(req.StorageJSON, &meta)
+			}
+			if cfg, cfgErr := config.WithAccount(config.Current(), meta); cfgErr == nil {
+				acp.RetireAccountOnError(cfg, err)
+			}
+			return nil, err
+		}
+		return pluginabi.OKEnvelope(resp)
 
 	case pluginabi.MethodQuotaReset:
 		var req pluginabi.QuotaResetRequest
