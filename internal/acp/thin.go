@@ -59,11 +59,12 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 		return "", 0, openai.PromptTooLargeError(len(text), limit, messages, toolCount)
 	}
 	hasTools := toolCount > 0
+	hasMedia := openai.RequestHasMedia(p.chatReq)
 	if !followUp {
-		if replaced := openai.ApplyStagedReadPolicy(text, hasTools); replaced != text {
+		if replaced := openai.ApplyStagedReadPolicyFor(text, hasTools, hasMedia); replaced != text {
 			text = replaced
 		} else if hasTools {
-			text = openai.ApplyStagedReadPolicy(text, false)
+			text = openai.ApplyStagedReadPolicyFor(text, false, hasMedia)
 		}
 	}
 	staged := openai.SanitizeStagedPrompt(text)
@@ -74,9 +75,9 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 	p.staged = append(p.staged, path)
 	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
 	if followUp {
-		return FollowUpHandoffPrompt(path, len(staged), hasTools, config.ToolCallFormatJSON), len(staged), nil
+		return FollowUpHandoffPromptFor(path, len(staged), hasTools, hasMedia, config.ToolCallFormatJSON), len(staged), nil
 	}
-	return openai.FileHandoffPrompt(path, len(staged), hasTools, config.ToolCallFormatJSON), len(staged), nil
+	return openai.FileHandoffPromptFor(path, len(staged), hasTools, hasMedia, config.ToolCallFormatJSON), len(staged), nil
 }
 
 func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {

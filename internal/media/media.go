@@ -147,6 +147,38 @@ func ImageBlock(ref string) (PromptBlock, error) {
 }
 
 func MediaBlock(block map[string]any, workdir string, requestKeep map[string]bool) (PromptBlock, string, error) {
+	path, mimeType, err := stageMediaBlock(block, workdir, requestKeep)
+	if err != nil {
+		return nil, "", err
+	}
+	link := PromptBlock{"type": "resource_link", "uri": "file://" + path, "name": filepath.Base(path), "mimeType": mimeType}
+	return link, mediaLabel(mimeType), nil
+}
+
+// PrintMediaMention stages an audio, video, or file attachment under the media
+// cache and returns an @path mention for agy print mode. When mediaRefs is
+// non-nil, the cache reference stays held until the caller releases it.
+func PrintMediaMention(block map[string]any, workdir string, mediaRefs *[]string) (string, string, error) {
+	var requestKeep map[string]bool
+	if mediaRefs != nil && len(*mediaRefs) > 0 {
+		requestKeep = make(map[string]bool, len(*mediaRefs))
+		for _, p := range *mediaRefs {
+			requestKeep[p] = true
+		}
+	}
+	path, mimeType, err := stageMediaBlock(block, workdir, requestKeep)
+	if err != nil {
+		return "", "", err
+	}
+	if mediaRefs != nil {
+		*mediaRefs = append(*mediaRefs, path)
+	} else {
+		ReleaseRefs([]string{path})
+	}
+	return "@" + path, mediaLabel(mimeType), nil
+}
+
+func stageMediaBlock(block map[string]any, workdir string, requestKeep map[string]bool) (string, string, error) {
 	kind, _ := block["type"].(string)
 	var data []byte
 	var mimeType, name string
@@ -157,7 +189,7 @@ func MediaBlock(block map[string]any, workdir string, requestKeep map[string]boo
 		encoded, _ := audio["data"].(string)
 		format, _ := audio["format"].(string)
 		if data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(encoded)); err != nil {
-			return nil, "", fmt.Errorf("invalid base64 audio: %w", err)
+			return "", "", fmt.Errorf("invalid base64 audio: %w", err)
 		}
 		mimeType = SniffMediaType(data, "audio/"+format)
 		if strings.EqualFold(format, "pcm16") && mimeType == "audio/pcm16" {
@@ -172,7 +204,7 @@ func MediaBlock(block map[string]any, workdir string, requestKeep map[string]boo
 			ref, _ = block["video_url"].(string)
 		}
 		if data, mimeType, err = decodeMediaRef(ref, "video/mp4"); err != nil {
-			return nil, "", err
+			return "", "", err
 		}
 	case "file", "input_file":
 		ref := nestedString(block, "file", "file_data")
@@ -184,26 +216,25 @@ func MediaBlock(block map[string]any, workdir string, requestKeep map[string]boo
 		}
 		name = nestedString(block, "file", "filename")
 		if data, mimeType, err = decodeMediaRef(ref, mimeFromName(name)); err != nil {
-			return nil, "", err
+			return "", "", err
 		}
 	default:
-		return nil, "", fmt.Errorf("unsupported media block %q", kind)
+		return "", "", fmt.Errorf("unsupported media block %q", kind)
 	}
 	if len(data) == 0 {
-		return nil, "", fmt.Errorf("empty %s attachment", kind)
+		return "", "", fmt.Errorf("empty %s attachment", kind)
 	}
 	if len(data) > MaxBytes {
-		return nil, "", fmt.Errorf("attachment larger than %d bytes", MaxBytes)
+		return "", "", fmt.Errorf("attachment larger than %d bytes", MaxBytes)
 	}
 	path, err := StageMedia(data, mimeType, name, workdir, requestKeep)
 	if err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	if requestKeep != nil {
 		requestKeep[path] = true
 	}
-	link := PromptBlock{"type": "resource_link", "uri": "file://" + path, "name": filepath.Base(path), "mimeType": mimeType}
-	return link, mediaLabel(mimeType), nil
+	return path, mimeType, nil
 }
 
 func nestedString(block map[string]any, outer, inner string) string {

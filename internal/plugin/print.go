@@ -14,6 +14,7 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
@@ -73,31 +74,50 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 		}
 	}
 	toolFormat := config.EffectiveToolCallFormat(cfg)
-	prompt, err := openai.BuildChatPromptWithAttachments(chatReq, nativeID, cfg.Workdir, false, nil, toolFormat)
+	var mediaRefs []string
+	prompt, err := openai.BuildChatPromptWithAttachmentsTracked(chatReq, nativeID, cfg.Workdir, false, nil, &mediaRefs, toolFormat)
 	if err != nil {
+		media.ReleaseRefs(mediaRefs)
 		return AgyExecution{}, err
 	}
 	run := AgyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
+	cleanupSteps := make([]func(), 0, 2)
+	if len(mediaRefs) > 0 {
+		cleanupSteps = append(cleanupSteps, func() { media.ReleaseRefs(mediaRefs) })
+	}
+	releaseAll := func() {
+		for i := len(cleanupSteps) - 1; i >= 0; i-- {
+			cleanupSteps[i]()
+		}
+	}
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == config.PromptActionError {
+			releaseAll()
 			pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 			return AgyExecution{}, openai.PromptTooLargeError(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := openai.BuildChatPromptWithAttachments(chatReq, nativeID, cfg.Workdir, true, nil, toolFormat)
-		if buildErr != nil {
-			return AgyExecution{}, buildErr
+		// Reuse the already-rendered prompt so remote attachments are never fetched twice.
+		hasTools := opts.HasTools
+		hasMedia := len(mediaRefs) > 0 || openai.RequestHasMedia(chatReq)
+		stagedPrompt := openai.ApplyStagedReadPolicyFor(prompt, hasTools, hasMedia)
+		if stagedPrompt == prompt && hasTools {
+			stagedPrompt = openai.ApplyStagedReadPolicyFor(prompt, false, hasMedia)
 		}
-		staged = openai.SanitizeStagedPrompt(staged)
+		staged := openai.SanitizeStagedPrompt(stagedPrompt)
 		path, writeErr := openai.WritePromptFile(staged)
 		if writeErr != nil {
+			releaseAll()
 			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		pluginabi.HostLog(req.HostCallbackID, "info", fmt.Sprintf("staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(staged), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-		run.prompt = openai.FileHandoffPrompt(path, len(staged), len(chatReq.Tools) > 0, toolFormat)
+		run.prompt = openai.FileHandoffPromptFor(path, len(staged), hasTools, hasMedia, toolFormat)
 		run.stagedBytes = len(staged)
-		run.cleanup = func() { openai.RemoveStagedPrompt(path) }
+		cleanupSteps = append(cleanupSteps, func() { openai.RemoveStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {
 		pluginabi.HostLog(req.HostCallbackID, "warn", fmt.Sprintf("warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(prompt), "model": opts.NativeModel})
+	}
+	if len(cleanupSteps) > 0 {
+		run.cleanup = releaseAll
 	}
 	return run, nil
 }

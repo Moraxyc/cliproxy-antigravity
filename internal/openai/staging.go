@@ -184,6 +184,18 @@ func RemoveStagedPrompt(path string) {
 // HandoffHostBoundary returns the trailing host-isolation sentence for staged
 // handoff prompts, keeping client-side tool calls allowed when tools are declared.
 func HandoffHostBoundary(hasTools bool) string {
+	return HandoffHostBoundaryFor(hasTools, false)
+}
+
+// HandoffHostBoundaryFor returns the trailing host-isolation sentence for staged
+// handoff prompts, optionally permitting attached media reads referenced inside the staged file.
+func HandoffHostBoundaryFor(hasTools, hasMedia bool) string {
+	if hasMedia {
+		if hasTools {
+			return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the media attachments referenced inside it; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
+		}
+		return "Do not modify files, run local commands, or inspect the machine beyond reading that request file and the media attachments referenced inside it.\n"
+	}
 	if hasTools {
 		return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that file; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
 	}
@@ -192,9 +204,19 @@ func HandoffHostBoundary(hasTools bool) string {
 
 // FileHandoffPrompt is the short inline prompt sent when the request is staged.
 func FileHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat string) string {
+	return FileHandoffPromptFor(path, promptBytes, hasTools, false, toolFormat)
+}
+
+// FileHandoffPromptFor is the short inline prompt sent when the request is staged,
+// keeping outer read guidance aligned with attached media files when hasMedia is true.
+func FileHandoffPromptFor(path string, promptBytes int, hasTools, hasMedia bool, toolFormat string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	if hasMedia {
+		b.WriteString("Read that file in full before answering (use your file-reading tool with offset/limit until you have consumed every line), and you may also read any staged media attachments referenced inside it; do not read any other file.\n")
+	} else {
+		b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	}
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		if toolFormat == config.ToolCallFormatJSON {
@@ -206,14 +228,22 @@ func FileHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat s
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString(HandoffHostBoundary(hasTools))
+	b.WriteString(HandoffHostBoundaryFor(hasTools, hasMedia))
 	return b.String()
 }
 
 func FileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool, toolFormat string) string {
+	return FileHandoffPromptSystemSplitFor(path, promptBytes, hasTools, false, toolFormat)
+}
+
+func FileHandoffPromptSystemSplitFor(path string, promptBytes int, hasTools, hasMedia bool, toolFormat string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) are stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) is stored in the file %s .\n", promptBytes, path)
+	if hasMedia {
+		b.WriteString("Read that file in full before answering (use your file-reading tool with offset/limit until you have consumed every line), and you may also read any staged media attachments referenced inside it; do not read any other file.\n")
+	} else {
+		b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	}
 	if hasTools {
 		if toolFormat == config.ToolCallFormatJSON {
 			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
@@ -223,6 +253,6 @@ func FileHandoffPromptSystemSplit(path string, promptBytes int, hasTools bool, t
 	} else {
 		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString(HandoffHostBoundary(hasTools))
+	b.WriteString(HandoffHostBoundaryFor(hasTools, hasMedia))
 	return b.String()
 }

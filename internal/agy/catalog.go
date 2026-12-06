@@ -378,7 +378,10 @@ func CachedNativeMapping(cfg config.Config) map[string]string {
 
 func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (agytypes.Options, string) {
 	var chatReq struct {
-		Model           string            `json:"model"`
+		Model    string `json:"model"`
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages,omitempty"`
 		Tools           []json.RawMessage `json:"tools,omitempty"`
 		ToolChoice      any               `json:"tool_choice,omitempty"`
 		ReasoningEffort string            `json:"reasoning_effort,omitempty"`
@@ -465,7 +468,29 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (ag
 		ConversationID:  agytypes.RequestConversationID(chatReq.ConversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        hasTools,
+		HasVideo:        messagesHaveVideo(chatReq.Messages),
 	}, requestedModel
+}
+
+// messagesHaveVideo reports whether any message carries a video block.
+// agy acp's file tool extracts visual frames only (dropping audio tracks), while
+// print mode attaches @path mentions natively with full video+audio analysis.
+func messagesHaveVideo(messages []struct {
+	Content json.RawMessage `json:"content"`
+}) bool {
+	for _, msg := range messages {
+		var blocks []map[string]any
+		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
+			continue
+		}
+		for _, block := range blocks {
+			switch block["type"] {
+			case "video_url", "input_video":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ResolveExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) agytypes.Options {

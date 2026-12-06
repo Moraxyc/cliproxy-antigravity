@@ -40,8 +40,11 @@ func Drain(limit time.Duration) {
 	})
 }
 
+// UseACP reports whether a request executes on a resident agy acp process.
+// Requests with conversation_id stay on print mode for native resume/handoff,
+// and video requests route to print mode so agy analyzes both frames and audio.
 func UseACP(cfg config.Config, opts agytypes.Options) bool {
-	return cfg.IsACP() && strings.TrimSpace(opts.ConversationID) == ""
+	return cfg.IsACP() && strings.TrimSpace(opts.ConversationID) == "" && !opts.HasVideo
 }
 
 func ExecuteNonStreamContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {

@@ -2,8 +2,10 @@ package plugin
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -563,5 +566,83 @@ func TestMethodExecutorExecuteStreamCancelsDiscoveryOnHostContextWait(t *testing
 	pe := pluginabi.AsError(err)
 	if pe.Code != pluginabi.ErrorCodeConnectionLifecycle || pe.HTTPStatus != pluginabi.StatusClientClosedRequest {
 		t.Fatalf("got %#v, want %s/%d", pe, pluginabi.ErrorCodeConnectionLifecycle, pluginabi.StatusClientClosedRequest)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOversizedPrintMediaStagesOnceAndReleasesRefs(t *testing.T) {
+	useTempStagingDir(t)
+	workdir := t.TempDir()
+	cfg := config.Default()
+	cfg.Workdir = workdir
+	cfg.MaxPromptBytes = 100
+	cfg.MaxPromptAction = config.PromptActionStage
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	fetches := 0
+	prevClient := media.RemoteFetchClientOverride
+	media.RemoteFetchClientOverride = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			fetches++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"video/mp4"}},
+				Body:       io.NopCloser(strings.NewReader("\x00\x00\x00\x18ftypmp42")),
+			}, nil
+		}),
+	}
+	t.Cleanup(func() { media.RemoteFetchClientOverride = prevClient })
+
+	beforeRefs := media.ActiveMediaRefCount()
+	filler := strings.Repeat("a", 200)
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"` + filler + `"},{"type":"video_url","video_url":{"url":"https://cdn.example.com/clip.mp4"}},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+
+	run, err := PrepareAgyExecutionWithOptions(pluginabi.ExecutorRequest{Model: "agy/default", Payload: payload}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fetches != 1 {
+		t.Fatalf("remote attachment fetched %d times, want 1 (must not re-render oversized prompt)", fetches)
+	}
+	if run.stagedBytes == 0 {
+		t.Fatal("expected oversized print media prompt to be staged")
+	}
+	if !strings.Contains(run.prompt, "staged media attachments referenced inside it") {
+		t.Fatalf("outer handoff prompt must permit reading staged media attachments:\n%s", run.prompt)
+	}
+	if got := media.ActiveMediaRefCount(); got != beforeRefs+2 {
+		t.Fatalf("ActiveMediaRefCount before cleanup = %d, want %d", got, beforeRefs+2)
+	}
+
+	// Verify the staged prompt file on disk carries the staged+media policy and @path mentions.
+	idx := strings.Index(run.prompt, "stored in the file ")
+	if idx < 0 {
+		t.Fatalf("could not locate staged path in handoff prompt: %s", run.prompt)
+	}
+	rest := run.prompt[idx+len("stored in the file "):]
+	stagedPath := strings.TrimSpace(strings.SplitN(rest, " .", 2)[0])
+	stagedRaw, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatalf("reading staged prompt %q: %v", stagedPath, err)
+	}
+	stagedText := string(stagedRaw)
+	if !strings.Contains(stagedText, openai.BridgeReadPolicyStagedMedia) {
+		t.Fatalf("staged file missing BridgeReadPolicyStagedMedia:\n%s", stagedText)
+	}
+	if !strings.Contains(stagedText, "[Attached video]\n@") || !strings.Contains(stagedText, "[Attached audio]\n@") {
+		t.Fatalf("staged file missing media @path mentions:\n%s", stagedText)
+	}
+
+	run.cleanup()
+	if got := media.ActiveMediaRefCount(); got != beforeRefs {
+		t.Fatalf("ActiveMediaRefCount after cleanup = %d, want %d", got, beforeRefs)
+	}
+	if _, err := os.Stat(stagedPath); !os.IsNotExist(err) {
+		t.Fatalf("staged prompt file was not removed by cleanup: err=%v", err)
 	}
 }

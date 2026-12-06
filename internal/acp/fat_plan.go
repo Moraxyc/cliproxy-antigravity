@@ -89,10 +89,11 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("acp-fat systemPrompt.append is %d bytes (> max_prompt_bytes=%d, messages=%d, tools=%d, model=%s); user prompt stays inline unless it also exceeds max_prompt_bytes", len(systemPrompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "system_prompt_bytes": len(systemPrompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 	}
 	text := prompt
+	hasMedia := openai.RequestHasMedia(chatReq)
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
 		if !splitSystem {
-			staged = openai.SanitizeStagedPrompt(openai.ApplyStagedReadPolicy(prompt, hasTools))
+			staged = openai.SanitizeStagedPrompt(openai.ApplyStagedReadPolicyFor(prompt, hasTools, hasMedia))
 		}
 		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
@@ -101,9 +102,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 		stagedBytes = len(staged)
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplit(stagedPath, len(staged), hasTools, toolFormat)
+			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, len(staged), hasTools, hasMedia, toolFormat)
 		} else {
-			text = openai.FileHandoffPrompt(stagedPath, len(staged), hasTools, toolFormat)
+			text = openai.FileHandoffPromptFor(stagedPath, len(staged), hasTools, hasMedia, toolFormat)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
