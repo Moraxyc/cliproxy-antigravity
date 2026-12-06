@@ -377,9 +377,7 @@ func classify429(msg, lower string, resourceExhausted, retryable bool, retryAfte
 	credScoped := isAccountCreditExhaustion(msg)
 	quotaLike := resourceExhausted || credScoped || IsQuotaExhaustionMessage(msg) || strings.Contains(lower, "exhausted")
 	code := "agy_rate_limit"
-	if quotaLike {
-		MarkLimitsStale()
-	} else {
+	if !quotaLike {
 		code = pluginabi.ErrorCodeTransientRateLimit
 	}
 	return &pluginabi.Error{

@@ -488,4 +488,38 @@ func TestLimitAndStagedPromptMeasurements(t *testing.T) {
 	}
 }
 
+func TestQuota429OnlyInvalidatesFailingAccountLimits(t *testing.T) {
+	calls := stubLimits(t, fixtureLimits(t), nil)
+	cfgA := config.Default()
+	cfgA.AccountHome = "/tmp/acct-a"
+	cfgB := config.Default()
+	cfgB.AccountHome = "/tmp/acct-b"
+
+	if _, _, err := CurrentLimits(cfgA); err != nil {
+		t.Fatalf("CurrentLimits(A): %v", err)
+	}
+	if _, _, err := CurrentLimits(cfgB); err != nil {
+		t.Fatalf("CurrentLimits(B): %v", err)
+	}
+	if *calls != 2 {
+		t.Fatalf("warm calls = %d, want 2", *calls)
+	}
+
+	err := ClassifyError(errors.New("Individual quota reached. Resets in 4h55m0s."), "")
+	_ = HandleExecutionError(cfgA, "gemini-4-hydrogen", err)
+
+	if _, _, err := CurrentLimits(cfgB); err != nil {
+		t.Fatalf("CurrentLimits(B) after A 429: %v", err)
+	}
+	if *calls != 2 {
+		t.Fatalf("account B limits cache was unexpectedly invalidated, calls = %d, want 2", *calls)
+	}
+	if _, _, err := CurrentLimits(cfgA); err != nil {
+		t.Fatalf("CurrentLimits(A) after A 429: %v", err)
+	}
+	if *calls != 3 {
+		t.Fatalf("account A limits cache should refetch after 429, calls = %d, want 3", *calls)
+	}
+}
+
 func float64Ptr(v float64) *float64 { return &v }
