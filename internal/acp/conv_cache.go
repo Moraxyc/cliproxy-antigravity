@@ -36,6 +36,10 @@ func (c *Conv) ttl() time.Duration {
 	return config.DefaultACPSessionIdleTTL
 }
 
+func (c *Conv) expired(now time.Time) bool {
+	return now.Sub(c.lastUsed) > c.ttl()
+}
+
 func acpSessionCacheSize() int {
 	if n := config.Current().ACPSessionCacheSize; n > 0 {
 		return n
@@ -77,13 +81,47 @@ func closeEvictedConvs(evict []*Conv) {
 	}
 }
 
+// sweepConvsLocked removes expired or dead sessions other than keep and returns them for closing.
+// The caller holds acpConvs and closes the returned sessions after unlocking.
+func sweepConvsLocked(keep *Conv, now time.Time, poolGen uint64) []*Conv {
+	var evict []*Conv
+	for _, k := range acpConvs.lru.Keys() {
+		v, ok := acpConvs.lru.Peek(k)
+		if !ok || v == keep {
+			continue
+		}
+		if v.expired(now) || !convAlive(v, poolGen) {
+			acpConvs.lru.Remove(k)
+			evict = append(evict, v)
+		}
+	}
+	return evict
+}
+
 // TakeConv removes the conversation stored under key, so two requests never share a live turn.
+// Expiry is enforced here as well as on insertion: after a quiet period nothing else has swept
+// the cache, and an expired session must not be resumed.
 func TakeConv(key string) *Conv {
+	now := time.Now()
+	poolGen := PoolGeneration()
 	acpConvs.Lock()
-	c, _ := acpConvs.lru.Peek(key)
-	acpConvs.lru.Remove(key)
+	c, ok := acpConvs.lru.Peek(key)
+	if ok {
+		acpConvs.lru.Remove(key)
+	}
+	evict := sweepConvsLocked(nil, now, poolGen)
 	acpConvs.Unlock()
-	if !convAlive(c, PoolGeneration()) {
+	if !ok || c == nil {
+		closeEvictedConvs(evict)
+		return nil
+	}
+	alive := convAlive(c, poolGen)
+	if alive && c.expired(now) {
+		evict = append(evict, c)
+		c = nil
+	}
+	closeEvictedConvs(evict)
+	if !alive || c == nil {
 		return nil
 	}
 	return c
@@ -108,27 +146,39 @@ func trimConvLRULocked(limit int, evict *[]*Conv) {
 	}
 }
 
-func PutConv(key string, c *Conv) {
-	poolGen := PoolGeneration()
-	limit := acpSessionCacheSize()
-	c.lastUsed = time.Now()
+// SetConvCacheSize applies acp_session_cache_size, trimming right away when lowered instead
+// of waiting for the next insertion. SetConfig calls it after updating config.
+func SetConvCacheSize(limit int) {
+	if limit <= 0 {
+		limit = config.DefaultACPSessionCacheSize
+	}
 	var evict []*Conv
 	acpConvs.Lock()
 	syncConvLRUCapLocked(limit)
+	trimConvLRULocked(limit, &evict)
+	acpConvs.Unlock()
+	closeEvictedConvs(evict)
+}
+
+func convLimitLocked() int {
+	if acpConvs.cap > 0 {
+		return acpConvs.cap
+	}
+	return config.DefaultACPSessionCacheSize
+}
+
+func PutConv(key string, c *Conv) {
+	poolGen := PoolGeneration()
+	now := time.Now()
+	c.lastUsed = now
+	var evict []*Conv
+	acpConvs.Lock()
+	limit := convLimitLocked()
 	if old, ok := acpConvs.lru.Peek(key); ok && old != nil && old != c {
 		evict = append(evict, old)
 	}
 	acpConvs.lru.Add(key, c)
-	for _, k := range acpConvs.lru.Keys() {
-		v, ok := acpConvs.lru.Peek(k)
-		if !ok || v == c {
-			continue
-		}
-		if time.Since(v.lastUsed) > v.ttl() || !convAlive(v, poolGen) {
-			acpConvs.lru.Remove(k)
-			evict = append(evict, v)
-		}
-	}
+	evict = append(evict, sweepConvsLocked(c, now, poolGen)...)
 	trimConvLRULocked(limit, &evict)
 	acpConvs.Unlock()
 	closeEvictedConvs(evict)
@@ -139,10 +189,9 @@ func RestoreConv(key string, c *Conv) {
 	if !convAlive(c, PoolGeneration()) {
 		return
 	}
-	limit := acpSessionCacheSize()
 	var evict []*Conv
 	acpConvs.Lock()
-	syncConvLRUCapLocked(limit)
+	limit := convLimitLocked()
 	if existing, ok := acpConvs.lru.Peek(key); !ok || existing == nil {
 		c.lastUsed = time.Now()
 		acpConvs.lru.Add(key, c)

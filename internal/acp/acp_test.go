@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -750,5 +751,117 @@ func TestClearAffinityOnFatalError(t *testing.T) {
 	}
 	if LookupAffinity("tx-b1") != "" {
 		t.Fatal("expected acct-b affinity entry to be cleared")
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) Close() error { return nil }
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func waitForClose(t *testing.T, buf *syncBuf, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), sessionID) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("session %s was not closed: %q", sessionID, buf.String())
+}
+
+func TestACPTakeConvClosesExpiredWithoutPriorSweep(t *testing.T) {
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() {
+		close(client.dead)
+	})
+
+	expired := &Conv{client: client, sessionID: "sess-idle-expired", idleTTL: time.Minute}
+	PutConv("k-idle-expired", expired)
+	otherExpired := &Conv{client: client, sessionID: "sess-other-expired", idleTTL: time.Minute}
+	PutConv("k-other-expired", otherExpired)
+	fresh := &Conv{client: client, sessionID: "sess-fresh", idleTTL: time.Hour}
+	PutConv("k-fresh", fresh)
+
+	acpConvs.Lock()
+	expired.lastUsed = time.Now().Add(-2 * time.Minute)
+	otherExpired.lastUsed = time.Now().Add(-2 * time.Minute)
+	acpConvs.Unlock()
+
+	if got := TakeConv("k-idle-expired"); got != nil {
+		t.Fatalf("expected expired session not to be resumed, got %+v", got)
+	}
+	waitForClose(t, buf, "sess-idle-expired")
+	waitForClose(t, buf, "sess-other-expired")
+	if got := TakeConv("k-fresh"); got != fresh {
+		t.Fatalf("expected fresh session to remain, got %+v", got)
+	}
+}
+
+func TestACPSetConvCacheSizeTrimsImmediatelyAndRacesSafe(t *testing.T) {
+	DropAllConvs()
+	t.Cleanup(func() {
+		DropAllConvs()
+		SetConvCacheSize(config.DefaultACPSessionCacheSize)
+	})
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() {
+		close(client.dead)
+	})
+
+	SetConvCacheSize(10)
+	for i := 0; i < 6; i++ {
+		PutConv(fmt.Sprintf("k-%d", i), &Conv{client: client, sessionID: fmt.Sprintf("sess-trim-%d", i), idleTTL: time.Hour})
+		time.Sleep(time.Millisecond)
+	}
+	// Lowering the cap trims the oldest sessions immediately.
+	SetConvCacheSize(2)
+	waitForClose(t, buf, "sess-trim-0")
+	waitForClose(t, buf, "sess-trim-3")
+	acpConvs.Lock()
+	count := acpConvs.lru.Len()
+	acpConvs.Unlock()
+	if count != 2 {
+		t.Fatalf("cache len after trim = %d, want 2", count)
+	}
+
+	// Concurrent PutConv racing with SetConvCacheSize must never exceed the lowered cap.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				PutConv(fmt.Sprintf("r-%d-%d", id, i), &Conv{client: client, sessionID: fmt.Sprintf("sess-r-%d-%d", id, i), idleTTL: time.Hour})
+			}
+		}(g)
+	}
+	SetConvCacheSize(3)
+	wg.Wait()
+	acpConvs.Lock()
+	finalLen := acpConvs.lru.Len()
+	finalCap := acpConvs.cap
+	acpConvs.Unlock()
+	if finalCap != 3 || finalLen > 3 {
+		t.Fatalf("cache exceeded lowered cap after race: len=%d cap=%d", finalLen, finalCap)
 	}
 }

@@ -34,6 +34,7 @@ func SetConfig(cfg config.Config) {
 			acp.TrimIdleWorkers(cfg.ACPMaxWorkers)
 		}
 	}
+	acp.SetConvCacheSize(cfg.ACPSessionCacheSize)
 	agy.InvalidateModels()
 	agy.InvalidateLimits()
 }

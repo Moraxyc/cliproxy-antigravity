@@ -204,7 +204,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				t.Fatalf("acp-thin must not call session/resume, got: %s", string(resumeRaw))
 			}
 
-			// 3. Literal <tool_call> text in acp-thin must NOT trigger tool_calls (non-stream & stream) and stream must not emit reasoning_content.
+			// 3. Literal <tool_call> text in acp-thin must NOT trigger tool_calls (non-stream & stream), and stream forwards agent_thought_chunk as reasoning_content.
 			if err := os.WriteFile(filepath.Join(cfg.Workdir, "emit_tag.flag"), []byte("1"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -249,6 +249,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				t.Fatalf("stream failed: %v", closeErr)
 			}
 			var streamed strings.Builder
+			var thoughts strings.Builder
 			for _, raw := range chunks {
 				var c map[string]any
 				if json.Unmarshal([]byte(raw), &c) != nil {
@@ -260,8 +261,8 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				}
 				choice := choices[0].(map[string]any)
 				delta, _ := choice["delta"].(map[string]any)
-				if _, hasThought := delta["reasoning_content"]; hasThought {
-					t.Fatalf("acp-thin stream emitted reasoning_content: %s", raw)
+				if rc, _ := delta["reasoning_content"].(string); rc != "" {
+					thoughts.WriteString(rc)
 				}
 				if _, hasTC := delta["tool_calls"]; hasTC {
 					t.Fatalf("acp-thin stream parsed <tool_call> as tool_calls: %s", raw)
@@ -269,6 +270,9 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				if text, _ := delta["content"].(string); text != "" {
 					streamed.WriteString(text)
 				}
+			}
+			if thoughts.String() != "HIDDEN_THOUGHT" {
+				t.Fatalf("acp-thin stream reasoning_content = %q, want HIDDEN_THOUGHT", thoughts.String())
 			}
 			if !strings.Contains(streamed.String(), "<tool_call name=") {
 				t.Fatalf("acp-thin stream dropped literal <tool_call> text, got %q", streamed.String())

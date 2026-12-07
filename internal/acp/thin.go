@@ -21,7 +21,7 @@ import (
 // - no systemPrompt.append, no sensitive_* sanitization, no cpa-stage
 // - oversized prompts stage to the private temp dir (matching print mode and upstream acp)
 // - JSON tool-call protocol locked (no tag protocol)
-// - no agent_thought_chunk forwarding
+// - streaming agent_thought_chunk forwarded as reasoning_content (non-streaming ignores thoughts)
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
 type thinPlan struct {
@@ -214,14 +214,14 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 	PutConv(key, conv)
 }
 
-func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
+func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
-	hasStreamCallbacks := onDelta != nil
+	hasStreamCallbacks := onDelta != nil || onThought != nil
 	emitted := false
 	wrappedDelta := func(text string) error {
 		if onDelta == nil {
@@ -229,6 +229,13 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		}
 		emitted = true
 		return onDelta(text)
+	}
+	var wrappedThought func(string) error
+	if onThought != nil {
+		wrappedThought = func(text string) error {
+			emitted = true
+			return onThought(text)
+		}
 	}
 	canRetryTurn := func() bool {
 		if canRetry != nil {
@@ -241,10 +248,10 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	} else {
 		plan.activeStagedBytes = plan.fullStagedBytes
 	}
-	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, onPromptStart, plan.reuse)
+	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse)
 	if err != nil && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || (plan.reuse != nil && sessionGone(err))) {
-		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, onPromptStart, nil)
+		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil)
 	}
 	if err == nil {
 		result.StagedBytes = plan.activeStagedBytes
@@ -252,7 +259,7 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	return result, conv, err
 }
 
-func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta func(string) error, onPromptStart func(), reuse *Conv) (agytypes.Result, *Conv, error, bool) {
+func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv) (agytypes.Result, *Conv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var blocks []media.PromptBlock
@@ -291,7 +298,7 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, nil, false)
+	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, onThought != nil)
 	if err != nil {
 		c.closeSession(sessionID)
 		return result, nil, err, retryable
@@ -311,7 +318,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 	}
 	defer plan.Release()
 
-	result, conv, err := runThin(parentCtx, cfg, opts, plan, nil, nil, nil)
+	result, conv, err := runThin(parentCtx, cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
 		return agytypes.Result{}, err
 	}
@@ -337,9 +344,9 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 	defer plan.Release()
 
 	runACPStream(
-		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, false, func() int { return plan.activeStagedBytes },
-		func(ctx context.Context, onDelta, _ func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
-			return runThin(ctx, cfg, opts, plan, onDelta, onPromptStart, canRetry)
+		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, true, func() int { return plan.activeStagedBytes },
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
+			return runThin(ctx, cfg, opts, plan, onDelta, onThought, onPromptStart, canRetry)
 		},
 		plan.retainConv,
 		plan.Release,
