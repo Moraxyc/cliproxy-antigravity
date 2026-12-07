@@ -256,6 +256,9 @@ func TranscriptKey(tools []json.RawMessage, messages []openai.Message) string {
 	return ConvKey("", tools, messages)
 }
 
+// emptyRetryNote prefixes the resent messages when a client retries a turn that ended empty.
+const emptyRetryNote = "[The previous attempt at this turn ended without a reply. The same messages follow again; answer them now.]\n\n"
+
 // ConvKey fingerprints a transcript for acp-fat (ignoring Magic Context §N§ tags).
 func ConvKey(scope string, tools []json.RawMessage, messages []openai.Message) string {
 	return ConvKeyWithOptions(scope, tools, messages, true)
@@ -264,6 +267,20 @@ func ConvKey(scope string, tools []json.RawMessage, messages []openai.Message) s
 // ThinConvKey fingerprints a transcript for acp-thin (upstream-aligned, without Magic Context stripping).
 func ThinConvKey(scope string, tools []json.RawMessage, messages []openai.Message) string {
 	return ConvKeyWithOptions(scope, tools, messages, false)
+}
+
+// RetryKey fingerprints a whole submitted transcript for a session kept after an empty reply.
+// The scope marker keeps it apart from the keys of finished turns, which always end with a reply.
+func RetryKey(scope string, tools []json.RawMessage, messages []openai.Message, stripMagicTags bool) string {
+	return ConvKeyWithOptions(scope+"\x00empty-retry", tools, messages, stripMagicTags)
+}
+
+func canKeepEmptyRetry(messages []openai.Message, fullPromptStaged bool) bool {
+	if fullPromptStaged {
+		return false
+	}
+	last := openai.LastAssistantIndex(messages)
+	return last >= 0 && last < len(messages)-1
 }
 
 // ConvKeyWithOptions fingerprints a transcript. It ignores what proxies rewrite on the way back

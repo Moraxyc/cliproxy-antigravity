@@ -224,6 +224,17 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		}
 		return plan, nil
 	}
+	// A turn that ended with an empty reply is kept in-memory under the whole submitted
+	// transcript, so only an exact retry of that turn resumes it.
+	rkey := RetryKey(plan.scope, plan.tools, chatReq.Messages, true)
+	if conv := TakeConv(rkey); conv != nil {
+		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "profile": config.ModeACPFat, "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+		if err := plan.planFollowUp(conv, "", last, tc, emptyRetryNote); err != nil {
+			RestoreConv(rkey, conv)
+			return nil, err
+		}
+		return plan, nil
+	}
 	key := ConvKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := TakeConv(key)
 	// Always take the saved entry: once this request continues the session, the old key no longer
@@ -242,40 +253,15 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		"msgs": describeMessages(chatReq.Messages[:last+1], true), "cacheSize": hitSize,
 	})
 	if conv != nil || resumeID != "" {
-		var attachments []media.PromptBlock
-		following := chatReq.Messages[last+1:]
-		hasTools := len(chatReq.Tools) > 0
-		allowToolsFollow := hasTools && tc.Mode != "none"
-		toolFormat := config.EffectiveToolCallFormat(cfg)
-		text, err := openai.BuildFollowUpPromptWithChoice(following, hasTools, cfg.Workdir, &attachments, toolFormat, tc)
-		promptBytes := len(text)
-		stagedBytes := 0
-		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
-			staged := openai.SanitizeStagedPrompt(text)
-			var path string
-			if path, err = stagePrompt(req.HostCallbackID, cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
-				plan.stagedPaths = append(plan.stagedPaths, path)
-				stagedBytes = len(staged)
-				text = FollowUpHandoffPromptFor(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following), toolFormat)
+		if err := plan.planFollowUp(conv, resumeID, last, tc, ""); err != nil {
+			if conv != nil {
+				RestoreConv(key, conv)
 			} else {
-				media.ReleaseRefs(media.PathsFromBlocks(attachments))
+				SaveSession(key, resumeID)
 			}
+			return nil, err
 		}
-		if err == nil {
-			plan.reuse = conv
-			plan.resumeID = resumeID
-			plan.followPromptBytes = promptBytes
-			plan.followStagedBytes = stagedBytes
-			plan.follow = append([]media.PromptBlock{{"type": "text", "text": text}}, attachments...)
-			plan.mediaRefs = append(plan.mediaRefs, media.PathsFromBlocks(attachments)...)
-			return plan, nil
-		}
-		if conv != nil {
-			RestoreConv(key, conv)
-		} else {
-			SaveSession(key, resumeID)
-		}
-		return nil, err
+		return plan, nil
 	}
 	if tc.Mode == "none" {
 		plan.tools = nil
@@ -284,6 +270,41 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		return nil, err
 	}
 	return plan, nil
+}
+
+func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.ToolChoiceDirective, note string) error {
+	var attachments []media.PromptBlock
+	following := p.messages[last+1:]
+	hasTools := len(p.tools) > 0
+	allowToolsFollow := hasTools && tc.Mode != "none"
+	toolFormat := config.EffectiveToolCallFormat(p.cfg)
+	text, err := openai.BuildFollowUpPromptWithChoice(following, hasTools, p.cfg.Workdir, &attachments, toolFormat, tc)
+	if err == nil && note != "" {
+		text = note + text
+	}
+	promptBytes := len(text)
+	stagedBytes := 0
+	if err == nil && p.cfg.MaxPromptBytes > 0 && len(text) > p.cfg.MaxPromptBytes {
+		staged := openai.SanitizeStagedPrompt(text)
+		var path string
+		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {
+			p.stagedPaths = append(p.stagedPaths, path)
+			stagedBytes = len(staged)
+			text = FollowUpHandoffPromptFor(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following), toolFormat)
+		} else {
+			media.ReleaseRefs(media.PathsFromBlocks(attachments))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	p.reuse = conv
+	p.resumeID = resumeID
+	p.followPromptBytes = promptBytes
+	p.followStagedBytes = stagedBytes
+	p.follow = append([]media.PromptBlock{{"type": "text", "text": text}}, attachments...)
+	p.mediaRefs = append(p.mediaRefs, media.PathsFromBlocks(attachments)...)
+	return nil
 }
 
 func (p *Plan) plannedSessionPath() string {
@@ -319,6 +340,13 @@ func (p *Plan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []
 		conv.idleTTL = p.cfg.ACPSessionIdleTTL
 	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
+		fullPromptStaged := (p.executed == "replay" || (p.executed == "" && p.reuse == nil && p.resumeID == "")) && p.fullStaged != ""
+		if canKeepEmptyRetry(p.messages, fullPromptStaged) {
+			key := RetryKey(p.scope, p.tools, p.messages, true)
+			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "profile": config.ModeACPFat, "key": key[:12], "n": len(p.messages)})
+			PutConv(key, conv)
+			return
+		}
 		pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}

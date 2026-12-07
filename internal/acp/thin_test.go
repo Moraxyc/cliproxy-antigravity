@@ -239,3 +239,70 @@ func TestThinPlanOversizedStageVsError(t *testing.T) {
 		t.Fatalf("expected cached thin session restored after 413, got %+v", restored)
 	}
 }
+
+func TestThinEmptyReplyKeepsSessionForExactRetryAndClosesStagedFull(t *testing.T) {
+	useTempOpenAIStagingDir(t)
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPThin
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 20000
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
+
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client.dead) })
+	conv := &Conv{client: client, sessionID: "sess-thin-empty"}
+
+	turn1, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&thinPlan{scope: thinConvScope(cfg, opts), messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(conv, "first", "", nil, false)
+
+	reqFor := func(next string) pluginabi.ExecutorRequest {
+		return pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"first"},
+			{"role":"user","content":"` + next + `"}
+		]}`)}
+	}
+	p2, err := planThinRequest(reqFor("try-1"), opts, cfg)
+	if err != nil || p2.reuse != conv {
+		t.Fatalf("turn 2 expected reuse, got %+v err=%v", p2, err)
+	}
+	p2.retainConv(p2.reuse, "", "", nil, false)
+
+	other, err := planThinRequest(reqFor("other"), opts, cfg)
+	if err != nil || other.reuse != nil {
+		t.Fatalf("different follow-up should not reuse kept empty-retry session, got %+v err=%v", other, err)
+	}
+	retry, err := planThinRequest(reqFor("try-1"), opts, cfg)
+	if err != nil || retry.reuse != conv {
+		t.Fatalf("exact retry expected reuse, got %+v err=%v", retry, err)
+	}
+	if text := fmt.Sprint(retry.follow[0]["text"]); !strings.HasPrefix(text, emptyRetryNote) {
+		t.Fatalf("expected emptyRetryNote prefix, got %q", text)
+	}
+	if strings.Contains(buf.String(), "sess-thin-empty") {
+		t.Fatalf("kept thin session was closed: %q", buf.String())
+	}
+
+	// Staged fresh full prompt with empty reply still closes the session.
+	big := strings.Repeat("x", 30000)
+	stagedPlan, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"` + big + `"},
+		{"role":"user","content":"next"}
+	]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stagedPlan.Release()
+	buf2 := &syncBuf{}
+	client2 := &acpClient{dead: make(chan struct{}), in: buf2, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client2.dead) })
+	stagedPlan.retainConv(&Conv{client: client2, sessionID: "sess-thin-staged-empty"}, "", "", nil, false)
+	waitForClose(t, buf2, "sess-thin-staged-empty")
+}

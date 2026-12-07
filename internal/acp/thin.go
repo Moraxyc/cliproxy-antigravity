@@ -42,6 +42,7 @@ type thinPlan struct {
 	fullStagedBytes   int
 	followStagedBytes int
 	activeStagedBytes int
+	executedFull      bool
 }
 
 // applyPromptLimit rejects or stages text over max_prompt_bytes: agy acp drops the tail of long inline input.
@@ -146,6 +147,18 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 		}
 		return plan, nil
 	}
+	// A turn that ended with an empty reply is kept under the whole submitted transcript, so only an
+	// exact retry of that turn resumes it. Its session already holds the new messages, but they are
+	// sent again in case agy never read them (for example a staged file that has since been removed).
+	rkey := RetryKey(plan.scope, plan.tools, chatReq.Messages, false)
+	if conv := TakeConv(rkey); conv != nil {
+		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "profile": config.ModeACPThin, "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
+			RestoreConv(rkey, conv)
+			return nil, err
+		}
+		return plan, nil
+	}
 	key := ThinConvKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := TakeConv(key)
 	convDebug(plan.debug, map[string]any{
@@ -154,31 +167,37 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 		"src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1], false),
 	})
 	if conv != nil {
-		var attachments []media.PromptBlock
-		following := chatReq.Messages[last+1:]
-		text, err := openai.BuildFollowUpPrompt(following, len(chatReq.Tools) > 0, cfg.Workdir, &attachments, config.ToolCallFormatJSON)
-		stagedBytes := 0
-		if err == nil {
-			if text, stagedBytes, err = plan.applyPromptLimit(text, len(following), true); err != nil {
-				media.ReleaseRefs(media.PathsFromBlocks(attachments))
-			}
+		if err := plan.planFollowUp(conv, last, ""); err != nil {
+			RestoreConv(key, conv)
+			return nil, err
 		}
-		if err == nil {
-			plan.reuse = conv
-			plan.followStagedBytes = stagedBytes
-			plan.activeStagedBytes = stagedBytes
-			plan.follow = append([]media.PromptBlock{{"type": "text", "text": text}}, attachments...)
-			plan.mediaRefs = append(plan.mediaRefs, media.PathsFromBlocks(attachments)...)
-			return plan, nil
-		}
-		RestoreConv(key, conv)
-		return nil, err
+		return plan, nil
 	}
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
 	}
 	plan.activeStagedBytes = plan.fullStagedBytes
 	return plan, nil
+}
+
+func (p *thinPlan) planFollowUp(conv *Conv, last int, note string) error {
+	var attachments []media.PromptBlock
+	following := p.messages[last+1:]
+	text, err := openai.BuildFollowUpPrompt(following, len(p.tools) > 0, p.cfg.Workdir, &attachments, config.ToolCallFormatJSON)
+	stagedBytes := 0
+	if err == nil {
+		text, stagedBytes, err = p.applyPromptLimit(note+text, len(following), true)
+	}
+	if err != nil {
+		media.ReleaseRefs(media.PathsFromBlocks(attachments))
+		return err
+	}
+	p.reuse = conv
+	p.followStagedBytes = stagedBytes
+	p.activeStagedBytes = stagedBytes
+	p.follow = append([]media.PromptBlock{{"type": "text", "text": text}}, attachments...)
+	p.mediaRefs = append(p.mediaRefs, media.PathsFromBlocks(attachments)...)
+	return nil
 }
 
 func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []openai.ToolCall, isToolCall bool) {
@@ -191,6 +210,13 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 		conv.idleTTL = p.cfg.ACPSessionIdleTTL
 	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
+		fullPromptStaged := (p.reuse == nil || p.executedFull) && p.fullStagedBytes > 0
+		if canKeepEmptyRetry(p.messages, fullPromptStaged) {
+			key := RetryKey(p.scope, p.tools, p.messages, false)
+			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "profile": config.ModeACPThin, "key": key[:12], "n": len(p.messages)})
+			PutConv(key, conv)
+			return
+		}
 		pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}
@@ -283,6 +309,7 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 		if blocks, err = plan.ensureFull(); err != nil {
 			return agytypes.Result{}, nil, err, false
 		}
+		plan.executedFull = true
 		plan.activeStagedBytes = plan.fullStagedBytes
 		info, err := c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), "")
 		if err != nil {

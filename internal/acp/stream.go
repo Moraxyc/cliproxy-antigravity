@@ -121,7 +121,7 @@ func runACPStream(
 	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
 	isToolCall = isToolCall && allowTools
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		closeConvSession(conv)
+		retain(conv, fullResponse, "", toolCalls, false)
 		if stagedBytes != nil {
 			if n := stagedBytes(); n > 0 {
 				out.CloseError(openai.EmptyResponseErrorForStaged(n))

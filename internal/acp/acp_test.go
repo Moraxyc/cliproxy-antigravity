@@ -865,3 +865,181 @@ func TestACPSetConvCacheSizeTrimsImmediatelyAndRacesSafe(t *testing.T) {
 		t.Fatalf("cache exceeded lowered cap after race: len=%d cap=%d", finalLen, finalCap)
 	}
 }
+
+// An empty reply keeps the acp-fat session in memory for an exact retry only (not persisted to disk).
+func TestACPEmptyReplyKeepsSessionForExactRetryOnly(t *testing.T) {
+	ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPFat
+	cfg.Workdir = t.TempDir()
+	cfg.AccountHome = filepath.Join(t.TempDir(), "acct-empty")
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high"}
+
+	turn1, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-4-hydrogen:high","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client.dead) })
+	conv := &Conv{client: client, sessionID: "sess-empty"}
+	(&Plan{scope: ConvScope(cfg, opts), tools: turn1.Tools, messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(conv, "first answer", "", nil, false)
+
+	request := func(next string) pluginabi.ExecutorRequest {
+		return pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:high", Payload: []byte(`{"model":"agy/gemini-4-hydrogen:high","messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"first answer"},
+			{"role":"user","content":"` + next + `"}
+		]}`)}
+	}
+
+	// Turn 2 continues the session, then agy answers with no text.
+	plan2, err := PlanRequest(request("next step"), opts, cfg)
+	if err != nil || plan2.reuse != conv {
+		t.Fatalf("turn 2: expected reuse of sess-empty, got plan=%+v err=%v", plan2, err)
+	}
+	plan2.retainConv(plan2.reuse, "  ", "", nil, false)
+	if got := TakeSavedSession(RetryKey(plan2.scope, plan2.tools, plan2.messages, true)); got != "" {
+		t.Fatalf("empty-reply retry session must not be persisted to disk index, got %q", got)
+	}
+
+	// A different follow-up sharing the prefix must not continue a session that already saw "next step".
+	other, err := PlanRequest(request("something else"), opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.reuse != nil {
+		t.Fatalf("different follow-up resumed the session kept after the empty reply")
+	}
+
+	// The exact retry continues the session and resends the turn with a note.
+	retry, err := PlanRequest(request("next step"), opts, cfg)
+	if err != nil || retry.reuse != conv {
+		t.Fatalf("retry: expected reuse of sess-empty, got plan=%+v err=%v", retry, err)
+	}
+	text := fmt.Sprint(retry.follow[0]["text"])
+	if !strings.HasPrefix(text, emptyRetryNote) || !strings.Contains(text, "next step") || strings.Contains(text, "first answer") {
+		t.Fatalf("retry: expected the note and only the new turn, got %q", text)
+	}
+	if strings.Contains(buf.String(), "sess-empty") {
+		t.Fatalf("the kept session was closed: %q", buf.String())
+	}
+
+	// A successful retry is stored under the normal key for the next turn.
+	retry.retainConv(retry.reuse, "second answer", "", nil, false)
+	next, err := PlanRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen:high", Payload: []byte(`{"model":"agy/gemini-4-hydrogen:high","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"first answer"},
+		{"role":"user","content":"next step"},
+		{"role":"assistant","content":"second answer"},
+		{"role":"user","content":"third"}
+	]}`)}, opts, cfg)
+	if err != nil || next.reuse != conv {
+		t.Fatalf("turn after the retry: expected reuse, got plan=%+v err=%v", next, err)
+	}
+}
+
+func TestACPEmptyFirstTurnAndStagedFullPromptCloseSession(t *testing.T) {
+	ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { ResetSessionIndexForTest("") })
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPFat
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 20000
+	cfg.DisableSystemPromptAppend = true
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
+
+	turn1, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf1 := &syncBuf{}
+	client1 := &acpClient{dead: make(chan struct{}), in: buf1, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client1.dead) })
+	(&Plan{scope: ConvScope(cfg, opts), messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(&Conv{client: client1, sessionID: "sess-first"}, "", "", nil, false)
+	waitForClose(t, buf1, "sess-first")
+
+	big := strings.Repeat("x", 30000)
+	plan, err := PlanRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"` + big + `"},
+		{"role":"user","content":"next step"}
+	]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Release()
+	if plan.reuse != nil || plan.fullStaged == "" {
+		t.Fatalf("expected a staged full prompt on a fresh session, reuse=%v fullStaged=%q", plan.reuse, plan.fullStaged)
+	}
+	buf2 := &syncBuf{}
+	client2 := &acpClient{dead: make(chan struct{}), in: buf2, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client2.dead) })
+	plan.retainConv(&Conv{client: client2, sessionID: "sess-staged"}, "", "", nil, false)
+	waitForClose(t, buf2, "sess-staged")
+	acpConvs.Lock()
+	n := acpConvs.lru.Len()
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("kept %d sessions after empty replies", n)
+	}
+}
+
+func TestACPStreamEmptyReplyKeepsSessionViaRetain(t *testing.T) {
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+	prevEmit, prevClose := openai.StreamEmitChunk, openai.StreamClose
+	t.Cleanup(func() {
+		openai.StreamEmitChunk = prevEmit
+		openai.StreamClose = prevClose
+	})
+	openai.StreamEmitChunk = func(string, []byte) error { return nil }
+	var closeErr error
+	openai.StreamClose = func(_ string, err error) { closeErr = err }
+
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPThin
+	opts := agytypes.Options{NativeModel: "gemini-4-hydrogen"}
+	turnReq := pluginabi.ExecutorRequest{
+		StreamID: "s-empty-retry",
+		Model:    "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"first"},
+			{"role":"user","content":"next"}
+		]}`),
+	}
+	plan, err := planThinRequest(turnReq, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Release()
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client.dead) })
+	conv := &Conv{client: client, sessionID: "sess-stream-empty"}
+
+	runACPStream(
+		context.Background(), turnReq, cfg, opts, config.ToolCallFormatJSON, true, nil,
+		func(context.Context, func(string) error, func(string) error, func(), func() bool) (agytypes.Result, *Conv, error) {
+			return agytypes.Result{Status: "SUCCESS", Response: ""}, conv, nil
+		},
+		plan.retainConv,
+		plan.Release,
+	)
+	if closeErr == nil {
+		t.Fatal("expected empty response stream close error")
+	}
+	if strings.Contains(buf.String(), "sess-stream-empty") {
+		t.Fatalf("streaming empty reply closed kept session: %q", buf.String())
+	}
+	retry, err := planThinRequest(turnReq, opts, cfg)
+	if err != nil || retry.reuse != conv {
+		t.Fatalf("expected streaming retry to reuse kept session, got plan=%+v err=%v", retry, err)
+	}
+}
