@@ -322,7 +322,7 @@ func TestThinTrimDropsMiddleFallsBackToStageAndNoOrphanTools(t *testing.T) {
 		msgs += fmt.Sprintf(`,{"role":"assistant","content":"step %d %s"},{"role":"user","content":"result %d"}`, i, big, i)
 	}
 	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
-	plan, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`]}`)}, opts, cfg)
+	plan, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[` + msgs + `]}`)}, opts, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestThinTrimDropsMiddleFallsBackToStageAndNoOrphanTools(t *testing.T) {
 	// Under the limit nothing changes.
 	cfgUnder := cfg
 	cfgUnder.MaxPromptBytes = len(text) * 10
-	pUnder, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`]}`)}, opts, cfgUnder)
+	pUnder, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[` + msgs + `]}`)}, opts, cfgUnder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func TestThinTrimDropsMiddleFallsBackToStageAndNoOrphanTools(t *testing.T) {
 	cfgHead := cfg
 	cfgHead.MaxPromptBytes = 50000
 	task := strings.Repeat("t", 60000)
-	pHead, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"system","content":"rules"},{"role":"user","content":"`+task+`"},{"role":"assistant","content":"middle"},{"role":"user","content":"NEWEST REQUEST"}]}`)}, opts, cfgHead)
+	pHead, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"system","content":"rules"},{"role":"user","content":"` + task + `"},{"role":"assistant","content":"middle"},{"role":"user","content":"NEWEST REQUEST"}]}`)}, opts, cfgHead)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +380,7 @@ func TestThinTrimDropsMiddleFallsBackToStageAndNoOrphanTools(t *testing.T) {
 		toolMsgs += fmt.Sprintf(`,{"role":"assistant","content":"thinking %d %s","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d"}`, i, big, i, i, i)
 	}
 	toolMsgs += `,{"role":"user","content":"NEWEST REQUEST"}`
-	pTools, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[`+toolMsgs+`],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`)}, opts, cfgTools)
+	pTools, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[` + toolMsgs + `],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`)}, opts, cfgTools)
 	if err != nil {
 		t.Fatal(err)
 	}

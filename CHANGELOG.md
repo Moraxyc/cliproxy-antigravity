@@ -19,6 +19,22 @@ All notable changes to this project will be documented here.
 
 - Preserved silent ACP stream retries when leading deltas were buffered by `StreamGuard` or `ToolStreamFilter` and no SSE chunk had been emitted yet, resetting stream filter state before retry.
 
+## [0.9.0] - 2026-12-07
+
+### Added
+
+- `acp-thin` (`mode: acp` / `acp-thin`) now streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, aligning with upstream (#50). Non-streaming turns in `acp-thin` continue to ignore thought chunks.
+- `max_prompt_action: trim`: in ACP modes (`acp-thin` and `acp-fat`), an oversized full prompt drops the oldest middle messages (after leading `system`/`developer` messages and the first user message, keeping tool call/result pairs intact) and marks the gap, falling back to staging when that cannot fit or attachments are present (#71, based on #48 by @Skeptomenos). Follow-ups and `mode: print` continue to stage.
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl`, and `acp_session_cache_size` now enforce expiry on `TakeConv` lookup, close expired sessions outside the cache lock, track the cache cap under the lock, and apply a lowered `acp_session_cache_size` immediately on config reload (#69, based on #47 by @Skeptomenos).
+
+### Changed
+
+- Staged prompts are now read in one round: handoff prompts in `print`, `acp-thin`, and `acp-fat` (including split system prompts and staged follow-ups) list the exact `read_file` line/byte ranges and instruct `agy` to issue them in parallel, falling back to the short instruction above 64 calls (#67).
+
+### Fixed
+
+- `mode: acp` (`acp-thin` and `acp-fat`): an empty assistant reply on a turn with prior history (unless a fresh session received a staged full prompt) keeps the in-memory session under the full submitted transcript fingerprint so only an exact retry continues it with a short resend note (#70, based on #46 by @Skeptomenos).
+
 ## [0.8.0] - 2026-12-05
 
 ### Changed

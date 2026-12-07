@@ -24,7 +24,7 @@ const (
 )
 
 // Version can be overridden with -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version at build time.
-var Version = "0.8.0"
+var Version = "0.9.0"
 
 const (
 	ModeACP                    = "acp"

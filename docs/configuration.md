@@ -21,7 +21,7 @@ plugins:
       limits_refresh_interval: "1m"  # minimum 10s
       enforce_limits: false
       max_prompt_bytes: 150000       # 0 disables; otherwise >= 16384
-      max_prompt_action: "stage"     # stage | error
+      max_prompt_action: "stage"     # stage | error | trim
       stream_keepalive_interval: "15s" # minimum 15s, or 0s to disable
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
       conv_debug_file: ""
@@ -52,10 +52,14 @@ plugins:
 | `limits_refresh_interval` | `1m` | Cache TTL for `agy usage --json` results (minimum `10s`). Also refreshed after quota errors. |
 | `enforce_limits` | `false` | Rejects requests with retryable HTTP `429` (`agy_quota_exhausted`) when the model's quota group is known exhausted, without spawning `agy`. Off by default because paid plans may fall back to AI credits. |
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
-| `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`) or `error` (non-retryable HTTP `413` `request_scoped` in all modes). |
+| `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`), `error` (non-retryable HTTP `413` `request_scoped` in all modes), or `trim` (in ACP modes, drops the oldest middle messages and marks the gap, falling back to `stage` if it still cannot fit or attachments are present; `print` mode stages). |
 | `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `15s`; `0s` disables). |
-| `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse and JSON tool calls), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, thinking stream, and `tag` tool calls). Requests with `conversation_id` always use `print`. |
+| `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse, streaming `reasoning_content`, and JSON tool calls), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, non-streaming/streaming `reasoning_content`, and `tag` tool calls). Requests with `conversation_id` always use `print`. |
 | `conv_debug_file` | empty | Optional JSONL file path logging ACP session lookup/store fingerprints (contains message excerpts; enable only for short debugging). |
+| `acp_session_idle_ttl` | `30m` | Idle TTL for cached ACP sessions on requests declaring `tools[]` (`10s`–`168h`). Checked on both lookup and insertion. |
+| `acp_oneshot_session_ttl` | `30m` | Idle TTL for cached ACP sessions on tool-less turns (`10s`–`168h`). |
+| `acp_session_cache_size` | `256` | Maximum in-memory cached ACP sessions before LRU eviction (`16`–`10000`). Lowering it trims excess sessions immediately. |
+| `acp_max_workers` | `0` | Optional soft cap on resident `agy acp` processes across accounts (`0` = unlimited). |
 | `accounts_dir` | empty | Directory holding one `agy` home per account. Panel-added accounts go here (`~/.agy-accounts` when empty). |
 | `system_prompt_append` | `true` | In `mode: acp-fat`, passes bridge preamble, client tool instructions, and leading `system`/`developer` messages via `_meta.antigravity.systemPrompt.append` when supported by `agy`. Set `false` to fold everything inline. Ignored in `acp` / `acp-thin`. |
 | `tool_call_format` | `tag` (`json` in `acp-thin`) | Client-side tool-call wire protocol instructed to `agy`: `tag` (zero-escape `<tool_call><arg>` XML blocks) or `json` (fenced ```` ```tool_calls ```` JSON array). Locked to `json` in `acp` / `acp-thin`. |
