@@ -274,7 +274,7 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 		return err
 	}
 	switch pe.Code {
-	case "tos_violation", "agy_authentication_error":
+	case "tos_violation", "agy_authentication_error", pluginabi.ErrorCodeModelNotFound:
 		InvalidateAccountModels(cfg.AccountHome)
 		return err
 	case ErrorCodeVerificationRequired:

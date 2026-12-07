@@ -494,6 +494,22 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	if err := ClassifyWarningReply("⚠ Reminder: check the MIT license header before publishing."); err != nil {
 		t.Fatalf("ordinary license prose misclassified: %v", err)
 	}
+	modelNotFoundBanner := "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+	modelErr := pluginabi.AsError(ClassifyWarningReply(modelNotFoundBanner))
+	if modelErr.Code != pluginabi.ErrorCodeModelNotFound || modelErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("unexpected model-not-found warning classification: %#v", modelErr)
+	}
+	midTurnModelErr := pluginabi.AsError(ClassifyWarningReply("Partial output.\n\n" + modelNotFoundBanner + "\n"))
+	if midTurnModelErr.Code != pluginabi.ErrorCodeModelNotFound || midTurnModelErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("unexpected mid-turn model-not-found warning classification: %#v", midTurnModelErr)
+	}
+	execErr := pluginabi.AsError(ClassifyWarningReply("⚠ agent executor error: generating and executing: unexpected backend state"))
+	if execErr.Code != "agy_execution_error" || execErr.HTTPStatus != http.StatusBadGateway {
+		t.Fatalf("unexpected agent executor error classification: %#v", execErr)
+	}
+	if err := ClassifyWarningReply("⚠ Note: check why an agent executor error happened in the logs."); err != nil {
+		t.Fatalf("ordinary prose mentioning agent executor error misclassified: %v", err)
+	}
 	verErr := pluginabi.AsError(ClassifyWarningReply("⚠ Verification Required"))
 	if verErr.Code != agy.ErrorCodeVerificationRequired || verErr.HTTPStatus != http.StatusForbidden || !verErr.Retryable || !verErr.CredentialScoped {
 		t.Fatalf("unexpected verification warning classification: %#v", verErr)

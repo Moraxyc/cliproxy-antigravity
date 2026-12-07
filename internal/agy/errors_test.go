@@ -274,4 +274,14 @@ func TestHandleExecutionErrorEvictsFailingAccountCatalog(t *testing.T) {
 	if len(homes) != 1 || homes[0] != homeB {
 		t.Fatalf("remaining catalog homes after validation_required on A = %v, want [%s]", homes, homeB)
 	}
+
+	// Reload A and verify model_not_found also evicts only A.
+	if _, _, ok := LoadCatalogWithDiscovererContext(context.Background(), cfgA, stubDiscover); !ok {
+		t.Fatal("expected cfgA catalog reload to succeed")
+	}
+	_ = HandleExecutionError(cfgA, "test-model", pluginabi.NewError(pluginabi.ErrorCodeModelNotFound, "unknown model key MODEL_PLACEHOLDER_M532: model not found", http.StatusNotFound))
+	homes = CatalogHomesForTest()
+	if len(homes) != 1 || homes[0] != homeB {
+		t.Fatalf("remaining catalog homes after model_not_found on A = %v, want [%s]", homes, homeB)
+	}
 }

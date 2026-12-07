@@ -91,7 +91,9 @@ func classifyACPBanner(banner string, strict bool) error {
 		strings.Contains(lower, "credits balance is too low") ||
 		strings.Contains(lower, "authentication expired") ||
 		strings.Contains(lower, " log back in") ||
-		strings.Contains(lower, "resource_exhausted") {
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "unknown model key") ||
+		strings.Contains(lower, "agent executor error:") {
 		return agy.ClassifyError(errors.New(banner), "")
 	}
 	if strict {
@@ -99,6 +101,7 @@ func classifyACPBanner(banner string, strict bool) error {
 	}
 	if agy.IsQuotaExhaustionMessage(banner) ||
 		agy.IsPermissionDeniedMessage(banner) ||
+		strings.Contains(lower, "invalid model selection") ||
 		strings.Contains(lower, "rate limit") ||
 		strings.Contains(lower, "rate_limit") ||
 		strings.Contains(lower, "too many requests") ||
