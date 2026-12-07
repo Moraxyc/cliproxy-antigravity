@@ -104,18 +104,15 @@ func RemoveStagedPrompt(cfg config.Config, path string) {
 
 // FollowUpHandoffPrompt is sent on a continued session, whose opening prompt may have forbidden
 // file access, so it lifts that rule for exactly this file.
-func FollowUpHandoffPrompt(path string, promptBytes int, hasTools bool, toolFormat string) string {
-	return FollowUpHandoffPromptFor(path, promptBytes, hasTools, false, toolFormat)
+func FollowUpHandoffPrompt(path, staged string, hasTools bool, toolFormat string) string {
+	return FollowUpHandoffPromptFor(path, staged, hasTools, false, toolFormat)
 }
 
-func FollowUpHandoffPromptFor(path string, promptBytes int, hasTools, hasMedia bool, toolFormat string) string {
+func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool, toolFormat string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", promptBytes, path)
-	if hasMedia {
-		b.WriteString("For this turn only, you may read that file and any staged media attachments referenced inside it, overriding the earlier rule against reading files. Read the request file in full with your file-reading tool, using offset/limit until you have consumed every line. Do not read any other file.\n")
-	} else {
-		b.WriteString("For this turn only, you may read exactly that one file, overriding the earlier rule against reading files. Read it in full with your file-reading tool, using offset/limit until you have consumed every line. Do not read any other file.\n")
-	}
+	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", len(staged), path)
+	b.WriteString("For this turn only, the bridge wrote this file, overriding the earlier rule against reading files.\n")
+	openai.WriteReadPlan(&b, path, staged, hasMedia)
 	b.WriteString("This file continues this conversation: treat its messages as if they had been sent inline, then answer the latest user request.\n")
 	if hasTools {
 		if toolFormat == config.ToolCallFormatJSON {

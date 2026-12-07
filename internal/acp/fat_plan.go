@@ -102,9 +102,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 		stagedBytes = len(staged)
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, len(staged), hasTools, hasMedia, toolFormat)
+			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, staged, hasTools, hasMedia, toolFormat)
 		} else {
-			text = openai.FileHandoffPromptFor(stagedPath, len(staged), hasTools, hasMedia, toolFormat)
+			text = openai.FileHandoffPromptFor(stagedPath, staged, hasTools, hasMedia, toolFormat)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
@@ -256,7 +256,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 			if path, err = stagePrompt(req.HostCallbackID, cfg, opts, staged, len(following), len(chatReq.Tools)); err == nil {
 				plan.stagedPaths = append(plan.stagedPaths, path)
 				stagedBytes = len(staged)
-				text = FollowUpHandoffPrompt(path, len(staged), allowToolsFollow, toolFormat)
+				text = FollowUpHandoffPromptFor(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following), toolFormat)
 			} else {
 				media.ReleaseRefs(media.PathsFromBlocks(attachments))
 			}

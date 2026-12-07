@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -215,15 +216,15 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 }
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
-	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false, config.ToolCallFormatTag)
+	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false, config.ToolCallFormatTag)
 	if strings.Contains(withoutTools, "tool_call") {
 		t.Fatalf("did not expect tool_call instructions when hasTools=false: %s", withoutTools)
 	}
-	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatTag)
+	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true, config.ToolCallFormatTag)
 	if !strings.Contains(withTools, "<tool_call>") {
 		t.Fatalf("expected <tool_call> instructions when hasTools=true: %s", withTools)
 	}
-	withJSONTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true, config.ToolCallFormatJSON)
+	withJSONTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true, config.ToolCallFormatJSON)
 	if !strings.Contains(withJSONTools, "tool_calls") {
 		t.Fatalf("expected tool_calls instructions in json mode: %s", withJSONTools)
 	}
@@ -251,7 +252,7 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), 1234, true, config.ToolCallFormatTag)
+	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), "hi\n", true, config.ToolCallFormatTag)
 	if !strings.Contains(handoff, "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
@@ -308,12 +309,12 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatalf("split with-tools prompt used wrong read policy:\n%s", splitWithTools)
 	}
 
-	for _, fn := range []func(string, int, bool, string) string{FileHandoffPrompt, FileHandoffPromptSystemSplit} {
-		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", 100, false, config.ToolCallFormatTag)
+	for _, fn := range []func(string, string, bool, string) string{FileHandoffPrompt, FileHandoffPromptSystemSplit} {
+		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), false, config.ToolCallFormatTag)
 		if !strings.Contains(noToolsHandoff, HandoffHostBoundary(false)) {
 			t.Fatalf("no-tools handoff missing strict boundary:\n%s", noToolsHandoff)
 		}
-		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", 100, true, config.ToolCallFormatTag)
+		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), true, config.ToolCallFormatTag)
 		if !strings.Contains(withToolsHandoff, HandoffHostBoundary(true)) || strings.Contains(withToolsHandoff, HandoffHostBoundary(false)) {
 			t.Fatalf("with-tools handoff has conflicting boundary:\n%s", withToolsHandoff)
 		}
@@ -455,5 +456,56 @@ func TestRemoveStagedPromptCleansActiveDirAfterOverrideChange(t *testing.T) {
 	RemoveStagedPrompt(path)
 	if entries, err := os.ReadDir(origRoot); err != nil || len(entries) != 0 {
 		t.Fatalf("original staging root not empty after override change: entries=%v err=%v", entries, err)
+	}
+}
+
+// The handoff lists read_file ranges that cover every line once, each within agy's per-call limits.
+func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 3000; i++ {
+		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", i%300))
+	}
+	long := strings.Repeat("y", 100000)
+	text := b.String() + long + "\n" + "tail\n"
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+
+	next, longParts := 1, 0
+	for _, c := range stagedReadChunks(text) {
+		if c.start == 3001 {
+			if c.end != 3001 || c.offset != longParts*agyReadMaxBytes {
+				t.Fatalf("unexpected split chunk %+v", c)
+			}
+			longParts++
+			if c.offset+agyReadMaxBytes >= len("3001: ")+len(long)+1 {
+				next = c.start + 1
+			}
+			continue
+		}
+		if c.start != next || c.end < c.start || c.end-c.start+1 > agyReadMaxLines {
+			t.Fatalf("chunk %+v does not continue at line %d within %d lines", c, next, agyReadMaxLines)
+		}
+		size := 0
+		for n := c.start; n <= c.end; n++ {
+			size += len(fmt.Sprint(n)) + 2 + len(lines[n-1]) + 1
+		}
+		if size > agyReadMaxBytes {
+			t.Fatalf("chunk %+v renders %d bytes, over %d", c, size, agyReadMaxBytes)
+		}
+		next = c.end + 1
+	}
+	if next != len(lines)+1 || longParts != 3 {
+		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
+	}
+	handoff := FileHandoffPromptFor("/tmp/p.txt", text, true, false, config.ToolCallFormatJSON)
+	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
+		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
+	}
+	splitHandoff := FileHandoffPromptSystemSplitFor("/tmp/p.txt", text, true, true, config.ToolCallFormatTag)
+	if !strings.Contains(splitHandoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(splitHandoff, "staged media attachments") {
+		t.Fatalf("split media handoff misses explicit read plan or media allowance:\n%s", splitHandoff)
+	}
+	huge := strings.Repeat("\n", (maxReadPlanCalls+1)*agyReadMaxLines)
+	if handoff := FileHandoffPromptFor("/tmp/p.txt", huge, true, false, config.ToolCallFormatJSON); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
+		t.Fatalf("oversized read plan was not replaced by the short instruction (%d bytes)", len(handoff))
 	}
 }

@@ -181,11 +181,11 @@ func TestACPStagedAndFollowUpHandoffScopeToolsBoundary(t *testing.T) {
 		t.Fatalf("non-split handoff missing tool-aware boundary:\n%s", handoff)
 	}
 
-	followNoTools := FollowUpHandoffPrompt(stagedPath, len(stagedRaw), false, config.ToolCallFormatTag)
+	followNoTools := FollowUpHandoffPrompt(stagedPath, staged, false, config.ToolCallFormatTag)
 	if !strings.Contains(followNoTools, openai.HandoffHostBoundary(false)) {
 		t.Fatalf("follow-up no-tools handoff missing strict boundary:\n%s", followNoTools)
 	}
-	followWithTools := FollowUpHandoffPrompt(stagedPath, len(stagedRaw), true, config.ToolCallFormatTag)
+	followWithTools := FollowUpHandoffPrompt(stagedPath, staged, true, config.ToolCallFormatTag)
 	if !strings.Contains(followWithTools, openai.HandoffHostBoundary(true)) || strings.Contains(followWithTools, openai.HandoffHostBoundary(false)) {
 		t.Fatalf("follow-up with-tools handoff has conflicting boundary:\n%s", followWithTools)
 	}
