@@ -298,8 +298,8 @@ func Parse(raw []byte) (Config, error) {
 			cfg.MaxPromptBytes = parsed
 		case "max_prompt_action":
 			action := strings.ToLower(value)
-			if action != PromptActionStage && action != PromptActionError {
-				return Config{}, fmt.Errorf("line %d: max_prompt_action must be stage or error", lineNo)
+			if action != PromptActionStage && action != PromptActionError && action != PromptActionTrim {
+				return Config{}, fmt.Errorf("line %d: max_prompt_action must be stage, error, or trim", lineNo)
 			}
 			cfg.MaxPromptAction = action
 		case "stream_keepalive_interval":

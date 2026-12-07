@@ -409,3 +409,13 @@ func TestParseACPMaxWorkers(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMaxPromptActionTrim(t *testing.T) {
+	cfg, err := Parse([]byte("max_prompt_action: trim\n"))
+	if err != nil || cfg.MaxPromptAction != PromptActionTrim {
+		t.Fatalf("trim not accepted: %v %q", err, cfg.MaxPromptAction)
+	}
+	if _, err := Parse([]byte("max_prompt_action: shorten\n")); err == nil {
+		t.Fatal("unknown action accepted")
+	}
+}

@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 )
 
@@ -123,4 +126,60 @@ func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool, tool
 	}
 	b.WriteString(openai.HandoffHostBoundaryFor(hasTools, hasMedia))
 	return b.String()
+}
+
+// trimMiddleForACP fits a full ACP prompt under limit by dropping the oldest messages after the
+// leading system/developer messages and the first user message (usually the task), and inserting one
+// note at the gap. The newest messages stay complete. It returns ("", "", 0, nil) when no amount
+// of dropping fits, so the caller can stage the untrimmed prompt instead.
+func trimMiddleForACP(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, limit int, splitSystem bool, toolFormat string) (systemPrompt, userPrompt string, dropped int, err error) {
+	msgs := chatReq.Messages
+	head := 0
+	for head < len(msgs) && openai.CanonRole(msgs[head].Role) == "system" {
+		head++
+	}
+	if head < len(msgs) {
+		head++
+	}
+	droppable := len(msgs) - head - 1 // always keep the newest message
+	if droppable < 1 {
+		return "", "", 0, nil
+	}
+	build := func(drop int) (string, string, int, error) {
+		// Never start the kept tail on tool results whose tool call was dropped; drop them too.
+		for head+drop < len(msgs)-1 && openai.CanonRole(msgs[head+drop].Role) == "tool" {
+			drop++
+		}
+		note, err := json.Marshal(fmt.Sprintf("[%d earlier messages were omitted here to fit the agy input limit. The newest messages follow in full.]", drop))
+		if err != nil {
+			return "", "", 0, err
+		}
+		trimmed := chatReq
+		trimmed.Messages = append(append(append([]openai.Message(nil), msgs[:head]...), openai.Message{Role: "user", Content: note}), msgs[head+drop:]...)
+		var none []media.PromptBlock
+		if splitSystem {
+			sysP, usrP, err := openai.BuildChatPromptSplit(trimmed, cfg.Workdir, &none, toolFormat)
+			if err == nil && sysP != "" {
+				sysP = cfg.SanitizeSystemPrompt(sysP)
+			}
+			return sysP, usrP, drop, err
+		}
+		text, err := openai.BuildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none, toolFormat)
+		return "", text, drop, err
+	}
+	// Binary search for the fewest dropped messages that fit.
+	bestSys, bestUsr, bestDrop := "", "", 0
+	for lo, hi := 1, droppable; lo <= hi; {
+		mid := (lo + hi) / 2
+		sysP, usrP, dropped, err := build(mid)
+		if err != nil {
+			return "", "", 0, err
+		}
+		if len(usrP) <= limit {
+			bestSys, bestUsr, bestDrop, hi = sysP, usrP, dropped, mid-1
+		} else {
+			lo = mid + 1
+		}
+	}
+	return bestSys, bestUsr, bestDrop, nil
 }

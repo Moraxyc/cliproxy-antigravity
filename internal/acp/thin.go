@@ -87,6 +87,17 @@ func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	if limit := p.cfg.MaxPromptBytes; p.cfg.MaxPromptAction == config.PromptActionTrim && limit > 0 && len(prompt) > limit && len(attachments) == 0 {
+		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
+		_, trimmed, dropped, trimErr := trimMiddleForACP(p.chatReq, p.opts, p.cfg, limit, false, config.ToolCallFormatJSON)
+		if trimErr != nil {
+			return nil, nil, 0, trimErr
+		}
+		if dropped > 0 {
+			pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("trimmed oversized acp-thin prompt (%d -> %d bytes, max_prompt_bytes=%d, dropped %d of %d messages, tools=%d, model=%s)", len(prompt), len(trimmed), limit, dropped, len(p.chatReq.Messages), len(p.tools), p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(trimmed), "max_prompt_bytes": limit, "dropped_messages": dropped, "model": p.opts.NativeModel})
+			prompt = trimmed
+		}
+	}
 	prompt, stagedBytes, err := p.applyPromptLimit(prompt, len(p.chatReq.Messages), false)
 	if err != nil {
 		media.ReleaseRefs(media.PathsFromBlocks(attachments))

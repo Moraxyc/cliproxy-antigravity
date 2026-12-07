@@ -1043,3 +1043,100 @@ func TestACPStreamEmptyReplyKeepsSessionViaRetain(t *testing.T) {
 		t.Fatalf("expected streaming retry to reuse kept session, got plan=%+v err=%v", retry, err)
 	}
 }
+
+func TestACPFatTrimDropsMiddleFallbackToStageAndNoOrphanTools(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPFat
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 100000
+	cfg.MaxPromptAction = config.PromptActionTrim
+	opts := agytypes.Options{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"system","content":"rules"},{"role":"user","content":"the task"}`
+	for i := 0; i < 20; i++ {
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"step %d %s"},{"role":"user","content":"result %d"}`, i, big, i)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	body := `{"model":"agy/gemini-4-neon:high","messages":[` + msgs + `]}`
+	chatReq, err := openai.DecodeRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, split := range []bool{false, true} {
+		blocks, sysPrompt, paths, stagedPath, err := BuildBlocksFor(chatReq, opts, cfg, split)
+		if err != nil {
+			t.Fatal(err)
+		}
+		media.ReleaseRefs(paths)
+		if stagedPath != "" {
+			RemoveStagedPrompt(cfg, stagedPath)
+			t.Fatalf("split=%v expected trimmed inline prompt, staged at %s", split, stagedPath)
+		}
+		text := fmt.Sprint(blocks[0]["text"])
+		if len(text) > cfg.MaxPromptBytes {
+			t.Fatalf("split=%v trimmed prompt is %d bytes (limit %d)", split, len(text), cfg.MaxPromptBytes)
+		}
+		combined := sysPrompt + "\n" + text
+		for _, want := range []string{"rules", "the task", "NEWEST REQUEST", "result 19", "omitted"} {
+			if !strings.Contains(combined, want) {
+				t.Fatalf("split=%v trimmed prompt lost %q", split, want)
+			}
+		}
+		if strings.Contains(combined, "step 0 ") {
+			t.Fatalf("split=%v oldest middle message should have been dropped", split)
+		}
+	}
+
+	// When head+newest cannot fit, acp-fat stages the untrimmed prompt to cpa-stage.
+	cfg.MaxPromptBytes = 50000
+	task := strings.Repeat("t", 60000)
+	headReq, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"system","content":"rules"},{"role":"user","content":"` + task + `"},{"role":"assistant","content":"middle"},{"role":"user","content":"NEWEST REQUEST"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, _, paths, stagedPath, err := BuildBlocksFor(headReq, opts, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.ReleaseRefs(paths)
+	defer RemoveStagedPrompt(cfg, stagedPath)
+	if stagedPath == "" || !strings.Contains(fmt.Sprint(blocks[0]["text"]), "READ THIS FIRST") {
+		t.Fatalf("expected fallback to staged handoff, got stagedPath=%q", stagedPath)
+	}
+	stagedRaw, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stagedRaw), "NEWEST REQUEST") || !strings.Contains(string(stagedRaw), "middle") || strings.Contains(string(stagedRaw), "omitted") {
+		t.Fatal("staged fallback file should contain full untrimmed history")
+	}
+
+	// Kept tail must never start on orphaned tool results.
+	cfg.MaxPromptBytes = 60000
+	toolMsgs := `{"role":"user","content":"the task"}`
+	for i := 0; i < 6; i++ {
+		toolMsgs += fmt.Sprintf(`,{"role":"assistant","content":"thinking %d %s","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d"}`, i, big, i, i, i)
+	}
+	toolMsgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	toolReq, err := openai.DecodeRequest([]byte(`{"model":"agy/gemini-4-neon:high","messages":[` + toolMsgs + `],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolBlocks, _, toolPaths, toolStaged, err := BuildBlocksFor(toolReq, opts, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.ReleaseRefs(toolPaths)
+	if toolStaged != "" {
+		RemoveStagedPrompt(cfg, toolStaged)
+		t.Fatalf("expected inline trimmed prompt, staged at %s", toolStaged)
+	}
+	toolText := fmt.Sprint(toolBlocks[0]["text"])
+	after := toolText[strings.Index(toolText, "omitted"):]
+	next := strings.Index(after, " role=")
+	if next < 0 || strings.HasPrefix(after[next:], " role=tool") {
+		t.Fatalf("kept history starts with an orphaned tool result:\n%.400s", after)
+	}
+}

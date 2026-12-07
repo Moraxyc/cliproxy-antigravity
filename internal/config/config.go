@@ -33,6 +33,7 @@ const (
 	ModePrint                  = "print"
 	PromptActionStage          = "stage"
 	PromptActionError          = "error"
+	PromptActionTrim           = "trim"
 	DefaultMaxPromptBytes      = 150000
 	DefaultStreamKeepalive     = "15s"
 	MinStreamKeepalive         = 15 * time.Second
@@ -53,7 +54,7 @@ type Config struct {
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
 	AccountsDir                string
-	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage" or "error") to
+	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error", or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
 	// inline prompt truncation cliff); set to 0 to disable.
 	MaxPromptBytes            int

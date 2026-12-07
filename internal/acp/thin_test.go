@@ -306,3 +306,92 @@ func TestThinEmptyReplyKeepsSessionForExactRetryAndClosesStagedFull(t *testing.T
 	stagedPlan.retainConv(&Conv{client: client2, sessionID: "sess-thin-staged-empty"}, "", "", nil, false)
 	waitForClose(t, buf2, "sess-thin-staged-empty")
 }
+
+func TestThinTrimDropsMiddleFallsBackToStageAndNoOrphanTools(t *testing.T) {
+	useTempOpenAIStagingDir(t)
+	cfg := config.Default()
+	cfg.Mode = config.ModeACPThin
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 100000
+	cfg.MaxPromptAction = config.PromptActionTrim
+	opts := agytypes.Options{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"system","content":"rules"},{"role":"user","content":"the task"}`
+	for i := 0; i < 20; i++ {
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"step %d %s"},{"role":"user","content":"result %d"}`, i, big, i)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	plan, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Release()
+	text := fmt.Sprint(plan.full[0]["text"])
+	if len(text) > cfg.MaxPromptBytes || len(plan.staged) != 0 {
+		t.Fatalf("prompt is %d bytes (limit %d), staged=%v", len(text), cfg.MaxPromptBytes, plan.staged)
+	}
+	for _, want := range []string{"rules", "the task", "NEWEST REQUEST", "result 19", "omitted"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("trimmed prompt lost %q", want)
+		}
+	}
+	if strings.Contains(text, "step 0 ") {
+		t.Fatal("the oldest middle message should have been dropped")
+	}
+
+	// Under the limit nothing changes.
+	cfgUnder := cfg
+	cfgUnder.MaxPromptBytes = len(text) * 10
+	pUnder, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`]}`)}, opts, cfgUnder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pUnder.Release()
+	if strings.Contains(fmt.Sprint(pUnder.full[0]["text"]), "omitted") {
+		t.Fatal("trimmed a prompt that fits")
+	}
+
+	// Head + newest over limit falls back to private temp staging of the full untrimmed prompt.
+	cfgHead := cfg
+	cfgHead.MaxPromptBytes = 50000
+	task := strings.Repeat("t", 60000)
+	pHead, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"system","content":"rules"},{"role":"user","content":"`+task+`"},{"role":"assistant","content":"middle"},{"role":"user","content":"NEWEST REQUEST"}]}`)}, opts, cfgHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pHead.Release()
+	if len(pHead.staged) != 1 || !strings.Contains(fmt.Sprint(pHead.full[0]["text"]), "READ THIS FIRST") {
+		t.Fatalf("expected staged handoff, got staged=%v", pHead.staged)
+	}
+	staged, err := os.ReadFile(pHead.staged[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(staged), "middle") || strings.Contains(string(staged), "omitted") {
+		t.Fatal("staged fallback should keep full untrimmed history")
+	}
+
+	// Kept tail must not start on an orphaned tool result.
+	cfgTools := cfg
+	cfgTools.MaxPromptBytes = 60000
+	toolMsgs := `{"role":"user","content":"the task"}`
+	for i := 0; i < 6; i++ {
+		toolMsgs += fmt.Sprintf(`,{"role":"assistant","content":"thinking %d %s","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d"}`, i, big, i, i, i)
+	}
+	toolMsgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	pTools, err := planThinRequest(pluginabi.ExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[`+toolMsgs+`],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`)}, opts, cfgTools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pTools.Release()
+	toolText := fmt.Sprint(pTools.full[0]["text"])
+	if len(pTools.staged) != 0 || !strings.Contains(toolText, "omitted") || !strings.Contains(toolText, "NEWEST REQUEST") {
+		t.Fatalf("expected inline trimmed prompt, staged=%v", pTools.staged)
+	}
+	after := toolText[strings.Index(toolText, "omitted"):]
+	next := strings.Index(after, " role=")
+	if next < 0 || strings.HasPrefix(after[next:], " role=tool") {
+		t.Fatalf("kept history starts with an orphaned tool result:\n%.400s", after)
+	}
+}

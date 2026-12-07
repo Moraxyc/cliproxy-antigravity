@@ -88,6 +88,21 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 	if splitSystem && cfg.MaxPromptBytes > 0 && len(systemPrompt) > cfg.MaxPromptBytes {
 		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("acp-fat systemPrompt.append is %d bytes (> max_prompt_bytes=%d, messages=%d, tools=%d, model=%s); user prompt stays inline unless it also exceeds max_prompt_bytes", len(systemPrompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "system_prompt_bytes": len(systemPrompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
 	}
+	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == config.PromptActionTrim && len(prompt) > cfg.MaxPromptBytes && len(attachments) == 0 {
+		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
+		trimmedSys, trimmedUsr, dropped, trimErr := trimMiddleForACP(chatReq, opts, cfg, cfg.MaxPromptBytes, splitSystem, toolFormat)
+		if trimErr != nil {
+			return nil, "", nil, "", 0, 0, trimErr
+		}
+		if dropped > 0 {
+			pluginabi.HostLog(callbackID, "info", fmt.Sprintf("trimmed oversized acp prompt (%d -> %d bytes, max_prompt_bytes=%d, dropped %d of %d messages, tools=%d, model=%s)", len(prompt), len(trimmedUsr), cfg.MaxPromptBytes, dropped, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "prompt_bytes": len(trimmedUsr), "max_prompt_bytes": cfg.MaxPromptBytes, "dropped_messages": dropped, "model": opts.NativeModel})
+			if splitSystem {
+				systemPrompt = trimmedSys
+			}
+			prompt = trimmedUsr
+			promptBytes = len(prompt)
+		}
+	}
 	text := prompt
 	hasMedia := openai.RequestHasMedia(chatReq)
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
