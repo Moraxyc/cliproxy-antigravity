@@ -19,6 +19,23 @@ All notable changes to this project will be documented here.
 
 - Preserved silent ACP stream retries when leading deltas were buffered by `StreamGuard` or `ToolStreamFilter` and no SSE chunk had been emitted yet, resetting stream filter state before retry.
 
+## [0.10.0] - 2026-12-08
+
+### Added
+
+- Gemini requests declaring Google Search (`googleSearch`, `google_search`, `googleSearchRetrieval`, or `google_search_retrieval` in `OriginalRequest`, including Gemini CLI's `{"request": {...}}` envelope) now permit `agy`'s built-in `search_web` tool in the prompt and isolate ACP sessions with `\x00web-search` in `ConvScope` across `acp-thin` and `acp-fat`, while keeping `ExecutorOutputFormats` on `chat-completions` without writing global `hooks.json` files (adapted from #66, by @seiry).
+
+### Fixed
+
+- Unified client-side tool calling across `print`, `acp` / `acp-thin`, and `acp-fat` on Anthropic's verbatim `<function_calls>` (`<invoke>`/`<parameter>`) format with top-level JSON Schema broad-kind validation (object, array, or scalar; clients still validate exact scalar types and nested values) and tag-format assistant `tool_calls` history replay (#53, by @maxdewald).
+- Quota fetches (`agy usage`) now detect `VALIDATION_REQUIRED` challenges on both `stdout` and `stderr` (including exit `0` and JSON decode failures), trace validated Google continuation URLs, supersede stale cached quota in `quota.fetch` with non-retryable HTTP `403` (`agy_validation_required`), and expose `code` and `verification_url` in `/v0/management/agy/{accounts,limits}` and the accounts page UI (#73).
+- Aligned Antigravity `429` balance-exhaustion classification with CLIProxyAPI `v8.1.18` (`INSUFFICIENT_G1_CREDITS_BALANCE`, `PREPAID_BALANCE_EXHAUSTED`, `PREPAID_BALANCE_EXCEEDED`, `INSUFFICIENT_CREDITS`, `CREDITS_EXHAUSTED`, plus prepaid/credits phrases in both CLI errors and ACP inline `⚠` banners), skipping single-model-group runtime exhaustion when `CredentialScoped` is set.
+- Fixed `ExtractRetryAfterSeconds` to handle quote/bracket boundaries and decimal durations without truncating, and to take the maximum retry delay across multiple reset hints in the same `429` error.
+
+### Removed
+
+- Removed the `tool_call_format` config option, the model-side JSON tool-call parser, and the legacy `<tool_call><arg>` protocol (#53). Start a fresh ACP session if a session primed before the upgrade keeps emitting the previous format.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
