@@ -83,29 +83,33 @@ func ToolChoiceInstruction(tc ToolChoiceDirective, hasTools bool) string {
 	return ""
 }
 
-// EffectiveDeclaredTools resolves declared tool names, schemas, and whether tool
-// extraction is enabled for the request payload after applying tool_choice.
-func EffectiveDeclaredTools(payload []byte) ([]string, ToolSchemaMap, bool) {
+// EffectiveTools resolves the declared tool specs enabled for tool extraction
+// on the request payload after applying tool_choice.
+func EffectiveTools(payload []byte) []json.RawMessage {
 	var req struct {
 		Tools      []json.RawMessage `json:"tools"`
 		ToolChoice any               `json:"tool_choice"`
 	}
 	if err := json.Unmarshal(payload, &req); err != nil || len(req.Tools) == 0 {
-		return nil, nil, false
+		return nil
 	}
 	tc, err := ParseToolChoice(req.ToolChoice, req.Tools)
 	if err == nil && tc.Mode == "none" {
-		return nil, nil, false
+		return nil
 	}
-	names := ToolNamesFromSpecs(req.Tools)
-	schemas := ToolSchemasFromSpecs(req.Tools)
 	if err == nil && tc.Mode == "function" && tc.FunctionName != "" {
-		names = []string{tc.FunctionName}
-		if s, ok := schemas[tc.FunctionName]; ok {
-			schemas = ToolSchemaMap{tc.FunctionName: s}
-		} else {
-			schemas = nil
+		filtered := make([]json.RawMessage, 0, 1)
+		for _, raw := range req.Tools {
+			var tool struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			}
+			if json.Unmarshal(raw, &tool) == nil && tool.Function.Name == tc.FunctionName {
+				filtered = append(filtered, raw)
+			}
 		}
+		return filtered
 	}
-	return names, schemas, len(req.Tools) > 0
+	return req.Tools
 }

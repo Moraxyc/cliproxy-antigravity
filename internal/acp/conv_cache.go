@@ -239,7 +239,6 @@ func fatConvScope(cfg config.Config, opts agytypes.Options) string {
 	if sk := cfg.SensitiveConfigKey(); sk != "" {
 		scope += "\x00sens=" + sk
 	}
-	scope += "\x00tools=" + config.EffectiveToolCallFormat(cfg)
 	return scope
 }
 

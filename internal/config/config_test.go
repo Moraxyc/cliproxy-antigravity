@@ -283,22 +283,6 @@ func TestParsePluginConfigLimitsAndModeAndAccountsDir(t *testing.T) {
 	if _, err := Parse([]byte("accounts_dir: " + file + "\n")); err == nil {
 		t.Fatal("expected error for accounts_dir pointing at a file")
 	}
-
-	cfgDefault, err := Parse(nil)
-	if err != nil || EffectiveToolCallFormat(cfgDefault) != ToolCallFormatTag {
-		t.Fatalf("default tool_call_format = %q, err=%v", EffectiveToolCallFormat(cfgDefault), err)
-	}
-	cfgJSON, err := Parse([]byte("tool_call_format: json\n"))
-	if err != nil || EffectiveToolCallFormat(cfgJSON) != ToolCallFormatJSON {
-		t.Fatalf("top-level json: cfg=%q err=%v", cfgJSON.ToolCallFormat, err)
-	}
-	cfgNested, err := Parse([]byte("antigravity:\n  tool-call-format: json\n"))
-	if err != nil || EffectiveToolCallFormat(cfgNested) != ToolCallFormatJSON {
-		t.Fatalf("nested json: cfg=%q err=%v", cfgNested.ToolCallFormat, err)
-	}
-	if _, err := Parse([]byte("tool_call_format: yaml\n")); err == nil {
-		t.Fatal("expected error for invalid tool_call_format")
-	}
 }
 
 func TestACPModesThinAndFat(t *testing.T) {
@@ -309,16 +293,12 @@ func TestACPModesThinAndFat(t *testing.T) {
 		isACP    bool
 		isThin   bool
 		isFat    bool
-		wantFmt  string
 	}{
-		{"", ModePrint, ModePrint, false, false, false, ToolCallFormatTag},
-		{"mode: print\n", ModePrint, ModePrint, false, false, false, ToolCallFormatTag},
-		{"mode: acp\n", ModeACP, ModeACPThin, true, true, false, ToolCallFormatJSON},
-		{"mode: acp-thin\n", ModeACPThin, ModeACPThin, true, true, false, ToolCallFormatJSON},
-		{"mode: acp-fat\n", ModeACPFat, ModeACPFat, true, false, true, ToolCallFormatTag},
-		{"mode: acp-fat\ntool_call_format: json\n", ModeACPFat, ModeACPFat, true, false, true, ToolCallFormatJSON},
-		{"mode: acp-thin\ntool_call_format: tag\n", ModeACPThin, ModeACPThin, true, true, false, ToolCallFormatJSON},
-		{"mode: acp\ntool_call_format: tag\n", ModeACP, ModeACPThin, true, true, false, ToolCallFormatJSON},
+		{"", ModePrint, ModePrint, false, false, false},
+		{"mode: print\n", ModePrint, ModePrint, false, false, false},
+		{"mode: acp\n", ModeACP, ModeACPThin, true, true, false},
+		{"mode: acp-thin\n", ModeACPThin, ModeACPThin, true, true, false},
+		{"mode: acp-fat\n", ModeACPFat, ModeACPFat, true, false, true},
 	}
 	for _, tc := range cases {
 		cfg, err := Parse([]byte(tc.raw))
@@ -327,9 +307,6 @@ func TestACPModesThinAndFat(t *testing.T) {
 		}
 		if cfg.Mode != tc.wantMode || cfg.EffectiveMode() != tc.wantEff || cfg.IsACP() != tc.isACP || cfg.IsACPThin() != tc.isThin || cfg.IsACPFat() != tc.isFat {
 			t.Fatalf("Parse(%q) mode flags mismatch: %+v", tc.raw, cfg)
-		}
-		if got := EffectiveToolCallFormat(cfg); got != tc.wantFmt {
-			t.Fatalf("EffectiveToolCallFormat(%q) = %q, want %q", tc.raw, got, tc.wantFmt)
 		}
 	}
 
@@ -357,12 +334,12 @@ func TestACPModesThinAndFat(t *testing.T) {
 	prevOut := log.Writer()
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(prevOut)
-	_, err := Parse([]byte("mode: acp-thin\nsystem_prompt_append: true\ntool_call_format: tag\nsensitive_words:\n  - secret\n"))
+	_, err := Parse([]byte("mode: acp-thin\nsystem_prompt_append: true\nsensitive_words:\n  - secret\n"))
 	if err != nil {
 		t.Fatalf("thin with fat-only options should parse with warning: %v", err)
 	}
 	logged := logBuf.String()
-	for _, want := range []string{"ignores acp-fat-only settings", "system_prompt_append", "tool_call_format=tag", "sensitive_*"} {
+	for _, want := range []string{"ignores acp-fat-only settings", "system_prompt_append", "sensitive_*"} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("warning log missing %q:\n%s", want, logged)
 		}

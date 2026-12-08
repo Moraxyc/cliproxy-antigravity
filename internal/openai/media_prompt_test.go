@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 )
 
@@ -19,7 +18,7 @@ func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	}
 
 	// Print mode stages the attachment with @path and uses the media read policy.
-	prompt, err := BuildChatPromptWithAttachments(req, "", workdir, false, nil, config.ToolCallFormatJSON)
+	prompt, err := BuildChatPromptWithAttachments(req, "", workdir, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +34,7 @@ func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 
 	// ACP mode (non-split) also uses the media read policy alongside resource_link.
 	var attachments []media.PromptBlock
-	acpPrompt, err := BuildChatPromptWithAttachments(req, "", workdir, false, &attachments, config.ToolCallFormatJSON)
+	acpPrompt, err := BuildChatPromptWithAttachments(req, "", workdir, false, &attachments)
 	t.Cleanup(func() { media.ReleaseAndClearAttachments(&attachments) })
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +48,7 @@ func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 
 	// ACP split system prompt uses the hybrid media policy.
 	var splitAttachments []media.PromptBlock
-	sysPrompt, _, err := BuildChatPromptSplit(req, workdir, &splitAttachments, config.ToolCallFormatTag)
+	sysPrompt, _, err := BuildChatPromptSplit(req, workdir, &splitAttachments)
 	t.Cleanup(func() { media.ReleaseAndClearAttachments(&splitAttachments) })
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +66,7 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err := BuildChatPromptWithAttachments(singleReq, "conv-123", t.TempDir(), false, nil, config.ToolCallFormatJSON)
+	prompt, err := BuildChatPromptWithAttachments(singleReq, "conv-123", t.TempDir(), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +78,7 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err = BuildChatPromptWithAttachments(multiReq, "conv-123", t.TempDir(), false, nil, config.ToolCallFormatJSON)
+	prompt, err = BuildChatPromptWithAttachments(multiReq, "conv-123", t.TempDir(), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +90,7 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err = BuildChatPromptWithAttachments(textReq, "conv-123", t.TempDir(), false, nil, config.ToolCallFormatJSON)
+	prompt, err = BuildChatPromptWithAttachments(textReq, "conv-123", t.TempDir(), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +100,7 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 
 	// ACP follow-up introducing media overrides turn 1's no-read rule.
 	var followAttach []media.PromptBlock
-	follow, err := BuildFollowUpPrompt(singleReq.Messages, false, t.TempDir(), &followAttach, config.ToolCallFormatJSON)
+	follow, err := BuildFollowUpPrompt(singleReq.Messages, false, t.TempDir(), &followAttach)
 	t.Cleanup(func() { media.ReleaseAndClearAttachments(&followAttach) })
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +120,7 @@ func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
 
 	before := media.ActiveMediaRefCount()
 	var refs []string
-	prompt, err := BuildChatPromptWithAttachmentsTracked(req, "", workdir, false, nil, &refs, config.ToolCallFormatJSON)
+	prompt, err := BuildChatPromptWithAttachmentsTracked(req, "", workdir, false, nil, &refs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +137,7 @@ func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
 	}
 
 	// Untracked build must not leak refs.
-	if _, err := BuildChatPromptWithAttachments(req, "", workdir, false, nil, config.ToolCallFormatJSON); err != nil {
+	if _, err := BuildChatPromptWithAttachments(req, "", workdir, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := media.ActiveMediaRefCount(); got != before {

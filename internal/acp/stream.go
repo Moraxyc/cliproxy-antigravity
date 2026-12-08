@@ -28,7 +28,6 @@ func runACPStream(
 	req pluginabi.ExecutorRequest,
 	cfg config.Config,
 	opts agytypes.Options,
-	toolFormat string,
 	forwardThought bool,
 	stagedBytes func() int,
 	run acpStreamRunner,
@@ -38,8 +37,13 @@ func runACPStream(
 	out := openai.NewChatStream(req, "")
 	defer out.StopKeepalive()
 	keepaliveInterval := config.StreamKeepaliveInterval(cfg)
+	effectiveTools := openai.EffectiveTools(req.Payload)
+	if !opts.HasTools {
+		effectiveTools = nil
+	}
+	allowTools := len(effectiveTools) > 0
 	guard := &StreamGuard{}
-	filter := openai.NewToolStreamFilterForFormat(opts.HasTools, toolFormat)
+	filter := openai.NewToolStreamFilter(allowTools)
 	onDelta := func(delta string) error {
 		if ready := guard.Feed(delta); ready != "" {
 			if pending := filter.Feed(ready); pending != "" {
@@ -64,7 +68,7 @@ func runACPStream(
 		func() {
 			if !out.HasSent() {
 				guard = &StreamGuard{}
-				filter = openai.NewToolStreamFilterForFormat(opts.HasTools, toolFormat)
+				filter = openai.NewToolStreamFilter(allowTools)
 			}
 			out.StartKeepalive(keepaliveInterval, func(error) { acpCancel() })
 		},
@@ -96,15 +100,15 @@ func runACPStream(
 		return
 	}
 
-	fullResponse := result.Response
-	if fullResponse == "" {
+	checkResponse := result.Response
+	if strings.TrimSpace(checkResponse) == "" {
 		if filter.Len() > 0 {
-			fullResponse = filter.Text()
+			checkResponse = filter.Text()
 		} else {
-			fullResponse = guard.buf.String()
+			checkResponse = guard.buf.String()
 		}
 	}
-	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, fullResponse); acpErr != nil {
+	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, checkResponse); acpErr != nil {
 		closeConvSession(conv)
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, acpErr)
 		ClearAffinityOnFatalError(cfg, handled)
@@ -112,16 +116,8 @@ func runACPStream(
 		out.CloseError(handled)
 		return
 	}
-	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)
-	allowTools = allowTools && opts.HasTools
-	if toolFormat != config.ToolCallFormatTag {
-		schemas = nil
-	}
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, allowTools, declared, schemas, toolFormat)
-	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
-	isToolCall = isToolCall && allowTools
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		retain(conv, fullResponse, "", toolCalls, false)
+	if strings.TrimSpace(checkResponse) == "" {
+		retain(conv, checkResponse, "", nil, false)
 		if stagedBytes != nil {
 			if n := stagedBytes(); n > 0 {
 				out.CloseError(openai.EmptyResponseErrorForStaged(n))
@@ -132,13 +128,14 @@ func runACPStream(
 		return
 	}
 	if rem := guard.Flush(); rem != "" {
-		if pending := filter.Feed(rem); pending != "" && !isToolCall {
+		if pending := filter.Feed(rem); pending != "" {
 			if err := out.Emit(map[string]any{"content": pending}, nil, nil); err != nil {
 				out.CloseError(err)
 				return
 			}
 		}
 	}
+	fullResponse, toolCalls, isToolCall, pendingContent := filter.ReconcileTerminal(result.Response, effectiveTools)
 	var retainedContent string
 	if isToolCall {
 		retainedContent = filter.EmittedText()
@@ -152,8 +149,8 @@ func runACPStream(
 			out.CloseError(err)
 			return
 		}
-	} else if tail := filter.Tail(); tail != "" {
-		if err := out.Emit(map[string]any{"content": tail}, nil, nil); err != nil {
+	} else if pendingContent != "" {
+		if err := out.Emit(map[string]any{"content": pendingContent}, nil, nil); err != nil {
 			out.CloseError(err)
 			return
 		}

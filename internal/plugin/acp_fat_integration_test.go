@@ -49,12 +49,12 @@ while IFS= read -r line; do
       case "$ACP_THOUGHT_MODE" in
         decoy)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Let me think. "}}}}\n' "$sid"
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Example fence: \140\140\140tool_calls\\n[{\\"name\\":\\"codemode\\",\\"arguments\\":{}}]\\n\140\140\140"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Example fence: <function_calls><invoke name=\\"codemode\\"></invoke></function_calls>"}}}}\n' "$sid"
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"plain answer (%s)"}}}}\n' "$sid" "$sid"
           ;;
         tool)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Need codemode."}}}}\n' "$sid"
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\140\140\140tool_calls\\n[{\\"name\\":\\"codemode\\",\\"arguments\\":{\\"code\\":\\"return 1\\"}}]\\n\140\140\140"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<function_calls><invoke name=\\"codemode\\"><parameter name=\\"code\\">return 1</parameter></invoke></function_calls>"}}}}\n' "$sid"
           ;;
         *)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok (%s)"}}}}\n' "$sid" "$sid"
@@ -122,7 +122,7 @@ func TestACPSystemPromptAppendAndStagingBudget(t *testing.T) {
 	bigDev := "DEV_RULES_START " + strings.Repeat("a", 5000) + " DEV_RULES_END"
 	payload1, _ := json.Marshal(map[string]any{
 		"model": "agy/gemini-4-hydrogen",
-		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "codemode", "description": "Run JS"}}},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "codemode", "description": "Run JS", "parameters": map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}}}},
 		"messages": []any{
 			map[string]any{"role": "developer", "content": bigDev},
 			map[string]any{"role": "user", "content": "first question"},
@@ -185,7 +185,7 @@ func TestACPSystemPromptAppendAndStagingBudget(t *testing.T) {
 	newCountBeforeResume := len(newLines)
 	payload2, _ := json.Marshal(map[string]any{
 		"model": "agy/gemini-4-hydrogen",
-		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "codemode", "description": "Run JS"}}},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "codemode", "description": "Run JS", "parameters": map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}}}},
 		"messages": []any{
 			map[string]any{"role": "developer", "content": bigDev},
 			map[string]any{"role": "user", "content": "first question"},
@@ -323,7 +323,7 @@ func TestACPThoughtChunkPassthroughStreamAndNonStream(t *testing.T) {
 
 	t.Setenv("ACP_THOUGHT_MODE", "decoy")
 	acp.CloseAll()
-	payloadDecoy := []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"codemode","description":"Run JS"}}],"messages":[{"role":"user","content":"answer plainly"}]}`)
+	payloadDecoy := []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"codemode","description":"Run JS","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}}],"messages":[{"role":"user","content":"answer plainly"}]}`)
 	respDecoy, err := ExecuteNonStream(pluginabi.ExecutorRequest{
 		Model:        "agy/gemini-4-hydrogen",
 		AuthMetadata: authMeta,
@@ -413,7 +413,7 @@ func TestACPThoughtChunkPassthroughStreamAndNonStream(t *testing.T) {
 	acp.DropAllConvs()
 	chunks = nil
 	closeErr = nil
-	payloadTool := []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"codemode","description":"Run JS"}}],"messages":[{"role":"user","content":"run code"}]}`)
+	payloadTool := []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"codemode","description":"Run JS","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}}],"messages":[{"role":"user","content":"run code"}]}`)
 	streamToolReq := pluginabi.ExecutorRequest{
 		StreamID:     "s-tool",
 		Model:        "agy/gemini-4-hydrogen",
@@ -448,7 +448,7 @@ func TestACPThoughtChunkPassthroughStreamAndNonStream(t *testing.T) {
 
 	payloadToolFollow, _ := json.Marshal(map[string]any{
 		"model": "agy/gemini-4-hydrogen",
-		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "codemode", "description": "Run JS"}}},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "codemode", "description": "Run JS", "parameters": map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}}}},
 		"messages": []any{
 			map[string]any{"role": "user", "content": "run code"},
 			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": toolCallID, "type": "function", "function": map[string]any{"name": "codemode", "arguments": `{"code":"return 1"}`}}}},
@@ -556,21 +556,6 @@ func TestACPSystemPromptSanitizeAndToggle(t *testing.T) {
 	}
 }
 
-func TestToolCallFormatConfigAndConvScope(t *testing.T) {
-	cfgDefault, err := config.Parse(nil)
-	if err != nil || config.EffectiveToolCallFormat(cfgDefault) != config.ToolCallFormatTag {
-		t.Fatalf("default tool_call_format = %q, err=%v", config.EffectiveToolCallFormat(cfgDefault), err)
-	}
-	cfgJSON, err := config.Parse([]byte("tool_call_format: json\n"))
-	if err != nil || config.EffectiveToolCallFormat(cfgJSON) != config.ToolCallFormatJSON {
-		t.Fatalf("top-level json: cfg=%q err=%v", cfgJSON.ToolCallFormat, err)
-	}
-	opts := agytypes.Options{NativeModel: "gemini-4-neon-high", ReasoningEffort: "high"}
-	if acp.ConvScope(cfgDefault, opts) == acp.ConvScope(cfgJSON, opts) {
-		t.Fatalf("ConvScope did not change when tool_call_format changed")
-	}
-}
-
 const fakeACPAgyTag = `#!/bin/sh
 if [ "$1" != "acp" ]; then exit 1; fi
 session_n=0
@@ -595,8 +580,8 @@ while IFS= read -r line; do
       if [ -f "$ACP_TAG_TURN2" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid"
       else
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<tool_"}}}}\n' "$sid"
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" 'call name=\"codemode\">\n<arg name=\"code\">\nconst s = \"hi\";\nreturn s;\n</arg>\n</tool_call>'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<function_"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" 'calls>\n<invoke name=\"codemode\">\n<parameter name=\"code\">\nconst s = \"hi\";\nreturn s;\n</parameter>\n</invoke>\n</function_calls>'
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":8,"cachedReadTokens":5}}}\n' "$id"
       ;;
@@ -680,8 +665,8 @@ func TestACPTagToolCallEndToEnd(t *testing.T) {
 	}
 	newBytes, _ := os.ReadFile(newLog)
 	newLines1 := strings.Split(strings.TrimSpace(string(newBytes)), "\n")
-	if !strings.Contains(string(newBytes), `\u003ctool_call name=`) && !strings.Contains(string(newBytes), "<tool_call name=") {
-		t.Fatalf("session/new missing tag instruction: %s", string(newBytes))
+	if !strings.Contains(string(newBytes), `\u003cfunction_calls\u003e`) && !strings.Contains(string(newBytes), "<function_calls>") {
+		t.Fatalf("session/new missing <function_calls> instruction: %s", string(newBytes))
 	}
 
 	if err := os.WriteFile(turn2Flag, []byte("1"), 0o600); err != nil {
@@ -707,8 +692,8 @@ func TestACPTagToolCallEndToEnd(t *testing.T) {
 		t.Fatalf("turn 2 stream error: %v", closeErr)
 	}
 	promptBytes, _ := os.ReadFile(promptLog)
-	if !strings.Contains(string(promptBytes), `\u003ctool_call name=`) && !strings.Contains(string(promptBytes), "<tool_call name=") {
-		t.Fatalf("follow-up prompt missing tag reminder: %s", string(promptBytes))
+	if !strings.Contains(string(promptBytes), `\u003cfunction_calls\u003e`) && !strings.Contains(string(promptBytes), "<function_calls>") {
+		t.Fatalf("follow-up prompt missing <function_calls> reminder: %s", string(promptBytes))
 	}
 	newBytes2, _ := os.ReadFile(newLog)
 	newLines2 := strings.Split(strings.TrimSpace(string(newBytes2)), "\n")
@@ -998,7 +983,7 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<tool_call name=\\"alpha\\"><arg name=\\"x\\">1</arg></tool_call>"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<function_calls><invoke name=\\"alpha\\"><parameter name=\\"x\\">1</parameter></invoke></function_calls>"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":4}}}\n' "$id"
       ;;
   esac
@@ -1011,8 +996,8 @@ done
 	signInAccount(t, acctHome, "tc@example.com")
 	authMeta := map[string]any{"type": config.ProviderID, "home": acctHome}
 	tools := []any{
-		map[string]any{"type": "function", "function": map[string]any{"name": "alpha", "parameters": map[string]any{"type": "object"}}},
-		map[string]any{"type": "function", "function": map[string]any{"name": "beta", "parameters": map[string]any{"type": "object"}}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "alpha", "parameters": map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "string"}}}}},
+		map[string]any{"type": "function", "function": map[string]any{"name": "beta", "parameters": map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "string"}}}}},
 	}
 
 	// Turn 1: tool_choice=required injects directive in prompt and extracts alpha tool_call.

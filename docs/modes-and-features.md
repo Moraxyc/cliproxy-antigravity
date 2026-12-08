@@ -8,13 +8,13 @@
 | Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | Inline JSON-RPC `session/new` + `session/prompt` | `session/new` (with `_meta.antigravity.systemPrompt.append`) / `session/resume` / `session/prompt` |
 | Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | In-memory transcript-fingerprinted cache (30m idle TTL, max 256) | In-memory cache + disk index (`acp-sessions.json`, 7d TTL / 2048 cap) + soft affinity (`acp-affinity.json`) |
 | Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Private temp file (`stage`), middle `trim`, or HTTP `413` (`error`) | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`), middle `trim`, or HTTP `413` (`error`) |
-| Client tools | Default `tag` (`json` configurable) | Locked to `json` (```` ```tool_calls ````) | Default `tag` (`json` configurable) |
+| Client tools | `<function_calls>` (`<invoke>`/`<parameter>`) | `<function_calls>` (`<invoke>`/`<parameter>`) | `<function_calls>` (`<invoke>`/`<parameter>`) |
 | Multimodal blocks | Images (`image_url`) | Images + `input_audio`, `video_url`/`input_video`, `file`/`input_file` | Same as `acp-thin` |
 | Thinking output | From `agy` response when present | Streaming `agent_thought_chunk` -> `reasoning_content` (non-streaming ignored) | `agent_thought_chunk` -> `reasoning_content` (streaming & non-streaming) |
 | Inline `⚠` quota guard | N/A | Enabled (`StreamGuard` + `ClassifyWarningReply`) | Enabled |
 | System prompt sanitization | Off | Off | `sensitive_*` applied to `systemPrompt.append` |
 
-- `mode: acp` is an alias for `mode: acp-thin`. Existing fork configs that rely on `cpa-stage`, `acp-sessions.json`, `acp-affinity.json`, `system_prompt_append`, `sensitive_*`, `reasoning_content`, or `<tool_call>` tags should set `mode: acp-fat`.
+- `mode: acp` is an alias for `mode: acp-thin`. Existing fork configs that rely on `cpa-stage`, `acp-sessions.json`, `acp-affinity.json`, `system_prompt_append`, `sensitive_*`, or non-streaming `reasoning_content` should set `mode: acp-fat`.
 - Requests carrying a `conversation_id` always run on `print` mode.
 - Hot-reloading between `acp-thin` and `acp-fat` keeps the resident `agy acp` process running while clearing in-memory cached sessions (`CloseAllConvs`) so the two profiles never share a session.
 
@@ -22,7 +22,7 @@
 
 - **Session resume (`acp-sessions.json`)**: Stored under `<user_cache_dir>/cliproxy-antigravity/acp-sessions.json` (7-day TTL, max 2048 entries). After idle eviction or proxy restart, follow-up turns attempt `session/resume` with the saved session ID and fall back to full replay only if `agy` rejects the resume.
 - **Soft account affinity (`acp-affinity.json`)**: When `intercept.before` inspects an ACP follow-up transcript, it emits `X-AGY-ACP-Transcript` if a warm account home is recorded. The scheduler prefers that account to preserve Antigravity's prompt cache, and softly falls back to CLIProxyAPI's normal routing strategy if that account is cooled down or unavailable.
-- **Transcript fingerprinting**: `ConvKey` hashes scope (account home, workdir, model, effort, `system_prompt_append` flag, sanitizer key, `tool_call_format`), declared tools, normalized message roles/content/tool calls while ignoring whitespace differences, tool call IDs, and Magic Context tags (`§N§`).
+- **Transcript fingerprinting**: `ConvKey` hashes scope (account home, workdir, model, effort, `system_prompt_append` flag, sanitizer key), declared tools, normalized message roles/content/tool calls while ignoring whitespace differences, tool call IDs, and Magic Context tags (`§N§`).
 - **`systemPrompt.append` split**: When `agy` advertises `agentCapabilities._meta.antigravity.systemPrompt.append` (cached per resolved `binary_path`) and `system_prompt_append` is `true`, the bridge preamble, client tool declarations, and leading `system`/`developer` messages go into `session/new` `_meta.antigravity.systemPrompt.append`, while mid-conversation `system` messages stay in chronological order inside the prompt. Under `max_prompt_action: error`, the combined `systemPrompt.append` + user prompt size is checked against `max_prompt_bytes`; under `max_prompt_action: stage`, an oversized `systemPrompt.append` logs a warning while small user prompts stay inline.
 
 ## Oversized Prompt Staging (`max_prompt_bytes`)
@@ -64,10 +64,10 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 When OpenAI `tools[]` are provided, the plugin injects the client tool contract at the top of the prompt and translates tool invocations into OpenAI `tool_calls` with `finish_reason: "tool_calls"`:
 
-- **`tool_call_format: tag`** (default): instructs `agy` to emit `<tool_call name="..."><arg name="...">raw value</arg></tool_call>` blocks without JSON escaping inside argument values.
-- **`tool_call_format: json`**: instructs `agy` to emit fenced ```` ```tool_calls ```` JSON arrays, backed by a repair/normalization parser for common malformed JSON and variant fences.
+- **`<function_calls>` protocol**: the model emits an internal leading `<function_calls>` block containing `<invoke name="...">` and `<parameter name="...">value</parameter>` entries; the client API receives standard OpenAI JSON `tool_calls`. Prior assistant `tool_calls` are replayed in `<function_calls>` format (falling back to verbatim JSON if arguments are undecodable).
+- **Schema-aware parameter validation**: parameter names must be declared in the tool's `parameters.properties` and appear at most once per call. Top-level `type`, `enum`, `const`, `anyOf`, `oneOf`, and `allOf` constraints determine whether values decode as JSON scalars/containers or stay verbatim strings. Duplicate or undeclared parameters, or values that are not valid JSON of a required non-string type, leave the entire reply as plain text. Parameter tags are reserved (literal `</parameter>` cannot be escaped inside a value). At most one leading and one trailing line break (`LF` or `CRLF`) is trimmed from each value.
 - **`tool_choice` support**: validates `auto`, `none`, `required`, and `{"type":"function","function":{"name":...}}` (returning HTTP `400` on invalid values or undeclared functions). `none` omits tool declarations and disables tool extraction; `required` and named function selection inject per-turn prompt directives (`function` restricts extraction to that tool) while keeping `acp-fat` session reuse stable across `tool_choice` changes.
-- **Streaming fence buffering**: `toolStreamFilter` holds back text that may start a `<tool_call>` or fenced tool-call block, emitting plain prose cleanly and suppressing false triggers inside `agent_thought_chunk`.
+- **Streaming prefix buffering & reconciliation**: `ToolStreamFilter` holds leading text while it may start a `<function_calls>` (or legacy ```` ```tool_calls ````) wrapper and reconciles the terminal response against held or delivered text.
 
 ## Multimodal Attachments
 

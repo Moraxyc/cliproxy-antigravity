@@ -176,7 +176,6 @@ func Parse(raw []byte) (Config, error) {
 	}
 
 	var explicitSystemPromptAppend bool
-	var explicitToolCallFormat string
 
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		keyNode := yamlNodeUnwrap(root.Content[i])
@@ -215,14 +214,7 @@ func Parse(raw []byte) (Config, error) {
 					cfg.DisableSystemPromptAppend = !parsed
 					explicitSystemPromptAppend = true
 				}
-				if subKey == "tool_call_format" && subV.Kind == yaml.ScalarNode && !yamlNodeIsNullOrEmpty(subV) {
-					fmtVal := strings.ToLower(strings.TrimSpace(subV.Value))
-					if fmtVal != ToolCallFormatTag && fmtVal != ToolCallFormatJSON {
-						return Config{}, fmt.Errorf("line %d: tool_call_format must be tag or json", subV.Line)
-					}
-					cfg.ToolCallFormat = fmtVal
-					explicitToolCallFormat = fmtVal
-				}
+
 			}
 			continue
 		}
@@ -359,13 +351,6 @@ func Parse(raw []byte) (Config, error) {
 			}
 			cfg.DisableSystemPromptAppend = !parsed
 			explicitSystemPromptAppend = true
-		case "tool_call_format":
-			fmtVal := strings.ToLower(value)
-			if fmtVal != ToolCallFormatTag && fmtVal != ToolCallFormatJSON {
-				return Config{}, fmt.Errorf("line %d: tool_call_format must be tag or json", lineNo)
-			}
-			cfg.ToolCallFormat = fmtVal
-			explicitToolCallFormat = fmtVal
 		}
 	}
 
@@ -379,9 +364,6 @@ func Parse(raw []byte) (Config, error) {
 		var ignored []string
 		if explicitSystemPromptAppend {
 			ignored = append(ignored, "system_prompt_append")
-		}
-		if explicitToolCallFormat == ToolCallFormatTag {
-			ignored = append(ignored, "tool_call_format=tag (locked to json)")
 		}
 		if len(cfg.SensitiveWords) > 0 || len(cfg.SensitiveWordsReplace) > 0 || len(cfg.SensitivePatternsReplace) > 0 {
 			ignored = append(ignored, "sensitive_*")

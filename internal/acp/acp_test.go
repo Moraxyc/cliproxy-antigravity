@@ -79,7 +79,7 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 
 func TestACPFollowUpPromptGuardsSlashCommands(t *testing.T) {
 	msg := []openai.Message{{Role: "user", Content: json.RawMessage(`"/usage"`)}}
-	out, err := openai.BuildFollowUpPrompt(msg, false, "", nil, config.ToolCallFormatTag)
+	out, err := openai.BuildFollowUpPrompt(msg, false, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestACPFollowUpPromptGuardsSlashCommands(t *testing.T) {
 	}
 
 	normal := []openai.Message{{Role: "user", Content: json.RawMessage(`"normal question"`)}}
-	out2, err := openai.BuildFollowUpPrompt(normal, false, "", nil, config.ToolCallFormatTag)
+	out2, err := openai.BuildFollowUpPrompt(normal, false, "", nil)
 	if err != nil || out2 != "normal question" {
 		t.Fatalf("normal follow-up = %q, %v", out2, err)
 	}
@@ -287,7 +287,7 @@ func TestACPMessageContentReleasesEarlierMediaOnInvalidBlockTypeAndVideoStringUR
 		{Role: "user", Content: json.RawMessage(`{"unexpected":"object"}`)},
 	}
 	var attachments []media.PromptBlock
-	_, err = openai.BuildFollowUpPrompt(msgs, false, workdir, &attachments, config.ToolCallFormatTag)
+	_, err = openai.BuildFollowUpPrompt(msgs, false, workdir, &attachments)
 	if err == nil {
 		t.Fatal("expected error for object content")
 	}
@@ -1030,7 +1030,7 @@ func TestACPStreamEmptyReplyKeepsSessionViaRetain(t *testing.T) {
 	conv := &Conv{client: client, sessionID: "sess-stream-empty"}
 
 	runACPStream(
-		context.Background(), turnReq, cfg, opts, config.ToolCallFormatJSON, true, nil,
+		context.Background(), turnReq, cfg, opts, true, nil,
 		func(context.Context, func(string) error, func(string) error, func(), func() bool) (agytypes.Result, *Conv, error) {
 			return agytypes.Result{Status: "SUCCESS", Response: ""}, conv, nil
 		},

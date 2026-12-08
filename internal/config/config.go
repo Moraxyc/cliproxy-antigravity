@@ -39,8 +39,6 @@ const (
 	MinStreamKeepalive         = 15 * time.Second
 	DefaultACPSessionIdleTTL   = 30 * time.Minute
 	DefaultACPSessionCacheSize = 256
-	ToolCallFormatTag          = "tag"
-	ToolCallFormatJSON         = "json"
 )
 
 type Config struct {
@@ -67,7 +65,6 @@ type Config struct {
 	ACPSessionCacheSize       int
 	ACPMaxWorkers             int
 	DisableSystemPromptAppend bool
-	ToolCallFormat            string
 	SensitiveWords            []string
 	SensitiveWordsReplace     map[string]string
 	SensitivePatternsReplace  []SensitivePatternRule
@@ -91,7 +88,6 @@ func Default() Config {
 		ACPSessionIdleTTL:       DefaultACPSessionIdleTTL,
 		ACPOneShotSessionTTL:    DefaultACPSessionIdleTTL,
 		ACPSessionCacheSize:     DefaultACPSessionCacheSize,
-		ToolCallFormat:          ToolCallFormatTag,
 	}
 }
 
@@ -296,16 +292,6 @@ func StreamKeepaliveInterval(cfg Config) time.Duration {
 		return 0
 	}
 	return d
-}
-
-func EffectiveToolCallFormat(cfg Config) string {
-	if cfg.IsACPThin() {
-		return ToolCallFormatJSON
-	}
-	if strings.EqualFold(strings.TrimSpace(cfg.ToolCallFormat), ToolCallFormatJSON) {
-		return ToolCallFormatJSON
-	}
-	return ToolCallFormatTag
 }
 
 func NormalizeEffort(s string) string {

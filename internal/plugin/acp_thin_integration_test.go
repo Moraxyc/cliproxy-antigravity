@@ -49,7 +49,7 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"HIDDEN_THOUGHT"}}}}\n' "$sid"
       if [ -f "$ACP_EMIT_TAG_TEXT" ]; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<tool_call name=\\"tool_01\\"><arg name=\\"x\\">1</arg></tool_call>"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"[{\\"name\\":\\"tool_01\\",\\"arguments\\":{\\"x\\":\\"1\\"}}]"}}}}\n' "$sid"
       else
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply (%s)"}}}}\n' "$sid" "$sid"
       fi
@@ -105,7 +105,6 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 			cfg, _, newLog, promptLog, resumeLog := setupFakeACPThinMatrix(t, mode)
 			// Configure fat-only options to prove acp-thin ignores all of them.
 			cfg.DisableSystemPromptAppend = false
-			cfg.ToolCallFormat = config.ToolCallFormatTag
 			cfg.SensitiveWords = []string{"SECRET_MARKER"}
 			cfg.MaxPromptBytes = 150000
 			cfg.MaxPromptAction = config.PromptActionStage
@@ -164,13 +163,16 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				t.Fatalf("acp-thin must not send _meta.antigravity.systemPrompt.append: %s", string(newRaw))
 			}
 			promptRaw, _ := os.ReadFile(promptLog)
-			for _, want := range []string{"SECRET_MARKER", "tool_25", "```tool_calls"} {
+			for _, want := range []string{"SECRET_MARKER", "tool_25"} {
 				if !strings.Contains(string(promptRaw), want) {
 					t.Fatalf("acp-thin prompt missing %q", want)
 				}
 			}
-			if strings.Contains(string(promptRaw), "READ THIS FIRST") || strings.Contains(string(promptRaw), "<tool_call name=") {
-				t.Fatalf("acp-thin prompt unexpectedly staged or used tag protocol")
+			if !strings.Contains(string(promptRaw), `<function_calls>`) && !strings.Contains(string(promptRaw), `\u003cfunction_calls\u003e`) {
+				t.Fatalf("acp-thin prompt missing <function_calls> instruction: %s", string(promptRaw))
+			}
+			if strings.Contains(string(promptRaw), "READ THIS FIRST") || strings.Contains(string(promptRaw), "```tool_calls") {
+				t.Fatalf("acp-thin prompt unexpectedly staged or used removed JSON tool_calls protocol")
 			}
 			if acp.HasAffinity() {
 				t.Fatal("acp-thin must not record affinity")
@@ -204,7 +206,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				t.Fatalf("acp-thin must not call session/resume, got: %s", string(resumeRaw))
 			}
 
-			// 3. Literal <tool_call> text in acp-thin must NOT trigger tool_calls (non-stream & stream), and stream forwards agent_thought_chunk as reasoning_content.
+			// 3. Bare JSON tool-call text in acp-thin stays plain text (non-stream & stream), and stream forwards agent_thought_chunk as reasoning_content.
 			if err := os.WriteFile(filepath.Join(cfg.Workdir, "emit_tag.flag"), []byte("1"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -214,13 +216,13 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 				Payload:      payload1,
 			})
 			if err != nil {
-				t.Fatalf("non-stream tag text failed: %v", err)
+				t.Fatalf("non-stream bare json text failed: %v", err)
 			}
 			var bodyTag map[string]any
 			_ = json.Unmarshal(respTag.Payload, &bodyTag)
 			choiceTag := bodyTag["choices"].([]any)[0].(map[string]any)
 			if choiceTag["finish_reason"] != "stop" {
-				t.Fatalf("acp-thin parsed <tool_call> as tool call in non-stream: %s", respTag.Payload)
+				t.Fatalf("acp-thin parsed bare JSON as tool call in non-stream: %s", respTag.Payload)
 			}
 
 			var chunks []string
@@ -265,7 +267,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 					thoughts.WriteString(rc)
 				}
 				if _, hasTC := delta["tool_calls"]; hasTC {
-					t.Fatalf("acp-thin stream parsed <tool_call> as tool_calls: %s", raw)
+					t.Fatalf("acp-thin stream parsed bare JSON as tool_calls: %s", raw)
 				}
 				if text, _ := delta["content"].(string); text != "" {
 					streamed.WriteString(text)
@@ -274,8 +276,8 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 			if thoughts.String() != "HIDDEN_THOUGHT" {
 				t.Fatalf("acp-thin stream reasoning_content = %q, want HIDDEN_THOUGHT", thoughts.String())
 			}
-			if !strings.Contains(streamed.String(), "<tool_call name=") {
-				t.Fatalf("acp-thin stream dropped literal <tool_call> text, got %q", streamed.String())
+			if !strings.Contains(streamed.String(), `"name":"tool_01"`) {
+				t.Fatalf("acp-thin stream dropped literal JSON text, got %q", streamed.String())
 			}
 
 			// 4. Oversized prompt under max_prompt_action: stage stages to the private temp dir (not cpa-stage)
@@ -378,7 +380,7 @@ func TestACPHotReloadThinFatKeepsResidentAndIsolatesSessions(t *testing.T) {
 	}
 }
 
-func TestPrintModeToolFormatAndAllToolsForwarded(t *testing.T) {
+func TestPrintModeFunctionCallsAndAllToolsForwarded(t *testing.T) {
 	tools := make([]any, 25)
 	for i := range tools {
 		tools[i] = map[string]any{"type": "function", "function": map[string]any{"name": fmt.Sprintf("tool_%02d", i+1)}}
@@ -396,19 +398,8 @@ func TestPrintModeToolFormatAndAllToolsForwarded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(runTag.prompt, "<tool_call name=") || !strings.Contains(runTag.prompt, "tool_25") {
-		t.Fatalf("print default should keep tag protocol and forward all tools")
-	}
-
-	jsonCfg := config.Default()
-	jsonCfg.ToolCallFormat = config.ToolCallFormatJSON
-	SetConfig(jsonCfg)
-	runJSON, err := PrepareAgyExecutionWithOptions(req, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(runJSON.prompt, "```tool_calls") || strings.Contains(runJSON.prompt, "<tool_call name=") {
-		t.Fatalf("print explicit json format should emit JSON tool instructions")
+	if !strings.Contains(runTag.prompt, "<function_calls>") || !strings.Contains(runTag.prompt, "tool_25") {
+		t.Fatalf("print mode should emit <function_calls> contract and forward all tools")
 	}
 }
 

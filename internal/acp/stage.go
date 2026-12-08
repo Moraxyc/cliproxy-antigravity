@@ -107,22 +107,18 @@ func RemoveStagedPrompt(cfg config.Config, path string) {
 
 // FollowUpHandoffPrompt is sent on a continued session, whose opening prompt may have forbidden
 // file access, so it lifts that rule for exactly this file.
-func FollowUpHandoffPrompt(path, staged string, hasTools bool, toolFormat string) string {
-	return FollowUpHandoffPromptFor(path, staged, hasTools, false, toolFormat)
+func FollowUpHandoffPrompt(path, staged string, hasTools bool) string {
+	return FollowUpHandoffPromptFor(path, staged, hasTools, false)
 }
 
-func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool, toolFormat string) string {
+func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", len(staged), path)
 	b.WriteString("For this turn only, the bridge wrote this file, overriding the earlier rule against reading files.\n")
 	openai.WriteReadPlan(&b, path, staged, hasMedia)
 	b.WriteString("This file continues this conversation: treat its messages as if they had been sent inline, then answer the latest user request.\n")
 	if hasTools {
-		if toolFormat == config.ToolCallFormatJSON {
-			b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.\n")
-		} else {
-			b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with <tool_call> blocks as instructed earlier.\n")
-		}
+		b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.\n")
 	}
 	b.WriteString(openai.HandoffHostBoundaryFor(hasTools, hasMedia))
 	return b.String()
@@ -132,7 +128,7 @@ func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool, tool
 // leading system/developer messages and the first user message (usually the task), and inserting one
 // note at the gap. The newest messages stay complete. It returns ("", "", 0, nil) when no amount
 // of dropping fits, so the caller can stage the untrimmed prompt instead.
-func trimMiddleForACP(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, limit int, splitSystem bool, toolFormat string) (systemPrompt, userPrompt string, dropped int, err error) {
+func trimMiddleForACP(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, limit int, splitSystem bool) (systemPrompt, userPrompt string, dropped int, err error) {
 	msgs := chatReq.Messages
 	head := 0
 	for head < len(msgs) && openai.CanonRole(msgs[head].Role) == "system" {
@@ -158,13 +154,13 @@ func trimMiddleForACP(chatReq openai.CompletionRequest, opts agytypes.Options, c
 		trimmed.Messages = append(append(append([]openai.Message(nil), msgs[:head]...), openai.Message{Role: "user", Content: note}), msgs[head+drop:]...)
 		var none []media.PromptBlock
 		if splitSystem {
-			sysP, usrP, err := openai.BuildChatPromptSplit(trimmed, cfg.Workdir, &none, toolFormat)
+			sysP, usrP, err := openai.BuildChatPromptSplit(trimmed, cfg.Workdir, &none)
 			if err == nil && sysP != "" {
 				sysP = cfg.SanitizeSystemPrompt(sysP)
 			}
 			return sysP, usrP, drop, err
 		}
-		text, err := openai.BuildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none, toolFormat)
+		text, err := openai.BuildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none)
 		return "", text, drop, err
 	}
 	// Binary search for the fewest dropped messages that fit.

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -46,7 +45,7 @@ func TestParseToolChoiceAndPrompts(t *testing.T) {
 		ToolChoice: "none",
 		Messages:   []Message{{Role: "user", Content: json.RawMessage(`"hello"`)}},
 	}
-	sysNone, userNone, err := BuildChatPromptSplit(reqNone, "", nil, config.ToolCallFormatTag)
+	sysNone, userNone, err := BuildChatPromptSplit(reqNone, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +62,7 @@ func TestParseToolChoiceAndPrompts(t *testing.T) {
 		ToolChoice: map[string]any{"type": "function", "function": map[string]any{"name": "alpha"}},
 		Messages:   []Message{{Role: "user", Content: json.RawMessage(`"call alpha"`)}},
 	}
-	sysFunc, userFunc, err := BuildChatPromptSplit(reqFunc, "", nil, config.ToolCallFormatTag)
+	sysFunc, userFunc, err := BuildChatPromptSplit(reqFunc, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,10 +73,10 @@ func TestParseToolChoiceAndPrompts(t *testing.T) {
 		t.Fatalf("userPrompt missing function directive: %s", userFunc)
 	}
 
-	// MakeChatCompletionForFormat respects tool_choice=none and tool_choice=function.
+	// MakeChatCompletionForPayload respects tool_choice=none and tool_choice=function.
 	payloadNone, _ := json.Marshal(reqNone)
-	resTag := agytypes.Result{Status: "SUCCESS", Response: `<tool_call name="alpha"></tool_call>`}
-	compNone, err := MakeChatCompletionForFormat("agy/gemini-4-hydrogen", payloadNone, resTag, config.ToolCallFormatTag)
+	resTag := agytypes.Result{Status: "SUCCESS", Response: `<function_calls><invoke name="alpha"></invoke></function_calls>`}
+	compNone, err := MakeChatCompletionForPayload("agy/gemini-4-hydrogen", payloadNone, resTag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +85,8 @@ func TestParseToolChoiceAndPrompts(t *testing.T) {
 	}
 
 	payloadAlpha, _ := json.Marshal(reqFunc)
-	resWrong := agytypes.Result{Status: "SUCCESS", Response: `<tool_call name="beta"></tool_call>`}
-	compWrong, err := MakeChatCompletionForFormat("agy/gemini-4-hydrogen", payloadAlpha, resWrong, config.ToolCallFormatTag)
+	resWrong := agytypes.Result{Status: "SUCCESS", Response: `<function_calls><invoke name="beta"></invoke></function_calls>`}
+	compWrong, err := MakeChatCompletionForPayload("agy/gemini-4-hydrogen", payloadAlpha, resWrong)
 	if err != nil {
 		t.Fatal(err)
 	}

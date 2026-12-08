@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -50,29 +49,6 @@ type FunctionCallDesc struct {
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
 }
-
-type toolCallCandidate struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
-}
-
-type rawToolCallCandidate struct {
-	Name       string          `json:"name"`
-	Arguments  json.RawMessage `json:"arguments"`
-	Args       json.RawMessage `json:"args"`
-	Parameters json.RawMessage `json:"parameters"`
-	Input      json.RawMessage `json:"input"`
-	Function   *struct {
-		Name       string          `json:"name"`
-		Arguments  json.RawMessage `json:"arguments"`
-		Args       json.RawMessage `json:"args"`
-		Parameters json.RawMessage `json:"parameters"`
-		Input      json.RawMessage `json:"input"`
-	} `json:"function"`
-}
-
-// ToolSchemaMap maps tool name -> parameter name -> primary JSON Schema type.
-type ToolSchemaMap map[string]map[string]string
 
 func DecodeRequest(raw []byte) (CompletionRequest, error) {
 	var req CompletionRequest
@@ -124,214 +100,6 @@ func CanonRole(role string) string {
 
 func StartsWithSlash(text string) bool {
 	return strings.HasPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), "/")
-}
-
-// DeclaredToolNames lists the tool names the client advertised. Bare JSON tool
-// calls are only recovered when the request actually declared tools, so ordinary
-// prose that happens to start with "[" is never mistaken for a tool call.
-func DeclaredToolNames(payload []byte) []string {
-	var req struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	if err := json.Unmarshal(payload, &req); err != nil {
-		return nil
-	}
-	return ToolNamesFromSpecs(req.Tools)
-}
-
-// ToolNamesFromSpecs extracts the advertised function names from tools[].
-func ToolNamesFromSpecs(tools []json.RawMessage) []string {
-	names := make([]string, 0, len(tools))
-	for _, raw := range tools {
-		var tool struct {
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
-		}
-		if err := json.Unmarshal(raw, &tool); err == nil && strings.TrimSpace(tool.Function.Name) != "" {
-			names = append(names, tool.Function.Name)
-		}
-	}
-	return names
-}
-
-func DeclaredToolSchemas(payload []byte) ToolSchemaMap {
-	var req struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	if err := json.Unmarshal(payload, &req); err != nil {
-		return nil
-	}
-	return ToolSchemasFromSpecs(req.Tools)
-}
-
-type jsonSchemaNode struct {
-	Type  json.RawMessage   `json:"type"`
-	Enum  []json.RawMessage `json:"enum"`
-	Const json.RawMessage   `json:"const"`
-	AnyOf []jsonSchemaNode  `json:"anyOf"`
-	OneOf []jsonSchemaNode  `json:"oneOf"`
-	AllOf []jsonSchemaNode  `json:"allOf"`
-}
-
-func ToolSchemasFromSpecs(tools []json.RawMessage) ToolSchemaMap {
-	if len(tools) == 0 {
-		return nil
-	}
-	out := make(ToolSchemaMap, len(tools))
-	for _, raw := range tools {
-		var spec struct {
-			Function struct {
-				Name       string `json:"name"`
-				Parameters struct {
-					Properties map[string]jsonSchemaNode `json:"properties"`
-				} `json:"parameters"`
-			} `json:"function"`
-		}
-		if err := json.Unmarshal(raw, &spec); err != nil || strings.TrimSpace(spec.Function.Name) == "" {
-			continue
-		}
-		params := make(map[string]string, len(spec.Function.Parameters.Properties))
-		for pname, prop := range spec.Function.Parameters.Properties {
-			if typ := inferSchemaType(prop, 0); typ != "" {
-				params[pname] = typ
-			}
-		}
-		out[spec.Function.Name] = params
-	}
-	return out
-}
-
-func nonNullSchemaTypes(raw json.RawMessage) []string {
-	if len(raw) == 0 {
-		return nil
-	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		t := strings.ToLower(strings.TrimSpace(s))
-		if t == "" || t == "null" {
-			return nil
-		}
-		return []string{t}
-	}
-	var list []string
-	if json.Unmarshal(raw, &list) == nil {
-		var out []string
-		for _, item := range list {
-			t := strings.ToLower(strings.TrimSpace(item))
-			if t != "" && t != "null" {
-				out = append(out, t)
-			}
-		}
-		return out
-	}
-	return nil
-}
-
-func schemaLiteralType(raw json.RawMessage) string {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return ""
-	}
-	var v any
-	if json.Unmarshal([]byte(trimmed), &v) != nil {
-		return ""
-	}
-	switch v.(type) {
-	case string:
-		return "string"
-	case bool:
-		return "boolean"
-	case float64:
-		return "number"
-	default:
-		return ""
-	}
-}
-
-func isNullOnlySchemaNode(node jsonSchemaNode) bool {
-	if len(node.Type) == 0 || len(node.Enum) > 0 || len(node.Const) > 0 ||
-		len(node.AnyOf) > 0 || len(node.OneOf) > 0 || len(node.AllOf) > 0 {
-		return false
-	}
-	var s string
-	if json.Unmarshal(node.Type, &s) == nil {
-		return strings.EqualFold(strings.TrimSpace(s), "null")
-	}
-	var list []string
-	if json.Unmarshal(node.Type, &list) == nil && len(list) > 0 {
-		for _, item := range list {
-			if !strings.EqualFold(strings.TrimSpace(item), "null") {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-func inferSchemaType(node jsonSchemaNode, depth int) string {
-	if depth > 4 {
-		return ""
-	}
-	if types := nonNullSchemaTypes(node.Type); len(types) == 1 {
-		return types[0]
-	} else if len(types) > 1 {
-		return ""
-	}
-	if typ := schemaLiteralType(node.Const); typ != "" {
-		return typ
-	}
-	if len(node.Enum) > 0 {
-		enumType := ""
-		mixed := false
-		for _, elem := range node.Enum {
-			if strings.TrimSpace(string(elem)) == "null" {
-				continue
-			}
-			t := schemaLiteralType(elem)
-			if t == "" {
-				mixed = true
-				break
-			}
-			if enumType == "" {
-				enumType = t
-			} else if enumType != t {
-				mixed = true
-				break
-			}
-		}
-		if !mixed && enumType != "" {
-			return enumType
-		}
-	}
-	for _, group := range [][]jsonSchemaNode{node.AnyOf, node.OneOf, node.AllOf} {
-		if len(group) == 0 {
-			continue
-		}
-		resolved := ""
-		conflict := false
-		for _, sub := range group {
-			if isNullOnlySchemaNode(sub) {
-				continue
-			}
-			t := inferSchemaType(sub, depth+1)
-			if t == "" {
-				conflict = true
-				break
-			}
-			if resolved == "" {
-				resolved = t
-			} else if resolved != t {
-				conflict = true
-				break
-			}
-		}
-		if !conflict && resolved != "" {
-			return resolved
-		}
-	}
-	return ""
 }
 
 // CompactJSON removes insignificant whitespace from valid JSON so multi-line
@@ -450,23 +218,13 @@ func EstimateTokens(text string) int {
 	return (n + 3) / 4
 }
 
-func MakeChatCompletionForFormat(requestedModel string, payload []byte, result agytypes.Result, toolFormat string) ([]byte, error) {
-	declared, schemas, allowTools := EffectiveDeclaredTools(payload)
-	if !allowTools {
-		declared = nil
-		schemas = nil
-	}
-	return MakeChatCompletionWithFormat(requestedModel, declared, schemas, result, toolFormat)
+func MakeChatCompletionForPayload(requestedModel string, payload []byte, result agytypes.Result) ([]byte, error) {
+	return MakeChatCompletion(requestedModel, EffectiveTools(payload), result)
 }
 
-func MakeChatCompletion(requestedModel string, declared []string, schemas ToolSchemaMap, result agytypes.Result) ([]byte, error) {
-	return MakeChatCompletionWithFormat(requestedModel, declared, schemas, result, config.ToolCallFormatTag)
-}
-
-func MakeChatCompletionWithFormat(requestedModel string, declared []string, schemas ToolSchemaMap, result agytypes.Result, toolFormat string) ([]byte, error) {
+func MakeChatCompletion(requestedModel string, tools []json.RawMessage, result agytypes.Result) ([]byte, error) {
 	model := DisplayModel(requestedModel)
-	toolCalls, isToolCall := ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, schemas, toolFormat)
-	toolCalls = NormalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := ParseToolCalls(result.Response, tools)
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, EmptyResponseError()
 	}

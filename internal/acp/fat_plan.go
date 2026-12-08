@@ -18,7 +18,7 @@ import (
 // - systemPrompt.append split + sensitive_* sanitization
 // - oversized prompt staging under <workdir>/cpa-stage/<account>/
 // - agent_thought_chunk -> reasoning_content passthrough
-// - configurable tag/json tool protocol (default tag)
+// - <function_calls> tool-call protocol
 // - Magic Context §N§ stripping in conversation fingerprints.
 
 // Plan carries the prompts for an acp-fat request: when a stored session matches the history,
@@ -64,14 +64,13 @@ func BuildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, promptBytes int, stagedBytes int, err error) {
 	var attachments []media.PromptBlock
 	var prompt string
-	toolFormat := config.EffectiveToolCallFormat(cfg)
 	if splitSystem {
-		systemPrompt, prompt, err = openai.BuildChatPromptSplit(chatReq, cfg.Workdir, &attachments, toolFormat)
+		systemPrompt, prompt, err = openai.BuildChatPromptSplit(chatReq, cfg.Workdir, &attachments)
 		if err == nil && systemPrompt != "" {
 			systemPrompt = cfg.SanitizeSystemPrompt(systemPrompt)
 		}
 	} else {
-		prompt, err = openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, toolFormat)
+		prompt, err = openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
 	}
 	if err != nil {
 		return nil, "", nil, "", 0, 0, err
@@ -90,7 +89,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 	}
 	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == config.PromptActionTrim && len(prompt) > cfg.MaxPromptBytes && len(attachments) == 0 {
 		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
-		trimmedSys, trimmedUsr, dropped, trimErr := trimMiddleForACP(chatReq, opts, cfg, cfg.MaxPromptBytes, splitSystem, toolFormat)
+		trimmedSys, trimmedUsr, dropped, trimErr := trimMiddleForACP(chatReq, opts, cfg, cfg.MaxPromptBytes, splitSystem)
 		if trimErr != nil {
 			return nil, "", nil, "", 0, 0, trimErr
 		}
@@ -117,9 +116,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 		stagedBytes = len(staged)
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, staged, hasTools, hasMedia, toolFormat)
+			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, staged, hasTools, hasMedia)
 		} else {
-			text = openai.FileHandoffPromptFor(stagedPath, staged, hasTools, hasMedia, toolFormat)
+			text = openai.FileHandoffPromptFor(stagedPath, staged, hasTools, hasMedia)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
@@ -292,8 +291,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 	following := p.messages[last+1:]
 	hasTools := len(p.tools) > 0
 	allowToolsFollow := hasTools && tc.Mode != "none"
-	toolFormat := config.EffectiveToolCallFormat(p.cfg)
-	text, err := openai.BuildFollowUpPromptWithChoice(following, hasTools, p.cfg.Workdir, &attachments, toolFormat, tc)
+	text, err := openai.BuildFollowUpPromptWithChoice(following, hasTools, p.cfg.Workdir, &attachments, tc)
 	if err == nil && note != "" {
 		text = note + text
 	}
@@ -305,7 +303,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {
 			p.stagedPaths = append(p.stagedPaths, path)
 			stagedBytes = len(staged)
-			text = FollowUpHandoffPromptFor(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following), toolFormat)
+			text = FollowUpHandoffPromptFor(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following))
 		} else {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
 		}

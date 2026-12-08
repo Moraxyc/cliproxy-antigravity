@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 )
 
 func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (string, error) {
@@ -20,7 +18,7 @@ func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (str
 	if err != nil {
 		return "", err
 	}
-	return BuildChatPromptWithAttachments(req, nativeID, workdir, false, nil, config.ToolCallFormatTag)
+	return BuildChatPromptWithAttachments(req, nativeID, workdir, false, nil)
 }
 
 func TestBuildPromptPreservesConversationRoles(t *testing.T) {
@@ -171,6 +169,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	payload := []byte(`{
 		"model": "agy/default",
 		"messages": [
+			{"role": "system", "content": "sys"},
 			{"role": "user", "content": "hi"},
 			{"role": "assistant", "content": null, "tool_calls": [
 				{
@@ -178,7 +177,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 					"type": "function",
 					"function": {
 						"name": "bash",
-						"arguments": "{\"cmd\":\"ls\"}"
+						"arguments": "{\"cmd\":\"ls\",\"note\":\"\\r\\nline\\r\\n\"}"
 					}
 				}
 			]}
@@ -192,7 +191,8 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 					"parameters": {
 						"type": "object",
 						"properties": {
-							"cmd": {"type": "string"}
+							"cmd": {"type": "string"},
+							"note": {"type": "string"}
 						}
 					}
 				}
@@ -203,30 +203,31 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err := BuildChatPromptWithAttachments(req, "", "", false, nil, config.ToolCallFormatTag)
+	prompt, err := BuildChatPromptWithAttachments(req, "", "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(prompt, "\n\t") || strings.Contains(prompt, "\n\t\t") {
 		t.Fatalf("expected tools/tool_calls JSON to be compacted, got:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, `"id":"call_1"`) {
-		t.Fatalf("expected compacted tool schema and tool call in prompt:\n%s", prompt)
+	wantReplay := "<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"cmd\">ls</parameter>\n<parameter name=\"note\">\n\r\nline\r\n\n</parameter>\n</invoke>"
+	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, wantReplay) {
+		t.Fatalf("expected compacted tool schema and replayed tool call in prompt:\n%s", prompt)
+	}
+	_, splitUser, err := BuildChatPromptSplit(req, "", nil)
+	if err != nil || !strings.Contains(splitUser, wantReplay) {
+		t.Fatalf("expected split user prompt to replay tool call:\n%s (err=%v)", splitUser, err)
 	}
 }
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
-	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false, config.ToolCallFormatTag)
-	if strings.Contains(withoutTools, "tool_call") {
-		t.Fatalf("did not expect tool_call instructions when hasTools=false: %s", withoutTools)
+	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false)
+	if strings.Contains(withoutTools, "function_calls") {
+		t.Fatalf("did not expect function_calls instructions when hasTools=false: %s", withoutTools)
 	}
-	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true, config.ToolCallFormatTag)
-	if !strings.Contains(withTools, "<tool_call>") {
-		t.Fatalf("expected <tool_call> instructions when hasTools=true: %s", withTools)
-	}
-	withJSONTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true, config.ToolCallFormatJSON)
-	if !strings.Contains(withJSONTools, "tool_calls") {
-		t.Fatalf("expected tool_calls instructions in json mode: %s", withJSONTools)
+	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true)
+	if !strings.Contains(withTools, "<function_calls>") {
+		t.Fatalf("expected <function_calls> instructions when hasTools=true: %s", withTools)
 	}
 }
 
@@ -237,7 +238,7 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged, err := BuildChatPromptWithAttachments(req, "", "", true, nil, config.ToolCallFormatTag)
+	staged, err := BuildChatPromptWithAttachments(req, "", "", true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +253,7 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), "hi\n", true, config.ToolCallFormatTag)
+	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), "hi\n", true)
 	if !strings.Contains(handoff, "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
@@ -268,7 +269,7 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inlineNoTools, err := BuildChatPromptWithAttachments(noToolsReq, "", "", false, nil, config.ToolCallFormatTag)
+	inlineNoTools, err := BuildChatPromptWithAttachments(noToolsReq, "", "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +277,7 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatalf("inline no-tools prompt used wrong read policy:\n%s", inlineNoTools)
 	}
 
-	inlineWithTools, err := BuildChatPromptWithAttachments(withToolsReq, "", "", false, nil, config.ToolCallFormatTag)
+	inlineWithTools, err := BuildChatPromptWithAttachments(withToolsReq, "", "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +294,7 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatalf("ApplyStagedReadPolicy(true) failed:\n%s", swappedWithTools)
 	}
 
-	splitNoTools, _, err := BuildChatPromptSplit(noToolsReq, "", nil, config.ToolCallFormatTag)
+	splitNoTools, _, err := BuildChatPromptSplit(noToolsReq, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +302,7 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatalf("split no-tools prompt used wrong read policy:\n%s", splitNoTools)
 	}
 
-	splitWithTools, _, err := BuildChatPromptSplit(withToolsReq, "", nil, config.ToolCallFormatTag)
+	splitWithTools, _, err := BuildChatPromptSplit(withToolsReq, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,12 +310,12 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatalf("split with-tools prompt used wrong read policy:\n%s", splitWithTools)
 	}
 
-	for _, fn := range []func(string, string, bool, string) string{FileHandoffPrompt, FileHandoffPromptSystemSplit} {
-		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), false, config.ToolCallFormatTag)
+	for _, fn := range []func(string, string, bool) string{FileHandoffPrompt, FileHandoffPromptSystemSplit} {
+		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), false)
 		if !strings.Contains(noToolsHandoff, HandoffHostBoundary(false)) {
 			t.Fatalf("no-tools handoff missing strict boundary:\n%s", noToolsHandoff)
 		}
-		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), true, config.ToolCallFormatTag)
+		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), true)
 		if !strings.Contains(withToolsHandoff, HandoffHostBoundary(true)) || strings.Contains(withToolsHandoff, HandoffHostBoundary(false)) {
 			t.Fatalf("with-tools handoff has conflicting boundary:\n%s", withToolsHandoff)
 		}
@@ -496,16 +497,16 @@ func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 	if next != len(lines)+1 || longParts != 3 {
 		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
 	}
-	handoff := FileHandoffPromptFor("/tmp/p.txt", text, true, false, config.ToolCallFormatJSON)
+	handoff := FileHandoffPromptFor("/tmp/p.txt", text, true, false)
 	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
 		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
 	}
-	splitHandoff := FileHandoffPromptSystemSplitFor("/tmp/p.txt", text, true, true, config.ToolCallFormatTag)
+	splitHandoff := FileHandoffPromptSystemSplitFor("/tmp/p.txt", text, true, true)
 	if !strings.Contains(splitHandoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(splitHandoff, "staged media attachments") {
 		t.Fatalf("split media handoff misses explicit read plan or media allowance:\n%s", splitHandoff)
 	}
 	huge := strings.Repeat("\n", (maxReadPlanCalls+1)*agyReadMaxLines)
-	if handoff := FileHandoffPromptFor("/tmp/p.txt", huge, true, false, config.ToolCallFormatJSON); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
+	if handoff := FileHandoffPromptFor("/tmp/p.txt", huge, true, false); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
 		t.Fatalf("oversized read plan was not replaced by the short instruction (%d bytes)", len(handoff))
 	}
 }

@@ -1,0 +1,378 @@
+package openai
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// DeclaredTools lists the tool specs the client advertised.
+func DeclaredTools(payload []byte) []json.RawMessage {
+	var req struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return nil
+	}
+	return req.Tools
+}
+
+// ToolNamesFromSpecs extracts the advertised function names from tools[].
+func ToolNamesFromSpecs(tools []json.RawMessage) []string {
+	names := make([]string, 0, len(tools))
+	for _, raw := range tools {
+		var tool struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(raw, &tool); err == nil && strings.TrimSpace(tool.Function.Name) != "" {
+			names = append(names, tool.Function.Name)
+		}
+	}
+	return names
+}
+
+// WriteToolInstruction renders the client-side tool calling contract.
+func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage) {
+	b.WriteString("[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]\n")
+	b.WriteString("The client application has provided the following tools:\n")
+	for _, tool := range tools {
+		b.WriteString(CompactJSON(string(tool)))
+		b.WriteByte('\n')
+	}
+	if names := ToolNamesFromSpecs(tools); len(names) > 0 {
+		b.WriteString("\nCall tools by these exact names (case-sensitive), never a paraphrase such as \"Agent\" for \"subagent\": ")
+		b.WriteString(strings.Join(names, ", "))
+		b.WriteString("\n")
+	}
+	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
+	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
+	b.WriteString("Write strings without quoting or escaping. Use JSON for lists and objects, and for scalars only if the schema rules out strings. One line break next to each parameter tag is removed.\n")
+	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
+	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
+	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
+}
+
+func writePriorToolCalls(b *strings.Builder, raw json.RawMessage) {
+	if len(raw) == 0 || string(raw) == "null" || string(raw) == "[]" {
+		return
+	}
+	b.WriteString("Prior assistant tool calls:\n")
+	// Replayed in the format the model is asked to answer in.
+	var calls []ToolCall
+	decoded := json.Unmarshal(raw, &calls) == nil
+	argsByCall := make([]map[string]json.RawMessage, len(calls))
+	for i, call := range calls {
+		if strings.TrimSpace(call.Function.Arguments) != "" && json.Unmarshal([]byte(call.Function.Arguments), &argsByCall[i]) != nil {
+			decoded = false
+		}
+	}
+	// Keep undecodable arguments verbatim rather than replaying an empty call.
+	if !decoded {
+		b.WriteString(CompactJSON(string(raw)) + "\n")
+		return
+	}
+	b.WriteString("<function_calls>\n")
+	for i, call := range calls {
+		args := argsByCall[i]
+		b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + call.ID + "\">\n")
+		for _, key := range slices.Sorted(maps.Keys(args)) {
+			text := string(args[key])
+			_ = json.Unmarshal(args[key], &text)
+			// Add a formatting newline where replay would otherwise lose one.
+			if strings.HasPrefix(text, "\n") || strings.HasPrefix(text, "\r\n") {
+				text = "\n" + text
+			}
+			if strings.HasSuffix(text, "\n") {
+				text += "\n"
+			}
+			b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
+		}
+		b.WriteString("</invoke>\n")
+	}
+	b.WriteString("</function_calls>\n")
+}
+
+// toolNameAliases maps the human names models reach for onto the tool names
+// clients advertise. Keep this list explicit: guessing from substrings silently
+// rewrites calls the model meant as something else.
+var toolNameAliases = map[string]string{
+	"agent":     "subagent",
+	"task":      "subagent",
+	"subagent":  "subagent",
+	"delegate":  "subagent",
+	"command":   "bash",
+	"shell":     "bash",
+	"terminal":  "bash",
+	"readfile":  "read",
+	"writefile": "write",
+}
+
+func lastToolNameSegment(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.ToLower(trimmed[strings.LastIndexAny(trimmed, ":/.")+1:])
+}
+
+// ResolveToolName snaps a model-emitted name onto one of the advertised tools.
+// Clients drop calls whose name they cannot resolve, so an unmatched "Agent" for
+// an advertised "subagent" silently loses the turn. Matching is deliberately
+// strict: exact, then case-insensitive, then an explicit alias, then an equal
+// trailing namespace segment ("tools:subagent" -> "subagent").
+func ResolveToolName(name string, declared []string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || len(declared) == 0 {
+		return trimmed
+	}
+	for _, candidate := range declared {
+		if candidate == trimmed {
+			return candidate
+		}
+	}
+	lowered := strings.ToLower(trimmed)
+	for _, candidate := range declared {
+		if strings.ToLower(candidate) == lowered {
+			return candidate
+		}
+	}
+	if alias, ok := toolNameAliases[lowered]; ok {
+		for _, candidate := range declared {
+			if strings.ToLower(candidate) == alias {
+				return candidate
+			}
+		}
+	}
+	segment := lastToolNameSegment(trimmed)
+	if segment != "" {
+		matched := ""
+		for _, candidate := range declared {
+			if lastToolNameSegment(candidate) == segment {
+				if matched != "" {
+					matched = "" // ambiguous, do not guess
+					break
+				}
+				matched = candidate
+			}
+		}
+		if matched != "" {
+			return matched
+		}
+	}
+	return trimmed
+}
+
+// Both streaming and final parsing use these exact opening markers.
+var toolCallWrappers = [...]struct{ open, close string }{
+	{"<function_calls>", "</function_calls>"},
+	{"```tool_calls\n", "\n```"},
+	{"```tool_calls\r\n", "\n```"},
+}
+
+var (
+	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
+	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+)
+
+// ParseToolCalls accepts only a complete leading wrapper, and validates the whole
+// block before returning any calls.
+func ParseToolCalls(response string, tools []json.RawMessage) ([]ToolCall, bool) {
+	names := ToolNamesFromSpecs(tools)
+	if len(names) == 0 {
+		return nil, false
+	}
+	text := strings.TrimSpace(response)
+	for _, wrapper := range toolCallWrappers {
+		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
+			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
+				calls := parseInvokes(body, tools, names)
+				return calls, len(calls) > 0
+			}
+		}
+	}
+	return nil, false
+}
+
+func parseInvokes(body string, tools []json.RawMessage, names []string) []ToolCall {
+	propertiesByTool := map[string]map[string]json.RawMessage{}
+	for _, raw := range tools {
+		var tool struct {
+			Function struct {
+				Name       string
+				Parameters struct{ Properties map[string]json.RawMessage }
+			}
+		}
+		_ = json.Unmarshal(raw, &tool)
+		propertiesByTool[tool.Function.Name] = tool.Function.Parameters.Properties
+	}
+	var calls []ToolCall
+	for body = strings.TrimSpace(body); body != ""; body = strings.TrimSpace(body) {
+		m := invokePattern.FindStringSubmatch(body)
+		if m == nil {
+			return nil
+		}
+		body = strings.TrimSpace(body[len(m[0]):])
+		name := ResolveToolName(m[1], names)
+		if !slices.Contains(names, name) {
+			return nil
+		}
+		args := map[string]any{}
+		for !strings.HasPrefix(body, "</invoke>") {
+			param := parameterPattern.FindStringSubmatch(body)
+			if param == nil {
+				return nil
+			}
+			key := param[1]
+			schema, declared := propertiesByTool[name][key]
+			if _, duplicate := args[key]; !declared || duplicate {
+				return nil
+			}
+			// Use the first terminator; never backtrack to a later tag to make
+			// a malformed parameter or call look valid.
+			valueText, rest, closed := strings.Cut(body[len(param[0]):], "</parameter>")
+			if !closed || strings.Contains(valueText, "<parameter ") {
+				return nil
+			}
+			body = strings.TrimSpace(rest)
+			valueText = trimParameterLineBreaks(valueText)
+			args[key] = valueText
+			value := strings.TrimSpace(valueText)
+			kinds := parameterSchemaKinds(schema)
+			var kind parameterKinds
+			if value != "" {
+				kind = parameterJSONKind(value[0])
+			}
+			valid := json.Valid([]byte(value))
+			// When the schema rules out strings, the value must be JSON of
+			// an allowed kind; otherwise the whole batch stays text.
+			if kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
+				return nil
+			}
+			if valid && kind != parameterString && kinds&parameterUnspecified == 0 && kinds&kind != 0 && (kinds&parameterString == 0 || kind&parameterContainer != 0) {
+				args[key] = json.RawMessage(value)
+			}
+		}
+		body = body[len("</invoke>"):]
+		raw, _ := json.Marshal(args)
+		i := len(calls)
+		calls = append(calls, ToolCall{
+			Index:    i,
+			ID:       fmt.Sprintf("call_%s_%d", newCallID(), i),
+			Type:     "function",
+			Function: FunctionCallDesc{Name: name, Arguments: string(raw)},
+		})
+	}
+	return calls
+}
+
+// Trim a single formatting line break at each edge, leaving other whitespace intact.
+func trimParameterLineBreaks(text string) string {
+	if rest, ok := strings.CutPrefix(text, "\r\n"); ok {
+		text = rest
+	} else {
+		text = strings.TrimPrefix(text, "\n")
+	}
+	if rest, ok := strings.CutSuffix(text, "\r\n"); ok {
+		return rest
+	}
+	return strings.TrimSuffix(text, "\n")
+}
+
+type parameterKinds uint8
+
+const (
+	parameterString parameterKinds = 1 << iota
+	parameterObject
+	parameterArray
+	parameterOther // non-string scalar
+	parameterUnspecified
+	parameterContainer = parameterObject | parameterArray
+)
+
+func parameterJSONKind(first byte) parameterKinds {
+	switch first {
+	case '"':
+		return parameterString
+	case '{':
+		return parameterObject
+	case '[':
+		return parameterArray
+	default:
+		return parameterOther
+	}
+}
+
+// parameterSchemaKinds looks only at top-level shape hints for decoding. It
+// doesn't resolve references or validate required fields, literals, or nested values.
+func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
+	var s struct {
+		Type                any
+		Enum                []json.RawMessage
+		Const               json.RawMessage
+		AnyOf, OneOf, AllOf []json.RawMessage
+	}
+	if json.Unmarshal(raw, &s) != nil {
+		return parameterUnspecified
+	}
+	var kinds parameterKinds
+	addType := func(name any) {
+		switch name {
+		case "string":
+			kinds |= parameterString
+		case "object":
+			kinds |= parameterObject
+		case "array":
+			kinds |= parameterArray
+		case "number", "integer", "boolean", "null":
+			kinds |= parameterOther
+		default:
+			kinds |= parameterUnspecified
+		}
+	}
+	switch types := s.Type.(type) {
+	case []any:
+		for _, name := range types {
+			addType(name)
+		}
+	case nil:
+	default:
+		addType(types)
+	}
+	// An explicit type remains a constraint even when a subschema
+	// doesn't declare its own type.
+	if kinds == 0 {
+		for _, literal := range append(s.Enum, s.Const) {
+			if len(literal) > 0 {
+				kinds |= parameterJSONKind(literal[0])
+			}
+		}
+		for _, branch := range append(s.AnyOf, s.OneOf...) {
+			kinds |= parameterSchemaKinds(branch)
+		}
+	}
+	if kinds == 0 {
+		kinds = parameterUnspecified
+	}
+	// Unlike a union, every allOf branch applies. A branch without a
+	// known kind doesn't narrow the other branches' type constraints.
+	for _, branch := range s.AllOf {
+		required := parameterSchemaKinds(branch)
+		if required&parameterUnspecified != 0 {
+			continue
+		}
+		if kinds&parameterUnspecified != 0 {
+			kinds = required
+		} else {
+			kinds &= required
+		}
+	}
+	if kinds == 0 {
+		return parameterUnspecified
+	}
+	return kinds
+}

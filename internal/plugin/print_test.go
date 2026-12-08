@@ -646,3 +646,96 @@ func TestOversizedPrintMediaStagesOnceAndReleasesRefs(t *testing.T) {
 		t.Fatalf("staged prompt file was not removed by cleanup: err=%v", err)
 	}
 }
+
+func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	const wrapper = `<function_calls><invoke name="sample"></invoke></function_calls>`
+	const prefix = `<function_calls>`
+	const rejected = wrapper + "\nA plain note."
+	const parameter = `<function_calls><invoke name="sample"><parameter name="label">`
+	const parameterEnd = `</parameter></invoke></function_calls>`
+	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}}]}`
+	for _, tt := range []struct {
+		name, delta, final, content string
+		calls                       int
+	}{
+		{name: "sent prose cannot become a call", delta: "A plain note.", final: wrapper, content: "A plain note."},
+		{name: "held delta disagrees with final call", delta: prefix + " ", final: wrapper, content: wrapper},
+		{name: "final completes held call", delta: prefix, final: wrapper, calls: 1},
+		{name: "final trims leading whitespace from held prefix", delta: " \n" + prefix, final: wrapper, calls: 1},
+		{name: "final trims outer whitespace from complete held call", delta: "\n" + wrapper + "\r\n", final: wrapper, calls: 1},
+		{name: "final changes whitespace inside held parameter", delta: parameter + "note ", final: parameter + "note" + parameterEnd, content: parameter + "note" + parameterEnd},
+		{name: "final only call", final: wrapper, calls: 1},
+		{name: "final only prose", final: "A plain note.", content: "A plain note."},
+		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
+		{name: "blank final falls back to sent prose", delta: "A plain note.", final: " \n", content: "A plain note."},
+		{name: "held wrapper rejected by final suffix", delta: wrapper, final: rejected, content: rejected},
+		{name: "held prefix replaced by terminal text", delta: prefix, final: "A plain note.", content: "A plain note."},
+		{name: "sent prose extended by final suffix", delta: "A plain", final: "A plain note.", content: "A plain note."},
+		{name: "sent prose not repeated", delta: "A plain note.", final: "A plain note.", content: "A plain note."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "agy")
+			delta, err := json.Marshal(map[string]any{"event": "step_update", "step_update": map[string]any{"step_type": "agent_response", "text_delta": tt.delta}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := json.Marshal(map[string]any{"event": "result", "result": agytypes.Result{Status: "SUCCESS", Response: tt.final}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\ncat >/dev/null\ncat <<'NDJSON'\n" + string(delta) + "\n" + string(result) + "\nNDJSON\n"
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			prevEmit, prevClose := openai.StreamEmitChunk, openai.StreamClose
+			t.Cleanup(func() { openai.StreamEmitChunk, openai.StreamClose = prevEmit, prevClose })
+			var content strings.Builder
+			var calls int
+			var finish string
+			var closed bool
+			var closeErr error
+			openai.StreamEmitChunk = func(_ string, raw []byte) error {
+				payload := strings.TrimSpace(strings.TrimPrefix(string(raw), "data: "))
+				if payload == "[DONE]" {
+					return nil
+				}
+				var chunk struct {
+					Choices []struct {
+						Delta struct {
+							Content   string            `json:"content"`
+							ToolCalls []openai.ToolCall `json:"tool_calls"`
+						} `json:"delta"`
+						Finish string `json:"finish_reason"`
+					} `json:"choices"`
+				}
+				if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+					return err
+				}
+				for _, choice := range chunk.Choices {
+					content.WriteString(choice.Delta.Content)
+					calls += len(choice.Delta.ToolCalls)
+					if choice.Finish != "" {
+						finish = choice.Finish
+					}
+				}
+				return nil
+			}
+			openai.StreamClose = func(_ string, err error) { closed, closeErr = true, err }
+			ExecuteStream(pluginabi.ExecutorRequest{StreamID: "s-terminal", Model: "agy/default", Payload: []byte(toolPayload)}, AgyExecution{
+				cfg:    config.Config{BinaryPath: bin, PrintTimeout: "3s"},
+				opts:   agytypes.Options{HasTools: true, OutputFormat: "stream-json"},
+				prompt: "hi",
+			})
+			wantFinish := "stop"
+			if tt.calls > 0 {
+				wantFinish = "tool_calls"
+			}
+			if !closed || closeErr != nil || content.String() != tt.content || calls != tt.calls || finish != wantFinish {
+				t.Fatalf("closed=%v err=%v: got content=%q calls=%d finish=%q; want content=%q calls=%d finish=%q", closed, closeErr, content.String(), calls, finish, tt.content, tt.calls, wantFinish)
+			}
+		})
+	}
+}

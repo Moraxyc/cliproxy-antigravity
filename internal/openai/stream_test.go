@@ -15,7 +15,7 @@ import (
 
 func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 	for _, response := range []string{"", "   \n\t "} {
-		_, err := MakeChatCompletion("agy/gemini-4-argon-high", nil, nil, agytypes.Result{
+		_, err := MakeChatCompletion("agy/gemini-4-argon-high", nil, agytypes.Result{
 			Status:   "SUCCESS",
 			Response: response,
 		})
@@ -33,9 +33,10 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
-	raw, err := MakeChatCompletion("gemini-3.8-flash-high", nil, nil, agytypes.Result{
+	tools := DeclaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"search","parameters":{"properties":{"query":{"type":"string"}}}}}]}`))
+	raw, err := MakeChatCompletion("gemini-3.8-flash-high", tools, agytypes.Result{
 		Status:   "SUCCESS",
-		Response: "```tool_calls\n[{\"name\":\"search\",\"arguments\":{\"query\":\"golang\"}}]\n```",
+		Response: "<function_calls>\n<invoke name=\"search\">\n<parameter name=\"query\">golang</parameter>\n</invoke>\n</function_calls>",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +61,7 @@ func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsUsageAndConversation(t *testing.T) {
-	raw, err := MakeChatCompletion("agy/test", nil, nil, agytypes.Result{
+	raw, err := MakeChatCompletion("agy/test", nil, agytypes.Result{
 		ConversationID: "conv-xyz-99",
 		Status:         "SUCCESS",
 		Response:       "done",
@@ -186,11 +187,19 @@ func TestChatStreamKeepaliveAndStopOrdering(t *testing.T) {
 	}
 }
 
+func feedCharByChar(f *ToolStreamFilter, s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		b.WriteString(f.Feed(s[i : i+1]))
+	}
+	return b.String()
+}
+
 func TestToolStreamFilter(t *testing.T) {
 	f1 := NewToolStreamFilter(true)
-	s1 := "```\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
+	s1 := "<function_calls>\n<invoke name=\"read\">\n<parameter name=\"path\">a.nix</parameter>\n</invoke>\n</function_calls>"
 	if emitted := feedCharByChar(f1, s1); emitted != "" {
-		t.Fatalf("leading bare tool call leaked content: %q", emitted)
+		t.Fatalf("leading <function_calls> leaked content: %q", emitted)
 	}
 	if f1.Text() != s1 {
 		t.Fatalf("text mismatch: %q", f1.Text())
@@ -200,51 +209,25 @@ func TestToolStreamFilter(t *testing.T) {
 	s2 := "```\nhello world\n```"
 	emitted2 := feedCharByChar(f2, s2) + f2.Tail()
 	if emitted2 != s2 {
-		t.Fatalf("non-JSON bare block got %q, want %q", emitted2, s2)
+		t.Fatalf("non-tool bare block got %q, want %q", emitted2, s2)
 	}
 
 	f3 := NewToolStreamFilter(true)
-	s3 := "⏵ Reading\n```tool_calls\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
-	emitted3 := feedCharByChar(f3, s3)
-	if emitted3 != "⏵ Reading\n" {
-		t.Fatalf("expected only leading prose emitted, got %q", emitted3)
-	}
-	if f3.EmittedText() != "⏵ Reading\n" {
-		t.Fatalf("EmittedText = %q", f3.EmittedText())
+	s3 := "```tool_calls\n<invoke name=\"read\"><parameter name=\"path\">a.nix</parameter></invoke>\n```"
+	if emitted3 := feedCharByChar(f3, s3); emitted3 != "" {
+		t.Fatalf("leading ```tool_calls leaked content: %q", emitted3)
 	}
 
 	f4 := NewToolStreamFilter(true)
-	s4 := "Here is example:\n```json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```\n\nThat is all."
+	s4 := "Here is an example:\n<function_calls><invoke name=\"bash\"></invoke></function_calls>\nDone."
 	emitted4 := feedCharByChar(f4, s4) + f4.Tail()
 	if emitted4 != s4 {
-		t.Fatalf("example ```json block got %q, want %q", emitted4, s4)
+		t.Fatalf("prose example block got %q, want %q", emitted4, s4)
 	}
 
-	f5 := NewToolStreamFilter(true)
-	s5 := "Let me check:\n```json\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```\n"
-	emitted5 := feedCharByChar(f5, s5)
-	if emitted5 != "Let me check:\n" {
-		t.Fatalf("expected only leading prose emitted, got %q", emitted5)
-	}
-
-	f6 := NewToolStreamFilter(true)
-	s6 := "Note:\n```go\nfmt.Println(1)\n```\n```tool_calls\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```"
-	emitted6 := feedCharByChar(f6, s6)
-	want6 := "Note:\n```go\nfmt.Println(1)\n```\n"
-	if emitted6 != want6 {
-		t.Fatalf("got %q, want %q", emitted6, want6)
-	}
-
-	f7 := NewToolStreamFilter(true)
-	s7 := "⏵ Checking\n```\n```json\n[{\"name\":\"read\",\"arguments\":{\"path\":\"a.nix\"}}]\n```\n```"
-	if emitted7 := feedCharByChar(f7, s7); emitted7 != "⏵ Checking\n" {
-		t.Fatalf("expected only leading prose emitted, got %q", emitted7)
-	}
-
-	f8 := NewToolStreamFilter(true)
-	s8 := "⏵ Checking\n```json\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \\'hi\\'\",},}]\n```"
-	if emitted8 := feedCharByChar(f8, s8); emitted8 != "⏵ Checking\n" {
-		t.Fatalf("expected only leading prose emitted, got %q", emitted8)
+	f5 := NewToolStreamFilter(false)
+	if emitted5 := feedCharByChar(f5, s1); emitted5 != s1 {
+		t.Fatalf("no-tools filter held text: got %q, want %q", emitted5, s1)
 	}
 }
 
@@ -294,24 +277,21 @@ func TestChatStreamEmitWithMeasurements(t *testing.T) {
 
 func TestToolCallPrefixState(t *testing.T) {
 	tests := map[string]ToolPrefixState{
-		"":                  toolPrefixPending,
-		"  ":                toolPrefixPending,
-		"`":                 toolPrefixPending,
-		"```tool":           toolPrefixPending,
-		"```tool_calls\n[":  toolPrefixMatch,
-		"```json":           toolPrefixMatch,
-		"\n[{":              toolPrefixMatch,
-		"Hello":             toolPrefixNone,
-		"```python\nprint)": toolPrefixNone,
-		"```\n":             toolPrefixPending,
-		"```\n[{":           toolPrefixMatch,
-		"```\nhello":        toolPrefixNone,
-		"```tool_call\n[":   toolPrefixMatch,
-		"````tool_calls\n[": toolPrefixMatch,
-		"```JSON\n[":        toolPrefixMatch,
-		"``` json\n[":       toolPrefixMatch,
-		"~~~tool_calls\n[":  toolPrefixMatch,
-		"```\r":             toolPrefixPending,
+		"":                   toolPrefixPending,
+		"  ":                 toolPrefixPending,
+		"`":                  toolPrefixPending,
+		"```tool":            toolPrefixPending,
+		"```tool_calls":      toolPrefixPending,
+		"```tool_calls\r":    toolPrefixPending,
+		"```tool_calls\n<":   toolPrefixMatch,
+		"```tool_calls\r\n<": toolPrefixMatch,
+		"```tool_calls<":     toolPrefixNone,
+		"\n<invoke":          toolPrefixNone,
+		"<function_c":        toolPrefixPending,
+		"<function_calls>":   toolPrefixMatch,
+		"\n[{":               toolPrefixNone,
+		"Hello":              toolPrefixNone,
+		"```python\nprint)":  toolPrefixNone,
 	}
 	for text, want := range tests {
 		if got := toolCallPrefixState(text); got != want {

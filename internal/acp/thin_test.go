@@ -59,7 +59,6 @@ func TestThinConvKeyAndScopeIsolation(t *testing.T) {
 	cfgThin.Mode = config.ModeACPThin
 	cfgThin.DisableSystemPromptAppend = true
 	cfgThin.SensitiveWords = []string{"secret"}
-	cfgThin.ToolCallFormat = config.ToolCallFormatTag
 	cfgFat := config.Default()
 	cfgFat.Mode = config.ModeACPFat
 
@@ -71,7 +70,7 @@ func TestThinConvKeyAndScopeIsolation(t *testing.T) {
 	}
 }
 
-func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
+func TestBuildThinBlocksForwardsAllToolsAndUsesFunctionCalls(t *testing.T) {
 	tools := make([]json.RawMessage, 25)
 	for i := range tools {
 		tools[i] = json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":"tool_%02d","parameters":{"type":"object"}}}`, i+1))
@@ -82,7 +81,6 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.Mode = config.ModeACPThin
-	cfg.ToolCallFormat = config.ToolCallFormatTag
 	plan := &thinPlan{chatReq: chatReq, tools: chatReq.Tools, opts: agytypes.Options{NativeModel: "gemini-4-hydrogen"}, cfg: cfg}
 	blocks, paths, _, err := buildThinBlocks(plan)
 	if err != nil {
@@ -93,8 +91,8 @@ func TestBuildThinBlocksForwardsAllToolsAndLocksJSON(t *testing.T) {
 	if !strings.Contains(text, "tool_25") {
 		t.Fatalf("acp-thin truncated tools; tool_25 missing")
 	}
-	if !strings.Contains(text, "```tool_calls") || strings.Contains(text, "<tool_call name=") {
-		t.Fatalf("acp-thin must lock JSON tool instructions, got: %.400s", text)
+	if !strings.Contains(text, "<function_calls>") || strings.Contains(text, "tool_calls JSON") {
+		t.Fatalf("acp-thin must emit <function_calls> tool instructions, got: %.400s", text)
 	}
 }
 
@@ -180,13 +178,14 @@ func TestThinPlanOversizedStageVsError(t *testing.T) {
 		{Role: "assistant", Content: json.RawMessage(`"hello"`)},
 	}
 	stageClient := &acpClient{dead: make(chan struct{}), in: nopWriteCloser{}, cmd: &exec.Cmd{}}
-	stageKey := ThinConvKey(thinConvScope(stageCfg, opts), nil, prior)
-	PutConv(stageKey, &Conv{client: stageClient, sessionID: "sess-thin-stage"})
 	stageFollowReq := pluginabi.ExecutorRequest{
 		Model:   "agy/gemini-4-hydrogen",
-		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + ` FOLLOW-END"}]}`),
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"sample"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + ` FOLLOW-END"}]}`),
 	}
-	followPlan, err := planThinRequest(stageFollowReq, opts, stageCfg)
+	optsWithTools := agytypes.Options{NativeModel: "gemini-4-hydrogen", HasTools: true}
+	stageKey := ThinConvKey(thinConvScope(stageCfg, optsWithTools), openai.DeclaredTools(stageFollowReq.Payload), prior)
+	PutConv(stageKey, &Conv{client: stageClient, sessionID: "sess-thin-stage"})
+	followPlan, err := planThinRequest(stageFollowReq, optsWithTools, stageCfg)
 	if err != nil {
 		t.Fatalf("oversized thin follow-up should stage, got err: %v", err)
 	}
@@ -194,6 +193,9 @@ func TestThinPlanOversizedStageVsError(t *testing.T) {
 		t.Fatalf("expected reused thin session, got %+v", followPlan.reuse)
 	}
 	followHandoff, _ := followPlan.follow[0]["text"].(string)
+	if !strings.Contains(followHandoff, "<function_calls>") || strings.Contains(followHandoff, "tool_calls JSON") {
+		t.Fatalf("staged follow-up must advertise <function_calls>, got %q", followHandoff)
+	}
 	followStaged, err := os.ReadFile(stagedPathFromThinHandoff(t, followHandoff))
 	if err != nil {
 		t.Fatalf("staged follow-up file missing: %v", err)

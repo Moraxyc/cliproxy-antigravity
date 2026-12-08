@@ -73,9 +73,8 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 			return AgyExecution{}, err
 		}
 	}
-	toolFormat := config.EffectiveToolCallFormat(cfg)
 	var mediaRefs []string
-	prompt, err := openai.BuildChatPromptWithAttachmentsTracked(chatReq, nativeID, cfg.Workdir, false, nil, &mediaRefs, toolFormat)
+	prompt, err := openai.BuildChatPromptWithAttachmentsTracked(chatReq, nativeID, cfg.Workdir, false, nil, &mediaRefs)
 	if err != nil {
 		media.ReleaseRefs(mediaRefs)
 		return AgyExecution{}, err
@@ -110,7 +109,7 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		pluginabi.HostLog(req.HostCallbackID, "info", fmt.Sprintf("staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(staged), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-		run.prompt = openai.FileHandoffPromptFor(path, staged, hasTools, hasMedia, toolFormat)
+		run.prompt = openai.FileHandoffPromptFor(path, staged, hasTools, hasMedia)
 		run.stagedBytes = len(staged)
 		cleanupSteps = append(cleanupSteps, func() { openai.RemoveStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {
@@ -155,7 +154,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := openai.MakeChatCompletionForFormat(req.Model, req.Payload, result, config.EffectiveToolCallFormat(cfg))
+		payload, err := openai.MakeChatCompletionForPayload(req.Model, req.Payload, result)
 		if err != nil {
 			var pe *pluginabi.Error
 			if result.StagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -213,7 +212,7 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	run.session.NativeID = agytypes.NonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.ClientID()
 
-	payload, err := openai.MakeChatCompletionForFormat(req.Model, req.Payload, result, config.EffectiveToolCallFormat(cfg))
+	payload, err := openai.MakeChatCompletionForPayload(req.Model, req.Payload, result)
 	if err != nil {
 		var pe *pluginabi.Error
 		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -318,8 +317,12 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	var terminal *agytypes.Result
 	var streamError string
-	// With client tools, hold text back whenever it could start or enter a tool-call block.
-	filter := openai.NewToolStreamFilterForFormat(opts.HasTools, config.EffectiveToolCallFormat(cfg))
+	effectiveTools := openai.EffectiveTools(req.Payload)
+	if !opts.HasTools {
+		effectiveTools = nil
+	}
+	// With client tools, hold leading text back while it may start a tool-call block.
+	filter := openai.NewToolStreamFilter(len(effectiveTools) > 0)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -413,16 +416,8 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 
-	fullResponse := terminal.Response
-	if fullResponse == "" {
-		fullResponse = filter.Text()
-	}
-
-	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)
-	allowTools = allowTools && opts.HasTools
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(fullResponse, allowTools, declared, schemas, config.EffectiveToolCallFormat(cfg))
-	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
+	fullResponse, toolCalls, isToolCall, pendingContent := filter.ReconcileTerminal(terminal.Response, effectiveTools)
+	if strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
@@ -433,7 +428,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		}
 		return
 	}
-	if opts.HasTools && isToolCall {
+	if isToolCall {
 		if err := emit(map[string]any{
 			"tool_calls": toolCalls,
 		}, nil, nil); err != nil {
@@ -457,14 +452,10 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 
-	// If it was buffered thinking it was a tool call but turned out not to be
-	if tail := filter.Tail(); tail != "" {
-		if err := emit(map[string]any{"content": tail}, nil, nil); err != nil {
-			out.CloseError(err)
-			return
-		}
-	} else if filter.Len() == 0 && terminal.Response != "" {
-		if err := emit(map[string]any{"content": terminal.Response}, nil, nil); err != nil {
+	// Flush the full result if held, or only its unsent suffix if it extends
+	// text already delivered. An inconsistent final cannot retract that text.
+	if pendingContent != "" {
+		if err := emit(map[string]any{"content": pendingContent}, nil, nil); err != nil {
 			out.CloseError(err)
 			return
 		}

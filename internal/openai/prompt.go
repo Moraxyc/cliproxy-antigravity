@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -130,14 +129,14 @@ func RequestHasMedia(req CompletionRequest) bool {
 // BuildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 // Auxiliary print-mode builds do not keep staged media refs pinned.
-func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
-	return BuildChatPromptWithAttachmentsTracked(req, convID, workdir, staged, attachments, nil, toolFormat)
+func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock) (string, error) {
+	return BuildChatPromptWithAttachmentsTracked(req, convID, workdir, staged, attachments, nil)
 }
 
 // BuildChatPromptWithAttachmentsTracked renders the forwarded prompt and, when
 // attachments is nil (print mode) and mediaRefs is non-nil, records staged media
 // paths whose cache references remain held until the caller releases them.
-func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, mediaRefs *[]string, toolFormat string) (string, error) {
+func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, mediaRefs *[]string) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -183,7 +182,7 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
 	if len(tools) > 0 {
-		WriteToolInstruction(&b, tools, toolFormat)
+		WriteToolInstruction(&b, tools)
 	}
 
 	for i, msg := range messages {
@@ -215,11 +214,7 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 				b.WriteByte('\n')
 			}
 		}
-		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
-			b.WriteString("Prior assistant tool calls:\n")
-			b.WriteString(CompactJSON(string(msg.ToolCalls)))
-			b.WriteByte('\n')
-		}
+		writePriorToolCalls(&b, msg.ToolCalls)
 	}
 	if directive := ToolChoiceInstruction(tc, hasTools); directive != "" {
 		b.WriteByte('\n')
@@ -250,7 +245,7 @@ func messageHasAttachments(raw json.RawMessage) bool {
 // BuildChatPromptSplit separates bridge preamble, client tool declarations, and leading
 // system/developer messages into systemPrompt (for ACP _meta.antigravity.systemPrompt.append)
 // while keeping the conversation transcript and attachments in userPrompt.
-func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, string, error) {
+func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]media.PromptBlock) (string, string, error) {
 	splitIdx := 0
 	for splitIdx < len(req.Messages) {
 		msg := req.Messages[splitIdx]
@@ -284,7 +279,7 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
 	sysB.WriteString(HybridReadPolicyFor(hasTools, RequestHasMedia(req)))
 	if hasTools {
-		WriteToolInstruction(&sysB, tools, toolFormat)
+		WriteToolInstruction(&sysB, tools)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := MessageContent(msg.Content, workdir, nil)
@@ -356,11 +351,7 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 				userB.WriteByte('\n')
 			}
 		}
-		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
-			userB.WriteString("Prior assistant tool calls:\n")
-			userB.WriteString(CompactJSON(string(msg.ToolCalls)))
-			userB.WriteByte('\n')
-		}
+		writePriorToolCalls(&userB, msg.ToolCalls)
 	}
 	if directive != "" {
 		userB.WriteByte('\n')
@@ -369,11 +360,11 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 	return strings.TrimRight(sysB.String(), "\n"), userB.String(), nil
 }
 
-func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, toolFormat string) (string, error) {
-	return BuildFollowUpPromptWithChoice(messages, hasTools, workdir, attachments, toolFormat, ToolChoiceDirective{})
+func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock) (string, error) {
+	return BuildFollowUpPromptWithChoice(messages, hasTools, workdir, attachments, ToolChoiceDirective{})
 }
 
-func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, toolFormat string, tc ToolChoiceDirective) (string, error) {
+func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, tc ToolChoiceDirective) (string, error) {
 	directive := ToolChoiceInstruction(tc, hasTools)
 	allowToolsThisTurn := hasTools && tc.Mode != "none"
 	hasMedia := MessagesHaveMedia(messages)
@@ -412,11 +403,7 @@ func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir st
 		}
 	}
 	if allowToolsThisTurn {
-		if toolFormat == config.ToolCallFormatJSON {
-			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block (no preamble, status line, or outer wrapper fence) as instructed earlier.]\n")
-		} else {
-			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with <tool_call name=\"...\"><arg name=\"...\">...</arg></tool_call> blocks (no markdown fence, preamble, or status line) as instructed earlier.]\n")
-		}
+		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.]\n")
 	}
 	if directive != "" {
 		if !allowToolsThisTurn {
@@ -425,29 +412,6 @@ func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir st
 		b.WriteString(directive)
 	}
 	return b.String(), nil
-}
-
-// WriteToolInstruction renders the client-side tool calling contract.
-func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage, format string) {
-	if format != config.ToolCallFormatJSON {
-		writeTagToolInstruction(b, tools)
-		return
-	}
-	b.WriteString("[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]\n")
-	b.WriteString("The client application has provided the following tools:\n")
-	for _, tool := range tools {
-		b.WriteString(CompactJSON(string(tool)))
-		b.WriteByte('\n')
-	}
-	if names := ToolNamesFromSpecs(tools); len(names) > 0 {
-		b.WriteString("\nCall tools by these exact names (case-sensitive), never a paraphrase such as \"Agent\" for \"subagent\": ")
-		b.WriteString(strings.Join(names, ", "))
-		b.WriteString("\n")
-	}
-	b.WriteString("\nIf a client tool call is needed, reply ONLY with a JSON block in this exact markdown code fence (no preamble, status line, or outer wrapper fence; keep any nested backticks JSON-escaped inside string values):\n")
-	b.WriteString("```tool_calls\n[\n  {\n    \"name\": \"tool_name\",\n    \"arguments\": { ... }\n  }\n]\n```\n")
-	b.WriteString("If no tool call is needed, provide your regular assistant response without the ```tool_calls code block.\n")
-	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
 func stageImage(dataURLOrPath string, workdir string) (string, error) {

@@ -20,7 +20,7 @@ import (
 // - in-memory session reuse only (no disk session index or soft affinity)
 // - no systemPrompt.append, no sensitive_* sanitization, no cpa-stage
 // - oversized prompts stage to the private temp dir (matching print mode and upstream acp)
-// - JSON tool-call protocol locked (no tag protocol)
+// - <function_calls> tool-call protocol
 // - streaming agent_thought_chunk forwarded as reasoning_content (non-streaming ignores thoughts)
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
@@ -76,20 +76,20 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 	p.staged = append(p.staged, path)
 	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
 	if followUp {
-		return FollowUpHandoffPromptFor(path, staged, hasTools, hasMedia, config.ToolCallFormatJSON), len(staged), nil
+		return FollowUpHandoffPromptFor(path, staged, hasTools, hasMedia), len(staged), nil
 	}
-	return openai.FileHandoffPromptFor(path, staged, hasTools, hasMedia, config.ToolCallFormatJSON), len(staged), nil
+	return openai.FileHandoffPromptFor(path, staged, hasTools, hasMedia), len(staged), nil
 }
 
 func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {
 	var attachments []media.PromptBlock
-	prompt, err := openai.BuildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, config.ToolCallFormatJSON)
+	prompt, err := openai.BuildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	if limit := p.cfg.MaxPromptBytes; p.cfg.MaxPromptAction == config.PromptActionTrim && limit > 0 && len(prompt) > limit && len(attachments) == 0 {
 		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
-		_, trimmed, dropped, trimErr := trimMiddleForACP(p.chatReq, p.opts, p.cfg, limit, false, config.ToolCallFormatJSON)
+		_, trimmed, dropped, trimErr := trimMiddleForACP(p.chatReq, p.opts, p.cfg, limit, false)
 		if trimErr != nil {
 			return nil, nil, 0, trimErr
 		}
@@ -194,7 +194,7 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 func (p *thinPlan) planFollowUp(conv *Conv, last int, note string) error {
 	var attachments []media.PromptBlock
 	following := p.messages[last+1:]
-	text, err := openai.BuildFollowUpPrompt(following, len(p.tools) > 0, p.cfg.Workdir, &attachments, config.ToolCallFormatJSON)
+	text, err := openai.BuildFollowUpPrompt(following, len(p.tools) > 0, p.cfg.Workdir, &attachments)
 	stagedBytes := 0
 	if err == nil {
 		text, stagedBytes, err = p.applyPromptLimit(note+text, len(following), true)
@@ -366,9 +366,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 		}
 		return agytypes.Result{}, acpErr
 	}
-	declared := openai.DeclaredToolNames(req.Payload)
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(result.Response, len(declared) > 0, declared, nil, config.ToolCallFormatJSON)
-	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := openai.ParseToolCalls(result.Response, openai.EffectiveTools(req.Payload))
 	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
 	return result, nil
 }
@@ -382,7 +380,7 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 	defer plan.Release()
 
 	runACPStream(
-		parentCtx, req, cfg, opts, config.ToolCallFormatJSON, true, func() int { return plan.activeStagedBytes },
+		parentCtx, req, cfg, opts, true, func() int { return plan.activeStagedBytes },
 		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
 			return runThin(ctx, cfg, opts, plan, onDelta, onThought, onPromptStart, canRetry)
 		},

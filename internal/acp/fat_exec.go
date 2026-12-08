@@ -150,9 +150,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 		}
 		return agytypes.Result{}, acpErr
 	}
-	declared, schemas, allowTools := openai.EffectiveDeclaredTools(req.Payload)
-	toolCalls, isToolCall := openai.ExtractToolCallsForFormat(result.Response, allowTools && len(declared) > 0, declared, schemas, config.EffectiveToolCallFormat(cfg))
-	toolCalls = openai.NormalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := openai.ParseToolCalls(result.Response, openai.EffectiveTools(req.Payload))
 	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
 	return result, nil
 }
@@ -208,7 +206,7 @@ func (s *FatStream) Execute(parentCtx context.Context) {
 		parentCtx = context.Background()
 	}
 	runACPStream(
-		parentCtx, s.req, s.cfg, s.opts, config.EffectiveToolCallFormat(s.cfg), true,
+		parentCtx, s.req, s.cfg, s.opts, true,
 		func() int {
 			_, stagedBytes, _ := s.plan.activeStats()
 			return stagedBytes

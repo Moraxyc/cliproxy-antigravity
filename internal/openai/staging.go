@@ -270,23 +270,19 @@ func WriteReadPlan(b *strings.Builder, path, text string, hasMedia bool) {
 }
 
 // FileHandoffPrompt is the short inline prompt sent when the request is staged.
-func FileHandoffPrompt(path, staged string, hasTools bool, toolFormat string) string {
-	return FileHandoffPromptFor(path, staged, hasTools, false, toolFormat)
+func FileHandoffPrompt(path, staged string, hasTools bool) string {
+	return FileHandoffPromptFor(path, staged, hasTools, false)
 }
 
 // FileHandoffPromptFor is the short inline prompt sent when the request is staged,
 // keeping outer read guidance aligned with attached media files when hasMedia is true.
-func FileHandoffPromptFor(path, staged string, hasTools, hasMedia bool, toolFormat string) string {
+func FileHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
 	WriteReadPlan(&b, path, staged, hasMedia)
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
-		if toolFormat == config.ToolCallFormatJSON {
-			b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
-		} else {
-			b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <tool_call> blocks described there.\n")
-		}
+		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
 	} else {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
@@ -295,20 +291,16 @@ func FileHandoffPromptFor(path, staged string, hasTools, hasMedia bool, toolForm
 	return b.String()
 }
 
-func FileHandoffPromptSystemSplit(path, staged string, hasTools bool, toolFormat string) string {
-	return FileHandoffPromptSystemSplitFor(path, staged, hasTools, false, toolFormat)
+func FileHandoffPromptSystemSplit(path, staged string, hasTools bool) string {
+	return FileHandoffPromptSystemSplitFor(path, staged, hasTools, false)
 }
 
-func FileHandoffPromptSystemSplitFor(path, staged string, hasTools, hasMedia bool, toolFormat string) string {
+func FileHandoffPromptSystemSplitFor(path, staged string, hasTools, hasMedia bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) is stored in the file %s .\n", len(staged), path)
 	WriteReadPlan(&b, path, staged, hasMedia)
 	if hasTools {
-		if toolFormat == config.ToolCallFormatJSON {
-			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
-		} else {
-			b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the <tool_call> blocks described there.\n")
-		}
+		b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
 	} else {
 		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}

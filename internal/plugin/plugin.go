@@ -555,7 +555,7 @@ func PluginRegistration() pluginabi.Registration {
 func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string {
 	if run.opts.ConversationID != "" {
 		if chatReq, err := openai.DecodeRequest(req.Payload); err == nil {
-			if full, err := openai.BuildChatPromptWithAttachments(chatReq, "", run.cfg.Workdir, false, nil, config.EffectiveToolCallFormat(run.cfg)); err == nil {
+			if full, err := openai.BuildChatPromptWithAttachments(chatReq, "", run.cfg.Workdir, false, nil); err == nil {
 				return full
 			}
 		}
@@ -570,7 +570,7 @@ func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string
 	if err != nil {
 		return run.prompt
 	}
-	full, err := openai.BuildChatPromptWithAttachments(chatReq, "", run.cfg.Workdir, false, nil, config.EffectiveToolCallFormat(run.cfg))
+	full, err := openai.BuildChatPromptWithAttachments(chatReq, "", run.cfg.Workdir, false, nil)
 	if err != nil {
 		return run.prompt
 	}
