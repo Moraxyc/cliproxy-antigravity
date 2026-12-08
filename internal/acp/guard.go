@@ -88,7 +88,7 @@ func classifyACPBanner(banner string, strict bool) error {
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "individual quota reached") ||
 		strings.Contains(lower, "exhausted your capacity") ||
-		strings.Contains(lower, "credits balance is too low") ||
+		agy.IsAccountCreditExhaustion(banner) ||
 		strings.Contains(lower, "authentication expired") ||
 		strings.Contains(lower, " log back in") ||
 		strings.Contains(lower, "resource_exhausted") ||

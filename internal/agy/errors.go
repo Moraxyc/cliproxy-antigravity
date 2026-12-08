@@ -27,48 +27,113 @@ type StructuredError struct {
 }
 
 var (
-	resetDurationPhraseRe = regexp.MustCompile(`(?i)(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+([0-9][0-9a-zA-Z.\s,]*?)(?:\.|,|;|$|\n)`)
-	resetAtPhraseRe       = regexp.MustCompile(`(?i)(?:resets?\s+at|reset[_ ]?time[:= ]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
-	jsonDelayStringRe     = regexp.MustCompile(`(?i)"(?:retry_?delay|quota_?reset_?delay)"\s*:\s*"([^"]+)"`)
-	jsonDelayNumberRe     = regexp.MustCompile(`(?i)"(?:retry_?delay|quota_?reset_?delay)"\s*:\s*(\d+(?:\.\d+)?)`)
-	durationTokenRe       = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s|ms)\b`)
+	resetDurationTriggerRe = regexp.MustCompile(`(?i)\b(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+`)
+	resetAtPhraseRe        = regexp.MustCompile(`(?i)(?:resets?\s+at|reset[_ ]?time[:= ]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
+	jsonDelayStringRe      = regexp.MustCompile(`(?i)\\?"(?:retry_?delay|quota_?reset_?delay)\\?"\s*:\s*\\?"([^"\\]+)(\\?")?`)
+	jsonDelayNumberRe      = regexp.MustCompile(`(?i)\\?"(?:retry_?delay|quota_?reset_?delay)\\?"\s*:\s*(\d+(?:\.\d+)?)`)
 )
+
+func durationUnitMultiplier(unit string) (time.Duration, bool) {
+	switch strings.ToLower(unit) {
+	case "d", "day", "days":
+		return 24 * time.Hour, true
+	case "h", "hr", "hrs", "hour", "hours":
+		return time.Hour, true
+	case "m", "min", "mins", "minute", "minutes":
+		return time.Minute, true
+	case "s", "sec", "secs", "second", "seconds":
+		return time.Second, true
+	case "ms":
+		return time.Millisecond, true
+	default:
+		return 0, false
+	}
+}
+
+// scanDurationPrefix parses one or more "<number><unit>" segments from the start
+// of s, stopping at trailing punctuation or prose while rejecting non-unit words
+// such as "2steps".
+func scanDurationPrefix(s string) (time.Duration, int, bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	var total time.Duration
+	consumed := 0
+	tokens := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		numStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i+1 < len(s) && s[i] == '.' && s[i+1] >= '0' && s[i+1] <= '9' {
+			i++
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		}
+		val, err := strconv.ParseFloat(s[numStart:i], 64)
+		if err != nil || val < 0 {
+			break
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		unitStart := i
+		for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
+			i++
+		}
+		if i == unitStart {
+			break
+		}
+		mult, ok := durationUnitMultiplier(s[unitStart:i])
+		if !ok {
+			if tokens == 0 {
+				return 0, 0, false
+			}
+			break
+		}
+		total += time.Duration(val * float64(mult))
+		tokens++
+		consumed = i
+
+		sep := i
+		for sep < len(s) && (s[sep] == ' ' || s[sep] == '\t' || s[sep] == ',') {
+			sep++
+		}
+		if sep+3 <= len(s) && strings.EqualFold(s[sep:sep+3], "and") {
+			afterAnd := sep + 3
+			if afterAnd < len(s) && (s[afterAnd] == ' ' || s[afterAnd] == '\t') {
+				for afterAnd < len(s) && (s[afterAnd] == ' ' || s[afterAnd] == '\t') {
+					afterAnd++
+				}
+				sep = afterAnd
+			}
+		}
+		if sep >= len(s) || s[sep] < '0' || s[sep] > '9' {
+			break
+		}
+		i = sep
+	}
+	if tokens == 0 || total <= 0 {
+		return 0, 0, false
+	}
+	return total, consumed, true
+}
 
 func ParseDurationFlexible(raw string) (time.Duration, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, false
 	}
-	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+	if d, err := time.ParseDuration(strings.ToLower(s)); err == nil && d > 0 {
 		return d, true
 	}
-	matches := durationTokenRe.FindAllStringSubmatch(s, -1)
-	if len(matches) == 0 {
+	d, consumed, ok := scanDurationPrefix(s)
+	if !ok || strings.TrimSpace(s[consumed:]) != "" {
 		return 0, false
 	}
-	var total time.Duration
-	for _, m := range matches {
-		val, err := strconv.ParseFloat(m[1], 64)
-		if err != nil || val < 0 {
-			continue
-		}
-		switch strings.ToLower(m[2]) {
-		case "d", "day", "days":
-			total += time.Duration(val * float64(24*time.Hour))
-		case "h", "hr", "hrs", "hour", "hours":
-			total += time.Duration(val * float64(time.Hour))
-		case "m", "min", "mins", "minute", "minutes":
-			total += time.Duration(val * float64(time.Minute))
-		case "s", "sec", "secs", "second", "seconds":
-			total += time.Duration(val * float64(time.Second))
-		case "ms":
-			total += time.Duration(val * float64(time.Millisecond))
-		}
-	}
-	if total <= 0 {
-		return 0, false
-	}
-	return total, true
+	return d, true
 }
 
 func SecondsFromResetTimestamp(raw string, now time.Time) int {
@@ -84,51 +149,101 @@ func SecondsFromResetTimestamp(raw string, now time.Time) int {
 	return 0
 }
 
+// ExtractRetryAfterSeconds evaluates every retry-delay and quota-reset hint in
+// msg (timestamps, "resets in"/"retry in" phrases across error.message and
+// LocalizedMessage details, and JSON retryDelay/quotaResetDelay fields),
+// returning the largest positive delay in whole seconds.
 func ExtractRetryAfterSeconds(msg string, now time.Time) int {
-	if m := resetAtPhraseRe.FindStringSubmatch(msg); len(m) == 2 {
-		if secs := SecondsFromResetTimestamp(m[1], now); secs > 0 {
-			return secs
+	best := 0
+	observe := func(secs int) {
+		if secs > best {
+			best = secs
 		}
 	}
-	for _, m := range resetDurationPhraseRe.FindAllStringSubmatch(msg, -1) {
-		if len(m) != 2 {
-			continue
+	for _, m := range resetAtPhraseRe.FindAllStringSubmatch(msg, -1) {
+		if len(m) == 2 {
+			observe(SecondsFromResetTimestamp(m[1], now))
 		}
-		if d, ok := ParseDurationFlexible(m[1]); ok && d > 0 {
-			return int(math.Ceil(d.Seconds()))
+	}
+	for _, loc := range resetDurationTriggerRe.FindAllStringIndex(msg, -1) {
+		if d, _, ok := scanDurationPrefix(msg[loc[1]:]); ok {
+			observe(int(math.Ceil(d.Seconds())))
 		}
 	}
 	for _, m := range jsonDelayStringRe.FindAllStringSubmatch(msg, -1) {
-		if len(m) != 2 {
+		if len(m) < 2 {
 			continue
 		}
 		if secs := SecondsFromResetTimestamp(m[1], now); secs > 0 {
-			return secs
+			observe(secs)
+			continue
 		}
-		if d, ok := ParseDurationFlexible(m[1]); ok && d > 0 {
-			return int(math.Ceil(d.Seconds()))
+		if d, ok := ParseDurationFlexible(m[1]); ok {
+			observe(int(math.Ceil(d.Seconds())))
+			continue
 		}
-		if val, err := strconv.ParseFloat(strings.TrimSpace(m[1]), 64); err == nil && val > 0 {
-			return int(math.Ceil(val))
+		if len(m) >= 3 && m[2] != "" {
+			if val, err := strconv.ParseFloat(strings.TrimSpace(m[1]), 64); err == nil && val > 0 {
+				observe(int(math.Ceil(val)))
+			}
 		}
 	}
 	for _, m := range jsonDelayNumberRe.FindAllStringSubmatch(msg, -1) {
-		if len(m) != 2 {
-			continue
-		}
-		if val, err := strconv.ParseFloat(strings.TrimSpace(m[1]), 64); err == nil && val > 0 {
-			return int(math.Ceil(val))
+		if len(m) == 2 {
+			if val, err := strconv.ParseFloat(strings.TrimSpace(m[1]), 64); err == nil && val > 0 {
+				observe(int(math.Ceil(val)))
+			}
 		}
 	}
-	return 0
+	return best
 }
 
-func isAccountCreditExhaustion(msg string) bool {
+// IsCreditExhaustionReason reports whether a structured Google RPC / agy
+// ErrorInfo reason indicates account-level credits or prepaid balance exhaustion.
+func IsCreditExhaustionReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "INSUFFICIENT_G1_CREDITS_BALANCE",
+		"PREPAID_BALANCE_EXHAUSTED",
+		"PREPAID_BALANCE_EXCEEDED",
+		"INSUFFICIENT_CREDITS",
+		"CREDITS_EXHAUSTED":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsAccountCreditExhaustion reports whether an agy error message or embedded
+// RPC detail describes account-level credits or prepaid balance exhaustion.
+func IsAccountCreditExhaustion(msg string) bool {
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "context") || strings.Contains(lower, "token") {
 		return false
 	}
-	return strings.Contains(lower, "credits balance") || strings.Contains(lower, "credit balance") || strings.Contains(lower, "spend cap") || strings.Contains(lower, "prepaid balance")
+	for _, marker := range []string{
+		"insufficient_g1_credits_balance",
+		"prepaid_balance_exhausted",
+		"prepaid_balance_exceeded",
+		"insufficient_credits",
+		"credits_exhausted",
+		"credits balance",
+		"credit balance",
+		"spend cap",
+		"prepaid balance",
+		"prepaid wallet",
+		"insufficient credits",
+		"credits exhausted",
+		"credits depleted",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAccountCreditExhaustion(msg string) bool {
+	return IsAccountCreditExhaustion(msg)
 }
 
 // IsTOSViolationReason reports whether a structured Google RPC / agy ErrorInfo
@@ -290,8 +405,8 @@ func ClassifyError(err error, stderr string) error {
 				detail = structured.ShortError
 			}
 			return classifyLicenseUnavailable(detail)
-		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
-			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable, retryAfter)
+		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason):
+			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable, retryAfter, IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError))
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
@@ -315,7 +430,7 @@ func ClassifyError(err error, stderr string) error {
 	case IsServerCapacityMessage(msg):
 		return classify503(msg, retryAfter)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
-		return classify429(msg, lower, false, true, retryAfter)
+		return classify429(msg, lower, false, true, retryAfter, false)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agytypes.NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):
@@ -373,8 +488,8 @@ func classify503(msg string, retryAfter int) *pluginabi.Error {
 	}
 }
 
-func classify429(msg, lower string, resourceExhausted, retryable bool, retryAfter int) *pluginabi.Error {
-	credScoped := isAccountCreditExhaustion(msg)
+func classify429(msg, lower string, resourceExhausted, retryable bool, retryAfter int, structuredCredit bool) *pluginabi.Error {
+	credScoped := structuredCredit || IsAccountCreditExhaustion(msg)
 	quotaLike := resourceExhausted || credScoped || IsQuotaExhaustionMessage(msg) || strings.Contains(lower, "exhausted")
 	code := "agy_rate_limit"
 	if !quotaLike {

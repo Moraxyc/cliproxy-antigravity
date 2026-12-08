@@ -483,6 +483,11 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	if capErr.Code != "agy_service_unavailable" || capErr.HTTPStatus != http.StatusServiceUnavailable || !capErr.Retryable {
 		t.Fatalf("unexpected capacity warning classification: %#v", capErr)
 	}
+	creditsBanner := "⚠ Credits Exhausted\n  ⎿  Prepaid wallet empty (PREPAID_BALANCE_EXHAUSTED)."
+	creditsErr := pluginabi.AsError(ClassifyWarningReply(creditsBanner))
+	if creditsErr.HTTPStatus != http.StatusTooManyRequests || !creditsErr.CredentialScoped {
+		t.Fatalf("unexpected multiline credits banner classification: %#v", creditsErr)
+	}
 	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
 	licErr := pluginabi.AsError(ClassifyWarningReply(licenseBanner))
 	if licErr.Code != "agy_license_unavailable" || licErr.HTTPStatus != http.StatusServiceUnavailable || !licErr.Retryable || licErr.RetryAfterSeconds != 30 {

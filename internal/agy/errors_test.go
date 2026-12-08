@@ -285,3 +285,139 @@ func TestHandleExecutionErrorEvictsFailingAccountCatalog(t *testing.T) {
 		t.Fatalf("remaining catalog homes after model_not_found on A = %v, want [%s]", homes, homeB)
 	}
 }
+
+func TestExtractRetryAfterSecondsResetsInAndMaxPrecedence(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	const want1h19m6s = 3600 + 19*60 + 6
+
+	cases := []struct {
+		name string
+		msg  string
+		want int
+	}{
+		{
+			name: "error.message Resets in",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 1h19m6s."}}`,
+			want: want1h19m6s,
+		},
+		{
+			name: "JSON quote boundary without period",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 1h19m6s"}}`,
+			want: want1h19m6s,
+		},
+		{
+			name: "LocalizedMessage singular Reset in uppercase",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Reset in 1H19M6S."}]}}`,
+			want: want1h19m6s,
+		},
+		{
+			name: "parenthesized reset after",
+			msg:  "You've hit your limit (reset after 2m30s)",
+			want: 150,
+		},
+		{
+			name: "fractional duration before period",
+			msg:  "Rate limited. Resets in 1.5s.",
+			want: 2,
+		},
+		{
+			name: "longer LocalizedMessage wins over shorter error.message",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 5s.","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}`,
+			want: want1h19m6s,
+		},
+		{
+			name: "longer quotaResetDelay wins over shorter retryDelay",
+			msg:  `{"error":{"details":[{"retryDelay":"5s"},{"metadata":{"quotaResetDelay":"2m30s"}}]}}`,
+			want: 150,
+		},
+		{
+			name: "truncated JSON with Resets in",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Individual quota reached. Resets in 1h19m6s."`,
+			want: want1h19m6s,
+		},
+		{
+			name: "zero duration ignored",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Individual quota reached. Resets in 0s."}]}}`,
+			want: 0,
+		},
+		{
+			name: "non-duration unit words rejected",
+			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota resets in 2steps or reset in 3models."}}`,
+			want: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExtractRetryAfterSeconds(tc.msg, now); got != tc.want {
+				t.Fatalf("ExtractRetryAfterSeconds(%q) = %d, want %d", tc.msg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyAllCreditsBalanceExhaustionReasons(t *testing.T) {
+	InvalidateLimits()
+	t.Cleanup(InvalidateLimits)
+
+	reasons := []string{
+		"INSUFFICIENT_G1_CREDITS_BALANCE",
+		"PREPAID_BALANCE_EXHAUSTED",
+		"PREPAID_BALANCE_EXCEEDED",
+		"INSUFFICIENT_CREDITS",
+		"CREDITS_EXHAUSTED",
+	}
+
+	for _, reason := range reasons {
+		if !IsCreditExhaustionReason(reason) {
+			t.Fatalf("IsCreditExhaustionReason(%q) = false, want true", reason)
+		}
+		stderr := `AGY_ERROR: {"short_error":"Wallet empty","status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true,"reason":"` + reason + `"}`
+		pe := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), stderr))
+		if pe.HTTPStatus != http.StatusTooManyRequests || pe.Code != "agy_rate_limit" || !pe.CredentialScoped || !pe.Retryable {
+			t.Fatalf("structured reason %s = %#v, want 429 agy_rate_limit credential_scoped=true", reason, pe)
+		}
+
+		rawJSON := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Wallet empty","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`
+		peRaw := pluginabi.AsError(ClassifyError(errors.New(rawJSON), ""))
+		if peRaw.HTTPStatus != http.StatusTooManyRequests || peRaw.Code != "agy_rate_limit" || !peRaw.CredentialScoped {
+			t.Fatalf("raw JSON reason %s = %#v, want 429 credential_scoped=true", reason, peRaw)
+		}
+	}
+
+	for _, phrase := range []string{
+		"Prepaid wallet empty",
+		"Credits depleted",
+		"Insufficient credits for this request",
+		"Account credits exhausted",
+	} {
+		pe := pluginabi.AsError(ClassifyError(errors.New(phrase), ""))
+		if pe.HTTPStatus != http.StatusTooManyRequests || !pe.CredentialScoped {
+			t.Fatalf("phrase %q = %#v, want 429 credential_scoped=true", phrase, pe)
+		}
+	}
+
+	cfg := config.Default()
+	cfg.LimitsTracking = true
+	cfg.EnforceLimits = true
+	cfg.AccountHome = t.TempDir()
+	prevFetch := FetchLimitsFunc
+	fetchCalls := 0
+	FetchLimitsFunc = func(config.Config) (Limits, error) {
+		fetchCalls++
+		return Limits{}, nil
+	}
+	t.Cleanup(func() { FetchLimitsFunc = prevFetch })
+
+	credErr := &pluginabi.Error{
+		Code:             "agy_rate_limit",
+		Message:          "Prepaid wallet empty",
+		HTTPStatus:       http.StatusTooManyRequests,
+		Retryable:        true,
+		CredentialScoped: true,
+	}
+	_ = HandleExecutionError(cfg, "gemini-4-hydrogen", credErr)
+	if fetchCalls != 0 {
+		t.Fatalf("credential-scoped 429 should not probe model-group usage buckets, got %d fetch calls", fetchCalls)
+	}
+}

@@ -285,6 +285,9 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 		return err
 	}
 	MarkAccountLimitsStale(cfg)
+	if pe.CredentialScoped {
+		return err
+	}
 	now := time.Now()
 	if pe.RetryAfterSeconds > 0 {
 		recordRuntimeQuotaExhaustion(cfg, nativeModel, pe.RetryAfterSeconds, now)
