@@ -33,15 +33,57 @@ const (
 	BridgeReadPolicyMediaWithTools       = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller attached one or more media files; use your built-in file-reading tool only for the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeReadPolicyStagedMediaWithTools = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and any attachment paths named inside it, and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeReadPolicyHybridMediaWithTools = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
+
+	WebSearchAllowance = "Web search is enabled: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on. "
+	WebSearchTurnNote  = "Web search is enabled for this turn: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on.\n\n"
+
+	BridgeSearchPolicy            = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not read files, run commands, or inspect the environment. " + WebSearchAllowance + "Answer from the conversation text and those search results, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyStaged      = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+	BridgeSearchPolicyHybrid      = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+	BridgeSearchPolicyMedia       = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+	BridgeSearchPolicyStagedMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+	BridgeSearchPolicyHybridMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment, and do not read files except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+
+	BridgeSearchPolicyWithTools            = "You have no built-in filesystem, shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to read or modify files, run local commands, or inspect this host. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyStagedWithTools      = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyHybridWithTools      = "You have no built-in filesystem, shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyMediaWithTools       = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller attached one or more media files; use your built-in file-reading tool only for the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyStagedMediaWithTools = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and any attachment paths named inside it, and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyHybridMediaWithTools = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
 )
 
 // ReadPolicy returns the bridge host-tool boundary for inline or staged prompts without media.
 func ReadPolicy(staged, hasTools bool) string {
-	return ReadPolicyFor(staged, hasTools, false)
+	return ReadPolicyWithSearch(staged, hasTools, false, false)
 }
 
 // ReadPolicyFor returns the bridge host-tool boundary for inline, staged, and media prompts.
 func ReadPolicyFor(staged, hasTools, hasMedia bool) string {
+	return ReadPolicyWithSearch(staged, hasTools, hasMedia, false)
+}
+
+// ReadPolicyWithSearch returns the bridge host-tool boundary for inline, staged, media, and web-search prompts.
+func ReadPolicyWithSearch(staged, hasTools, hasMedia, webSearch bool) string {
+	if webSearch {
+		switch {
+		case staged && hasMedia && hasTools:
+			return BridgeSearchPolicyStagedMediaWithTools
+		case staged && hasMedia:
+			return BridgeSearchPolicyStagedMedia
+		case staged && hasTools:
+			return BridgeSearchPolicyStagedWithTools
+		case staged:
+			return BridgeSearchPolicyStaged
+		case hasMedia && hasTools:
+			return BridgeSearchPolicyMediaWithTools
+		case hasMedia:
+			return BridgeSearchPolicyMedia
+		case hasTools:
+			return BridgeSearchPolicyWithTools
+		default:
+			return BridgeSearchPolicy
+		}
+	}
 	switch {
 	case staged && hasMedia && hasTools:
 		return BridgeReadPolicyStagedMediaWithTools
@@ -64,12 +106,30 @@ func ReadPolicyFor(staged, hasTools, hasMedia bool) string {
 
 // HybridReadPolicy returns the bridge host-tool boundary for split system prompts.
 func HybridReadPolicy(hasTools bool) string {
-	return HybridReadPolicyFor(hasTools, false)
+	return HybridReadPolicyWithSearch(hasTools, false, false)
 }
 
 // HybridReadPolicyFor returns the split system prompt boundary, permitting
 // attached media reads when hasMedia is true.
 func HybridReadPolicyFor(hasTools, hasMedia bool) string {
+	return HybridReadPolicyWithSearch(hasTools, hasMedia, false)
+}
+
+// HybridReadPolicyWithSearch returns the split system prompt boundary, permitting
+// attached media reads when hasMedia is true and agy's search_web tool when webSearch is true.
+func HybridReadPolicyWithSearch(hasTools, hasMedia, webSearch bool) string {
+	if webSearch {
+		switch {
+		case hasMedia && hasTools:
+			return BridgeSearchPolicyHybridMediaWithTools
+		case hasMedia:
+			return BridgeSearchPolicyHybridMedia
+		case hasTools:
+			return BridgeSearchPolicyHybridWithTools
+		default:
+			return BridgeSearchPolicyHybrid
+		}
+	}
 	switch {
 	case hasMedia && hasTools:
 		return BridgeReadPolicyHybridMediaWithTools
@@ -82,15 +142,34 @@ func HybridReadPolicyFor(hasTools, hasMedia bool) string {
 	}
 }
 
+// WithStagedReadPolicy swaps whichever inline read or web-search policy is present
+// in prompt to its staged counterpart.
+func WithStagedReadPolicy(prompt string) string {
+	for _, webSearch := range []bool{false, true} {
+		for _, hasMedia := range []bool{false, true} {
+			for _, hasTools := range []bool{false, true} {
+				inline := ReadPolicyWithSearch(false, hasTools, hasMedia, webSearch)
+				if strings.Contains(prompt, inline) {
+					return strings.Replace(prompt, inline, ReadPolicyWithSearch(true, hasTools, hasMedia, webSearch), 1)
+				}
+			}
+		}
+	}
+	return prompt
+}
+
 // ApplyStagedReadPolicy swaps an inline prompt's read policy to its staged counterpart.
 func ApplyStagedReadPolicy(prompt string, hasTools bool) string {
 	return ApplyStagedReadPolicyFor(prompt, hasTools, false)
 }
 
 // ApplyStagedReadPolicyFor swaps an inline prompt's read policy to its staged counterpart,
-// preserving media attachment read guidance when hasMedia is true.
+// preserving media attachment and web-search guidance.
 func ApplyStagedReadPolicyFor(prompt string, hasTools, hasMedia bool) string {
-	return strings.Replace(prompt, ReadPolicyFor(false, hasTools, hasMedia), ReadPolicyFor(true, hasTools, hasMedia), 1)
+	if replaced := strings.Replace(prompt, ReadPolicyFor(false, hasTools, hasMedia), ReadPolicyFor(true, hasTools, hasMedia), 1); replaced != prompt {
+		return replaced
+	}
+	return WithStagedReadPolicy(prompt)
 }
 
 func messageHasMediaBlocks(raw json.RawMessage) bool {
@@ -148,8 +227,8 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 
 	hasMedia := MessagesHaveMedia(messages)
 
-	// For a single user message in a resumed conversation without tools, pass the content directly.
-	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
+	// For a single user message in a resumed conversation without tools or web search, pass the content directly.
+	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
 		content, err := messageContentWithMediaRefs(messages[0].Content, workdir, attachments, mediaRefs)
 		if err != nil {
 			return "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
@@ -173,10 +252,12 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 	if convID == "" {
 		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		b.WriteString(ReadPolicyFor(staged, hasTools, hasMedia))
+		b.WriteString(ReadPolicyWithSearch(staged, hasTools, hasMedia, req.WebSearch))
 	} else if hasMedia {
 		// Override an earlier turn's no-read policy so agy can read newly attached media.
-		b.WriteString(ReadPolicyFor(staged, hasTools, true))
+		b.WriteString(ReadPolicyWithSearch(staged, hasTools, true, req.WebSearch))
+	} else if req.WebSearch {
+		b.WriteString(WebSearchTurnNote)
 	}
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
@@ -277,7 +358,7 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 	var sysB strings.Builder
 	sysB.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
-	sysB.WriteString(HybridReadPolicyFor(hasTools, RequestHasMedia(req)))
+	sysB.WriteString(HybridReadPolicyWithSearch(hasTools, RequestHasMedia(req), req.WebSearch))
 	if hasTools {
 		WriteToolInstruction(&sysB, tools)
 	}
@@ -365,6 +446,10 @@ func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, atta
 }
 
 func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock, tc ToolChoiceDirective) (string, error) {
+	return BuildFollowUpPromptWithSearch(messages, hasTools, false, workdir, attachments, tc)
+}
+
+func BuildFollowUpPromptWithSearch(messages []Message, hasTools, webSearch bool, workdir string, attachments *[]media.PromptBlock, tc ToolChoiceDirective) (string, error) {
 	directive := ToolChoiceInstruction(tc, hasTools)
 	allowToolsThisTurn := hasTools && tc.Mode != "none"
 	hasMedia := MessagesHaveMedia(messages)
@@ -374,7 +459,7 @@ func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir st
 			return "", err
 		}
 		if hasMedia {
-			content = ReadPolicyFor(false, false, true) + content
+			content = ReadPolicyWithSearch(false, false, true, webSearch) + content
 		}
 		// Never pass a bare "/" message to agy acp, which has no --disable-slash-commands flag.
 		if !StartsWithSlash(content) {
@@ -383,7 +468,7 @@ func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir st
 	}
 	var b strings.Builder
 	if hasMedia {
-		b.WriteString(ReadPolicyFor(false, allowToolsThisTurn, true))
+		b.WriteString(ReadPolicyWithSearch(false, allowToolsThisTurn, true, webSearch))
 	}
 	for i, msg := range messages {
 		content, err := MessageContent(msg.Content, workdir, attachments)

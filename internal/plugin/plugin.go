@@ -554,7 +554,7 @@ func PluginRegistration() pluginabi.Registration {
 // without staged handoff wrapping or native-resume history trimming.
 func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string {
 	if run.opts.ConversationID != "" {
-		if chatReq, err := openai.DecodeRequest(req.Payload); err == nil {
+		if chatReq, err := openai.DecodeExecutorRequest(req); err == nil {
 			if full, err := openai.BuildChatPromptWithAttachments(chatReq, "", run.cfg.Workdir, false, nil); err == nil {
 				return full
 			}
@@ -566,7 +566,7 @@ func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string
 	if run.stagedBytes == 0 {
 		return run.prompt
 	}
-	chatReq, err := openai.DecodeRequest(req.Payload)
+	chatReq, err := openai.DecodeExecutorRequest(req)
 	if err != nil {
 		return run.prompt
 	}

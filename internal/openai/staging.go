@@ -191,6 +191,25 @@ func HandoffHostBoundary(hasTools bool) string {
 // HandoffHostBoundaryFor returns the trailing host-isolation sentence for staged
 // handoff prompts, optionally permitting attached media reads referenced inside the staged file.
 func HandoffHostBoundaryFor(hasTools, hasMedia bool) string {
+	return HandoffHostBoundaryWithSearch(hasTools, hasMedia, false)
+}
+
+// HandoffHostBoundaryWithSearch returns the trailing host-isolation sentence for staged
+// handoff prompts, keeping media attachment reads and agy's search_web tool aligned with
+// the request's policy.
+func HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch bool) string {
+	if webSearch {
+		if hasMedia {
+			if hasTools {
+				return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the media attachments referenced inside it (and using search_web when current or external information is needed); perform client tool tasks through the client-side tool-calling protocol.\n"
+			}
+			return "Do not modify files, run local commands, or inspect the machine beyond reading that request file and the media attachments referenced inside it; you may use your search_web tool when current or external information is needed.\n"
+		}
+		if hasTools {
+			return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that file (and using search_web when current or external information is needed); perform client tool tasks through the client-side tool-calling protocol.\n"
+		}
+		return "Do not modify files, run local commands, or inspect the machine beyond reading that file; you may use your search_web tool when current or external information is needed.\n"
+	}
 	if hasMedia {
 		if hasTools {
 			return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the media attachments referenced inside it; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
@@ -277,6 +296,12 @@ func FileHandoffPrompt(path, staged string, hasTools bool) string {
 // FileHandoffPromptFor is the short inline prompt sent when the request is staged,
 // keeping outer read guidance aligned with attached media files when hasMedia is true.
 func FileHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
+	return FileHandoffPromptWithSearch(path, staged, hasTools, hasMedia, false)
+}
+
+// FileHandoffPromptWithSearch is the short inline prompt sent when the request is staged,
+// preserving media attachment and web-search guidance.
+func FileHandoffPromptWithSearch(path, staged string, hasTools, hasMedia, webSearch bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
 	WriteReadPlan(&b, path, staged, hasMedia)
@@ -287,15 +312,19 @@ func FileHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString(HandoffHostBoundaryFor(hasTools, hasMedia))
+	b.WriteString(HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch))
 	return b.String()
 }
 
 func FileHandoffPromptSystemSplit(path, staged string, hasTools bool) string {
-	return FileHandoffPromptSystemSplitFor(path, staged, hasTools, false)
+	return FileHandoffPromptSystemSplitWithSearch(path, staged, hasTools, false, false)
 }
 
 func FileHandoffPromptSystemSplitFor(path, staged string, hasTools, hasMedia bool) string {
+	return FileHandoffPromptSystemSplitWithSearch(path, staged, hasTools, hasMedia, false)
+}
+
+func FileHandoffPromptSystemSplitWithSearch(path, staged string, hasTools, hasMedia, webSearch bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) is stored in the file %s .\n", len(staged), path)
 	WriteReadPlan(&b, path, staged, hasMedia)
@@ -304,6 +333,6 @@ func FileHandoffPromptSystemSplitFor(path, staged string, hasTools, hasMedia boo
 	} else {
 		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString(HandoffHostBoundaryFor(hasTools, hasMedia))
+	b.WriteString(HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch))
 	return b.String()
 }

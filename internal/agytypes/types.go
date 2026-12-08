@@ -67,6 +67,7 @@ type Options struct {
 	ReasoningEffort string
 	HasTools        bool
 	HasVideo        bool
+	WebSearch       bool
 }
 
 type ConversationFields struct {

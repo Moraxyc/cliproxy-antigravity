@@ -107,7 +107,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
 		if !splitSystem {
-			staged = openai.SanitizeStagedPrompt(openai.ApplyStagedReadPolicyFor(prompt, hasTools, hasMedia))
+			staged = openai.SanitizeStagedPrompt(openai.WithStagedReadPolicy(prompt))
 		}
 		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
@@ -116,9 +116,9 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 		stagedBytes = len(staged)
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplitFor(stagedPath, staged, hasTools, hasMedia)
+			text = openai.FileHandoffPromptSystemSplitWithSearch(stagedPath, staged, hasTools, hasMedia, chatReq.WebSearch)
 		} else {
-			text = openai.FileHandoffPromptFor(stagedPath, staged, hasTools, hasMedia)
+			text = openai.FileHandoffPromptWithSearch(stagedPath, staged, hasTools, hasMedia, chatReq.WebSearch)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
@@ -197,10 +197,14 @@ func (p *Plan) Release() {
 }
 
 func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*Plan, error) {
-	chatReq, err := openai.DecodeRequest(req.Payload)
+	chatReq, err := openai.DecodeExecutorRequest(req)
 	if err != nil {
 		return nil, err
 	}
+	if opts.WebSearch {
+		chatReq.WebSearch = true
+	}
+	opts.WebSearch = chatReq.WebSearch
 	tc, err := openai.ParseToolChoice(chatReq.ToolChoice, chatReq.Tools)
 	if err != nil {
 		return nil, err
@@ -291,7 +295,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 	following := p.messages[last+1:]
 	hasTools := len(p.tools) > 0
 	allowToolsFollow := hasTools && tc.Mode != "none"
-	text, err := openai.BuildFollowUpPromptWithChoice(following, hasTools, p.cfg.Workdir, &attachments, tc)
+	text, err := openai.BuildFollowUpPromptWithSearch(following, hasTools, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, tc)
 	if err == nil && note != "" {
 		text = note + text
 	}
@@ -303,7 +307,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {
 			p.stagedPaths = append(p.stagedPaths, path)
 			stagedBytes = len(staged)
-			text = FollowUpHandoffPromptFor(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following))
+			text = FollowUpHandoffPromptWithSearch(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following), p.chatReq.WebSearch)
 		} else {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
 		}

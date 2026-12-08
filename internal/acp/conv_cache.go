@@ -228,11 +228,18 @@ func CloseAllConvs() {
 }
 
 func thinConvScope(cfg config.Config, opts agytypes.Options) string {
-	return config.ModeACPThin + "\x00" + cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	scope := config.ModeACPThin + "\x00" + cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	if opts.WebSearch {
+		scope += "\x00web-search"
+	}
+	return scope
 }
 
 func fatConvScope(cfg config.Config, opts agytypes.Options) string {
 	scope := config.ModeACPFat + "\x00" + cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	if opts.WebSearch {
+		scope += "\x00web-search"
+	}
 	if cfg.DisableSystemPromptAppend {
 		scope += "\x00sys=inline"
 	}

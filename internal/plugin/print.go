@@ -64,7 +64,7 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 	}
 	opts.ConversationID = nativeID
 	session.NativeID = nativeID
-	chatReq, err := openai.DecodeRequest(req.Payload)
+	chatReq, err := openai.DecodeExecutorRequest(req)
 	if err != nil {
 		return AgyExecution{}, err
 	}
@@ -98,18 +98,14 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 		// Reuse the already-rendered prompt so remote attachments are never fetched twice.
 		hasTools := opts.HasTools
 		hasMedia := len(mediaRefs) > 0 || openai.RequestHasMedia(chatReq)
-		stagedPrompt := openai.ApplyStagedReadPolicyFor(prompt, hasTools, hasMedia)
-		if stagedPrompt == prompt && hasTools {
-			stagedPrompt = openai.ApplyStagedReadPolicyFor(prompt, false, hasMedia)
-		}
-		staged := openai.SanitizeStagedPrompt(stagedPrompt)
+		staged := openai.SanitizeStagedPrompt(openai.WithStagedReadPolicy(prompt))
 		path, writeErr := openai.WritePromptFile(staged)
 		if writeErr != nil {
 			releaseAll()
 			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		pluginabi.HostLog(req.HostCallbackID, "info", fmt.Sprintf("staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(staged), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-		run.prompt = openai.FileHandoffPromptFor(path, staged, hasTools, hasMedia)
+		run.prompt = openai.FileHandoffPromptWithSearch(path, staged, hasTools, hasMedia, chatReq.WebSearch)
 		run.stagedBytes = len(staged)
 		cleanupSteps = append(cleanupSteps, func() { openai.RemoveStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {

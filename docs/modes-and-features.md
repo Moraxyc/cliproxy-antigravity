@@ -22,7 +22,7 @@
 
 - **Session resume (`acp-sessions.json`)**: Stored under `<user_cache_dir>/cliproxy-antigravity/acp-sessions.json` (7-day TTL, max 2048 entries). After idle eviction or proxy restart, follow-up turns attempt `session/resume` with the saved session ID and fall back to full replay only if `agy` rejects the resume.
 - **Soft account affinity (`acp-affinity.json`)**: When `intercept.before` inspects an ACP follow-up transcript, it emits `X-AGY-ACP-Transcript` if a warm account home is recorded. The scheduler prefers that account to preserve Antigravity's prompt cache, and softly falls back to CLIProxyAPI's normal routing strategy if that account is cooled down or unavailable.
-- **Transcript fingerprinting**: `ConvKey` hashes scope (account home, workdir, model, effort, `system_prompt_append` flag, sanitizer key), declared tools, normalized message roles/content/tool calls while ignoring whitespace differences, tool call IDs, and Magic Context tags (`§N§`).
+- **Transcript fingerprinting**: `ConvKey` hashes scope (account home, workdir, model, effort, `WebSearch` flag, `system_prompt_append` flag, sanitizer key), declared tools, normalized message roles/content/tool calls while ignoring whitespace differences, tool call IDs, and Magic Context tags (`§N§`).
 - **`systemPrompt.append` split**: When `agy` advertises `agentCapabilities._meta.antigravity.systemPrompt.append` (cached per resolved `binary_path`) and `system_prompt_append` is `true`, the bridge preamble, client tool declarations, and leading `system`/`developer` messages go into `session/new` `_meta.antigravity.systemPrompt.append`, while mid-conversation `system` messages stay in chronological order inside the prompt. Under `max_prompt_action: error`, the combined `systemPrompt.append` + user prompt size is checked against `max_prompt_bytes`; under `max_prompt_action: stage`, an oversized `systemPrompt.append` logs a warning while small user prompts stay inline.
 
 ## Oversized Prompt Staging (`max_prompt_bytes`)
@@ -68,6 +68,14 @@ When OpenAI `tools[]` are provided, the plugin injects the client tool contract 
 - **Schema-aware parameter validation**: parameter names must be declared in the tool's `parameters.properties` and appear at most once per call. Top-level `type`, `enum`, `const`, `anyOf`, `oneOf`, and `allOf` constraints determine whether values decode as JSON scalars/containers or stay verbatim strings. Duplicate or undeclared parameters, or values that are not valid JSON of a required non-string type, leave the entire reply as plain text. Parameter tags are reserved (literal `</parameter>` cannot be escaped inside a value). At most one leading and one trailing line break (`LF` or `CRLF`) is trimmed from each value.
 - **`tool_choice` support**: validates `auto`, `none`, `required`, and `{"type":"function","function":{"name":...}}` (returning HTTP `400` on invalid values or undeclared functions). `none` omits tool declarations and disables tool extraction; `required` and named function selection inject per-turn prompt directives (`function` restricts extraction to that tool) while keeping `acp-fat` session reuse stable across `tool_choice` changes.
 - **Streaming prefix buffering & reconciliation**: `ToolStreamFilter` holds leading text while it may start a `<function_calls>` (or legacy ```` ```tool_calls ````) wrapper and reconciles the terminal response against held or delivered text.
+
+## Gemini Google Search (`search_web`)
+
+CLIProxyAPI drops Gemini built-in tools when translating a Gemini request to Chat Completions. When an untranslated Gemini request (`OriginalRequest`, including Gemini CLI's `{"request": {...}}` envelope) declares `googleSearch`, `google_search`, `googleSearchRetrieval`, or `google_search_retrieval`:
+
+- **Scoped `search_web` allowance**: the bridge preamble (or `_meta.antigravity.systemPrompt.append` in `mode: acp-fat`, or a per-turn note on resumed `print` sessions) permits `agy`'s built-in `search_web` tool and asks the model to cite source URLs in its response, while keeping filesystem, shell, editor, browser, and URL-fetching tools prohibited. Staged prompts preserve the single-file read restriction alongside `search_web`.
+- **No extra permissions or global hooks**: `search_web` requires no `dangerously_skip_permissions` grant. Output stays `chat-completions` (translated back to the caller's protocol by CLIProxyAPI) without writing global `hooks.json` files into account homes.
+- **ACP session isolation**: `ConvScope` includes the web-search state in both `acp` / `acp-thin` and `acp-fat` (in-memory and `acp-sessions.json`), so a search-enabled turn never continues a session opened with network tools disabled, and vice versa.
 
 ## Multimodal Attachments
 

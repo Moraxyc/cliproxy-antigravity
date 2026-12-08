@@ -62,11 +62,7 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 	hasTools := toolCount > 0
 	hasMedia := openai.RequestHasMedia(p.chatReq)
 	if !followUp {
-		if replaced := openai.ApplyStagedReadPolicyFor(text, hasTools, hasMedia); replaced != text {
-			text = replaced
-		} else if hasTools {
-			text = openai.ApplyStagedReadPolicyFor(text, false, hasMedia)
-		}
+		text = openai.WithStagedReadPolicy(text)
 	}
 	staged := openai.SanitizeStagedPrompt(text)
 	path, err := openai.WritePromptFile(staged)
@@ -76,9 +72,9 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 	p.staged = append(p.staged, path)
 	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
 	if followUp {
-		return FollowUpHandoffPromptFor(path, staged, hasTools, hasMedia), len(staged), nil
+		return FollowUpHandoffPromptWithSearch(path, staged, hasTools, hasMedia, p.chatReq.WebSearch), len(staged), nil
 	}
-	return openai.FileHandoffPromptFor(path, staged, hasTools, hasMedia), len(staged), nil
+	return openai.FileHandoffPromptWithSearch(path, staged, hasTools, hasMedia, p.chatReq.WebSearch), len(staged), nil
 }
 
 func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {
@@ -136,10 +132,14 @@ func (p *thinPlan) Release() {
 }
 
 func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*thinPlan, error) {
-	chatReq, err := openai.DecodeRequest(req.Payload)
+	chatReq, err := openai.DecodeExecutorRequest(req)
 	if err != nil {
 		return nil, err
 	}
+	if opts.WebSearch {
+		chatReq.WebSearch = true
+	}
+	opts.WebSearch = chatReq.WebSearch
 	plan := &thinPlan{
 		scope:      thinConvScope(cfg, opts),
 		tools:      chatReq.Tools,
@@ -194,7 +194,7 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 func (p *thinPlan) planFollowUp(conv *Conv, last int, note string) error {
 	var attachments []media.PromptBlock
 	following := p.messages[last+1:]
-	text, err := openai.BuildFollowUpPrompt(following, len(p.tools) > 0, p.cfg.Workdir, &attachments)
+	text, err := openai.BuildFollowUpPromptWithSearch(following, len(p.tools) > 0, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, openai.ToolChoiceDirective{})
 	stagedBytes := 0
 	if err == nil {
 		text, stagedBytes, err = p.applyPromptLimit(note+text, len(following), true)

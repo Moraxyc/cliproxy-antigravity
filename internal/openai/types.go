@@ -28,6 +28,7 @@ type CompletionRequest struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	agytypes.ConversationFields
 	ReplaySummary string `json:"agy_replay_summary,omitempty"`
+	WebSearch     bool   `json:"-"`
 }
 
 type Message struct {

@@ -108,10 +108,14 @@ func RemoveStagedPrompt(cfg config.Config, path string) {
 // FollowUpHandoffPrompt is sent on a continued session, whose opening prompt may have forbidden
 // file access, so it lifts that rule for exactly this file.
 func FollowUpHandoffPrompt(path, staged string, hasTools bool) string {
-	return FollowUpHandoffPromptFor(path, staged, hasTools, false)
+	return FollowUpHandoffPromptWithSearch(path, staged, hasTools, false, false)
 }
 
 func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
+	return FollowUpHandoffPromptWithSearch(path, staged, hasTools, hasMedia, false)
+}
+
+func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, hasMedia, webSearch bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", len(staged), path)
 	b.WriteString("For this turn only, the bridge wrote this file, overriding the earlier rule against reading files.\n")
@@ -120,7 +124,7 @@ func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool) stri
 	if hasTools {
 		b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.\n")
 	}
-	b.WriteString(openai.HandoffHostBoundaryFor(hasTools, hasMedia))
+	b.WriteString(openai.HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch))
 	return b.String()
 }
 
