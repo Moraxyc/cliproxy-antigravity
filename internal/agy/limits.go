@@ -183,9 +183,17 @@ func runAgyUsage(ctx context.Context, cfg config.Config, legacy bool) (Limits, e
 		return Limits{}, ClassifyError(ctxErr, stderr.String()), false
 	}
 	if errWait != nil {
+		if challenge := QuotaVerificationError(cfg.AccountHome, stderr.String()+"\n"+stdout.String()); challenge != nil {
+			return Limits{}, challenge, false
+		}
 		return Limits{}, ClassifyError(errWait, stderr.String()), !legacy && unsupportedAgyUsage(stderr.String())
 	}
 	limits, err := ParseUsageOutput(stdout.Bytes())
+	if err != nil {
+		if challenge := QuotaVerificationError(cfg.AccountHome, stderr.String()+"\n"+stdout.String()); challenge != nil {
+			return Limits{}, challenge, false
+		}
+	}
 	return limits, err, false
 }
 
@@ -284,13 +292,20 @@ func InvalidateLimits() {
 // PeekLimits returns already-cached limits without starting a refresh so account
 // listing never spawns an agy process per account.
 func PeekLimits(cfg config.Config) (*Limits, time.Time) {
+	limits, fetchedAt, _ := PeekLimitsState(cfg)
+	return limits, fetchedAt
+}
+
+// PeekLimitsState returns already-cached limits and the last fetch error without
+// starting a refresh.
+func PeekLimitsState(cfg config.Config) (*Limits, time.Time, error) {
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	defer c.Unlock()
 	if c.binaryPath != cfg.BinaryPath {
-		return nil, time.Time{}
+		return nil, time.Time{}, nil
 	}
-	return c.limits, c.fetchedAt
+	return c.limits, c.fetchedAt, c.lastErr
 }
 
 // MarkLimitsStale forces the next lookup to refresh, e.g. after agy reports a quota error.

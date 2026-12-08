@@ -338,16 +338,26 @@
       msg.includes('not eligible for antigravity');
   }
 
-  function verificationUrlFromStatus(acc) {
-    const raw = acc.status_message || '';
+  function isQuotaVerificationCode(code) {
+    return code === 'agy_validation_required' || code === 'validation_required';
+  }
+
+  function safeVerificationUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '';
     const match = raw.match(/https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/(?:continue\?|[^\s<>"')\]}\\]*auth_success_gemini)[^\s<>"')\]}\\]*/);
     if (!match) return '';
     const candidate = match[0].replace(/[.,;:]+$/, '');
     try {
       const url = new URL(candidate);
-      if (url.protocol === 'https:' && url.hostname === 'accounts.google.com' && url.pathname) return url.href;
+      if (url.protocol === 'https:' && url.hostname === 'accounts.google.com' && !url.username && !url.password && url.pathname && url.search && !url.hash) {
+        return url.href;
+      }
     } catch (_) {}
     return '';
+  }
+
+  function verificationUrlFromStatus(acc) {
+    return safeVerificationUrl(acc.status_message || '');
   }
 
   function hasActiveCooldown(acc) {
@@ -363,9 +373,14 @@
 
   function accountCard(acc, index) {
     const who = accountLabel(acc, index);
+    const state = limitState.get(acc.file);
+    const open = Boolean(state?.open);
     const tos = isTosStatus(acc);
-    const verification = !tos && isVerificationStatus(acc);
-    const verifyUrl = verification ? verificationUrlFromStatus(acc) : '';
+    const quotaVerify = isQuotaVerificationCode(acc.code) || isQuotaVerificationCode(state?.code);
+    const verification = !tos && (isVerificationStatus(acc) || quotaVerify);
+    const verifyUrl = verification
+      ? (verificationUrlFromStatus(acc) || safeVerificationUrl(acc.verification_url) || safeVerificationUrl(state?.verificationUrl))
+      : '';
     const cooling = hasActiveCooldown(acc);
     const status = acc.disabled ? el('span', { class: tos ? 'badge bad' : 'badge off' }, tos ? 'ToS disabled' : 'Disabled')
       : !acc.signed_in ? el('span', { class: 'badge bad' }, 'Not signed in')
@@ -377,8 +392,6 @@
     const toggle = el('button', { 'aria-label': `${action} ${who}`, onclick: () => setDisabled(acc, !acc.disabled) }, action);
     const resetBtn = cooling ? el('button', { 'aria-label': `Reset cooldown for ${who}`, onclick: () => resetCooldown(acc) }, 'Reset cooldown') : null;
     const remove = el('button', { class: 'danger', 'aria-label': `Remove ${who}`, onclick: () => askToRemove(acc, index) }, 'Remove');
-    const state = limitState.get(acc.file);
-    const open = Boolean(state?.open);
     const limits = el('button', { 'aria-expanded': String(open), 'aria-label': `Usage limits for ${who}`, onclick: () => toggleLimits(acc) }, open ? 'Hide limits' : 'Show limits');
     toggle.disabled = remove.disabled = loading || mutating;
     limits.disabled = loading || mutating || !report?.tracking || !acc.signed_in;
@@ -398,18 +411,28 @@
         details = el('div', { class: 'err' }, 'Could not load limits. ' + (hideEmail ? '' : state.error));
         details.append(el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Retry'));
       } else if (state.status === 'ready') {
-        const groups = el('div', { class: 'groups' });
-        for (const g of state.groups || []) {
-          groups.append(el('div', { class: 'group' }, el('div', { class: 'name' }, quotaLabel(g.name)), ...(g.buckets || []).map(bucketRow)));
+        if (isQuotaVerificationCode(state.code)) {
+          details = el('div', {},
+            el('div', { class: 'err' },
+              'Verify your account to continue. ',
+              !hideEmail && verifyUrl ? el('a', { href: verifyUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Open verification link') : null),
+            el('div', { class: 'meta', style: 'margin-top:8px' },
+              el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits')));
+        } else {
+          const groups = el('div', { class: 'groups' });
+          for (const g of state.groups || []) {
+            groups.append(el('div', { class: 'group' }, el('div', { class: 'name' }, quotaLabel(g.name)), ...(g.buckets || []).map(bucketRow)));
+          }
+          details = el('div', {},
+            groups.children.length ? groups : el('div', { class: 'meta', style: 'margin-top:12px' }, 'No usage limits reported for this account.'),
+            el('div', { class: 'meta', style: 'margin-top:8px' },
+              state.fetchedAt ? 'Limits checked ' + new Date(state.fetchedAt).toLocaleString() : '',
+              el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits')));
+          if (state.error) details.append(el('div', { class: 'err' }, 'Could not refresh limits. Showing previous values. ' + (hideEmail ? '' : state.error)));
         }
-        details = el('div', {},
-          groups.children.length ? groups : el('div', { class: 'meta', style: 'margin-top:12px' }, 'No usage limits reported for this account.'),
-          el('div', { class: 'meta', style: 'margin-top:8px' },
-            state.fetchedAt ? 'Limits checked ' + new Date(state.fetchedAt).toLocaleString() : '',
-            el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits')));
-        if (state.error) details.append(el('div', { class: 'err' }, 'Could not refresh limits. Showing previous values. ' + (hideEmail ? '' : state.error)));
       }
     }
+    const detailsShowsVerify = Boolean(open && state?.status === 'ready' && isQuotaVerificationCode(state.code));
     return el('div', { class: 'account' },
       el('header', {},
         el('div', {},
@@ -421,7 +444,10 @@
       verifyUrl && !hideEmail ? el('div', { class: 'row', style: 'margin-top:6px' },
         el('a', { class: 'btn', href: verifyUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Verify account')) : null,
       details,
-      acc.error ? el('div', { class: 'err' },
+      isQuotaVerificationCode(acc.code) && !detailsShowsVerify ? el('div', { class: 'err' },
+        'Verify your account to continue. ',
+        !hideEmail && verifyUrl ? el('a', { href: verifyUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Open verification link') : null)
+      : acc.error ? el('div', { class: 'err' },
         'Account details unavailable. ',
         hideEmail ? '' : acc.error) : null);
   }
@@ -499,10 +525,12 @@
   }
 
   async function loadLimits(acc, refresh) {
-    const state = limitState.get(acc.file) || { status: 'idle', open: true, groups: [], fetchedAt: '', error: '' };
+    const state = limitState.get(acc.file) || { status: 'idle', open: true, groups: [], fetchedAt: '', error: '', code: '', verificationUrl: '' };
     state.open = true;
     state.status = 'loading';
     state.error = '';
+    state.code = '';
+    state.verificationUrl = '';
     limitState.set(acc.file, state);
     render();
     try {
@@ -512,6 +540,8 @@
       state.groups = data.groups;
       state.fetchedAt = data.fetched_at || '';
       state.error = data.error || '';
+      state.code = data.code || '';
+      state.verificationUrl = safeVerificationUrl(data.verification_url || '');
       limitState.set(acc.file, state);
     } catch (error) {
       if (error.auth) {
@@ -521,6 +551,8 @@
       }
       state.status = 'error';
       state.error = error.message;
+      state.code = '';
+      state.verificationUrl = '';
       limitState.set(acc.file, state);
     }
     render();

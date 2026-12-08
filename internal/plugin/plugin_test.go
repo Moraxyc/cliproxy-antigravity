@@ -206,6 +206,72 @@ func TestQuotaFetchUsesAccountHome(t *testing.T) {
 	}
 }
 
+func TestQuotaFetchAndManagementSurfaceVerificationChallenge(t *testing.T) {
+	authDir := t.TempDir()
+	agy.SetAuthDir(authDir)
+	t.Cleanup(func() { agy.SetAuthDir("") })
+	home := t.TempDir()
+	signInAccount(t, home, "verify@example.com")
+	file := "antigravity-verify@example.com.json"
+	rawAuth, _ := json.Marshal(map[string]any{"type": "agy", "email": "verify@example.com", "home": home})
+	if err := os.WriteFile(filepath.Join(authDir, file), rawAuth, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := agy.FetchLimitsFunc
+	agy.FetchLimitsFunc = func(config.Config) (agy.Limits, error) { return fixtureLimits(t), nil }
+	agy.InvalidateLimits()
+	t.Cleanup(func() {
+		agy.FetchLimitsFunc = prev
+		agy.InvalidateLimits()
+	})
+
+	req, _ := json.Marshal(pluginabi.QuotaFetchRequest{Metadata: map[string]any{"type": "agy", "home": home}})
+	if result, err := HandleMethod(pluginabi.MethodQuotaFetch, req); err != nil || result == nil {
+		t.Fatalf("healthy quota fetch = %v, %v", result, err)
+	}
+
+	agy.FetchLimitsFunc = func(config.Config) (agy.Limits, error) {
+		return agy.Limits{}, pluginabi.NewError("agy_upstream_error", "upstream unavailable", http.StatusBadGateway)
+	}
+	agy.MarkLimitsStale()
+	if result, err := HandleMethod(pluginabi.MethodQuotaFetch, req); err != nil || result == nil {
+		t.Fatalf("quota fetch with ordinary failure should still use cached data: %s, %v", result, err)
+	}
+
+	const verifyURL = "https://accounts.google.com/v3/signin/continue?test=1&source=agy"
+	agy.FetchLimitsFunc = func(config.Config) (agy.Limits, error) {
+		return agy.Limits{}, agy.QuotaVerificationError("", "Verify your account to continue: "+verifyURL)
+	}
+	agy.MarkLimitsStale()
+	if result, err := HandleMethod(pluginabi.MethodQuotaFetch, req); result != nil || !agy.IsQuotaVerificationError(err) {
+		t.Fatalf("quota fetch with verification challenge = %s, %v", result, err)
+	}
+
+	// /v0/management/agy/limits?file=... returns 200 with structured verification fields and cleared stale groups.
+	limitsResp := HandleManagement(pluginabi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/agy/limits",
+		Query:  map[string][]string{"file": {file}},
+	})
+	if limitsResp.StatusCode != http.StatusOK {
+		t.Fatalf("limits status = %d body=%s", limitsResp.StatusCode, limitsResp.Body)
+	}
+	var limReport LimitsReport
+	if err := json.Unmarshal(limitsResp.Body, &limReport); err != nil {
+		t.Fatalf("decode limits report: %v", err)
+	}
+	if limReport.Code != agy.QuotaVerificationCode || limReport.VerificationURL != verifyURL || len(limReport.Groups) != 0 || limReport.FetchedAt != "" {
+		t.Fatalf("unexpected verification limits report: %#v", limReport)
+	}
+
+	// /v0/management/agy/accounts surfaces the cached verification challenge without spawning agy again.
+	accs := accountsFromRoute(t)
+	if len(accs) != 1 || accs[0].Code != agy.QuotaVerificationCode || accs[0].VerificationURL != verifyURL || len(accs[0].Groups) != 0 || accs[0].FetchedAt != "" {
+		t.Fatalf("unexpected verification account report: %#v", accs)
+	}
+}
+
 func TestModelForAuthReturnsEachAccountsOwnModels(t *testing.T) {
 	env := newDiscoveryEnv(t)
 	a := env.account(t, "acct-a", true)

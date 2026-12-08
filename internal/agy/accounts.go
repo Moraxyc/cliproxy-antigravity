@@ -30,20 +30,22 @@ const (
 )
 
 type AccountReport struct {
-	AuthIndex      string       `json:"auth_index,omitempty"`
-	File           string       `json:"file"`
-	Email          string       `json:"email"`
-	Home           string       `json:"home,omitempty"`
-	Disabled       bool         `json:"disabled"`
-	Status         string       `json:"status,omitempty"`
-	StatusMessage  string       `json:"status_message,omitempty"`
-	Unavailable    bool         `json:"unavailable,omitempty"`
-	NextRetryAfter string       `json:"next_retry_after,omitempty"`
-	Models         []string     `json:"models,omitempty"`
-	SignedIn       bool         `json:"signed_in"`
-	FetchedAt      string       `json:"fetched_at,omitempty"`
-	Groups         []LimitGroup `json:"groups"`
-	Error          string       `json:"error,omitempty"`
+	AuthIndex       string       `json:"auth_index,omitempty"`
+	File            string       `json:"file"`
+	Email           string       `json:"email"`
+	Home            string       `json:"home,omitempty"`
+	Disabled        bool         `json:"disabled"`
+	Status          string       `json:"status,omitempty"`
+	StatusMessage   string       `json:"status_message,omitempty"`
+	Unavailable     bool         `json:"unavailable,omitempty"`
+	NextRetryAfter  string       `json:"next_retry_after,omitempty"`
+	Models          []string     `json:"models,omitempty"`
+	SignedIn        bool         `json:"signed_in"`
+	FetchedAt       string       `json:"fetched_at,omitempty"`
+	Groups          []LimitGroup `json:"groups"`
+	Error           string       `json:"error,omitempty"`
+	Code            string       `json:"code,omitempty"`
+	VerificationURL string       `json:"verification_url,omitempty"`
 }
 
 type AccountResetCooldownRequest struct {
@@ -138,7 +140,9 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 				continue
 			}
 			accCfg, _ := config.WithAccount(cfg, map[string]any{"home": acc.Home})
-			if limits, fetchedAt := PeekLimits(accCfg); limits != nil {
+			if limits, fetchedAt, lastErr := PeekLimitsState(accCfg); IsQuotaVerificationError(lastErr) {
+				applyQuotaVerificationToAccount(acc, lastErr)
+			} else if limits != nil {
 				acc.Groups = limits.Groups
 				if !fetchedAt.IsZero() {
 					acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
@@ -169,6 +173,10 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 				MarkAccountLimitsStale(accCfg)
 			}
 			limits, fetchedAt, err := CurrentLimitsContext(ctx, accCfg)
+			if IsQuotaVerificationError(err) {
+				applyQuotaVerificationToAccount(acc, err)
+				return
+			}
 			if limits != nil {
 				acc.Groups = limits.Groups
 			}
@@ -182,6 +190,17 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 	}
 	wg.Wait()
 	return report
+}
+
+func applyQuotaVerificationToAccount(acc *AccountReport, err error) {
+	if acc == nil || err == nil {
+		return
+	}
+	acc.Code = QuotaVerificationCode
+	acc.VerificationURL = ExtractVerificationURL(err.Error())
+	acc.Error = "Verify your account to continue."
+	acc.Groups = []LimitGroup{}
+	acc.FetchedAt = ""
 }
 
 // AccountLimitsContext fetches usage limits for a single agy auth file on demand.
@@ -218,7 +237,7 @@ func AccountLimitsContext(ctx context.Context, cfg config.Config, authDir, file 
 	}
 	limits, fetchedAt, err := CurrentLimitsContext(ctx, accCfg)
 	status := http.StatusOK
-	if err != nil && limits == nil {
+	if err != nil && limits == nil && !IsQuotaVerificationError(err) {
 		status = http.StatusBadGateway
 	}
 	return limits, fetchedAt, status, err

@@ -383,6 +383,10 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 		defer stopWatch()
 		limits, _, err := agy.CurrentLimitsContext(watchCtx, cfg)
+		// A verification challenge supersedes any previously cached quota for this fetch.
+		if agy.IsQuotaVerificationError(err) {
+			return nil, err
+		}
 		if limits == nil {
 			if watchCtx.Err() != nil {
 				return nil, agy.ClassifyError(watchCtx.Err(), "")

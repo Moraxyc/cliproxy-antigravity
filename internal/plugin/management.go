@@ -15,12 +15,14 @@ import (
 const LimitsManagementPath = "/agy/limits"
 
 type LimitsReport struct {
-	Provider    string           `json:"provider"`
-	Tracking    bool             `json:"tracking"`
-	FetchedAt   string           `json:"fetched_at,omitempty"`
-	Description string           `json:"description,omitempty"`
-	Groups      []agy.LimitGroup `json:"groups"`
-	Error       string           `json:"error,omitempty"`
+	Provider        string           `json:"provider"`
+	Tracking        bool             `json:"tracking"`
+	FetchedAt       string           `json:"fetched_at,omitempty"`
+	Description     string           `json:"description,omitempty"`
+	Groups          []agy.LimitGroup `json:"groups"`
+	Error           string           `json:"error,omitempty"`
+	Code            string           `json:"code,omitempty"`
+	VerificationURL string           `json:"verification_url,omitempty"`
 }
 
 func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementResponse {
@@ -82,15 +84,20 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 			return resp
 		}
 		report := LimitsReport{Provider: config.ProviderID, Tracking: cfg.LimitsTracking, Groups: []agy.LimitGroup{}}
-		if limits != nil {
-			report.Description = limits.Description
-			report.Groups = limits.Groups
-		}
-		if !fetchedAt.IsZero() {
-			report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
-		}
-		if err != nil {
-			report.Error = err.Error()
+		if agy.IsQuotaVerificationError(err) {
+			applyQuotaVerificationToLimitsReport(&report, err)
+			status = http.StatusOK
+		} else {
+			if limits != nil {
+				report.Description = limits.Description
+				report.Groups = limits.Groups
+			}
+			if !fetchedAt.IsZero() {
+				report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+			}
+			if err != nil {
+				report.Error = err.Error()
+			}
 		}
 		resp := jsonManagementResponse(status, report)
 		resp.Headers.Set("Cache-Control", "no-store")
@@ -107,23 +114,39 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 		agy.MarkAccountLimitsStale(cfg)
 	}
 	limits, fetchedAt, err := agy.CurrentLimitsContext(watchCtx, cfg)
-	if limits != nil {
-		report.Description = limits.Description
-		report.Groups = limits.Groups
-	}
-	if !fetchedAt.IsZero() {
-		report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
-	}
 	status := http.StatusOK
-	if err != nil {
-		report.Error = err.Error()
-		if limits == nil {
-			status = http.StatusBadGateway
+	if agy.IsQuotaVerificationError(err) {
+		applyQuotaVerificationToLimitsReport(&report, err)
+	} else {
+		if limits != nil {
+			report.Description = limits.Description
+			report.Groups = limits.Groups
+		}
+		if !fetchedAt.IsZero() {
+			report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+		}
+		if err != nil {
+			report.Error = err.Error()
+			if limits == nil {
+				status = http.StatusBadGateway
+			}
 		}
 	}
 	resp := jsonManagementResponse(status, report)
 	resp.Headers.Set("Cache-Control", "no-store")
 	return resp
+}
+
+func applyQuotaVerificationToLimitsReport(report *LimitsReport, err error) {
+	if report == nil || err == nil {
+		return
+	}
+	report.Code = agy.QuotaVerificationCode
+	report.VerificationURL = agy.ExtractVerificationURL(err.Error())
+	report.Error = "Verify your account to continue."
+	report.Description = ""
+	report.Groups = []agy.LimitGroup{}
+	report.FetchedAt = ""
 }
 
 func queryBool(query map[string][]string, key string) bool {

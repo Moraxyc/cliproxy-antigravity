@@ -3,12 +3,15 @@
 package agy
 
 import (
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
 func TestFetchLimitsDirectAndLegacy(t *testing.T) {
@@ -67,6 +70,67 @@ func TestFetchLimitsDirectAndLegacy(t *testing.T) {
 			_, err = os.Stat(filepath.Join(dir, "legacy-called"))
 			if tc.name == "legacy" && err != nil || tc.name != "legacy" && !os.IsNotExist(err) {
 				t.Fatalf("unexpected legacy invocation state: %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchLimitsVerificationChallenge(t *testing.T) {
+	const link = "https://accounts.google.com/v3/signin/continue?test=1&source=agy"
+	for _, tc := range []struct {
+		name, stderr, exit, wantLink string
+		challenge                    bool
+		writeLogLink                 bool
+	}{
+		{"plain", "Please verify your account in your browser to continue: " + link, "1", link, true, false},
+		{"structured", `AGY_ERROR: {"reason":"VALIDATION_REQUIRED","short_error":"https:\/\/accounts.google.com\/v3\/signin\/continue?test=1\u0026source=agy"}`, "1", link, true, false},
+		{"zero exit without quota", "Verify your account to continue: " + link, "0", link, true, false},
+		{"lookalike", "Verify your account to continue: https://accounts.google.com.example.test/v3/signin/continue?a=mock", "1", "", true, false},
+		{"other Google path", "Verify your account to continue: https://accounts.google.com/other?a=mock", "1", "", true, false},
+		{"no verification URL", "Verify your account to continue", "1", "", true, false},
+		{"enriched from account log", "Verify your account to continue", "1", link, true, true},
+		{"generic permission error", "Permission denied: " + link, "1", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			home := t.TempDir()
+			if tc.writeLogLink {
+				logDir := filepath.Join(StateDir(home), "log")
+				if err := os.MkdirAll(logDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				logLine := `{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"` + link + `"}}` + "\n"
+				if err := os.WriteFile(filepath.Join(logDir, "cli.log"), []byte(logLine), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			binary := filepath.Join(dir, "agy")
+			t.Setenv("TEST_AGY_STDERR", tc.stderr)
+			redirect := " >&2"
+			if tc.name == "structured" {
+				redirect = "" // Some CLI versions emit the challenge on stdout.
+			}
+			script := "#!/bin/sh\n[ \"$*\" = 'usage --json' ] || exit 99\nprintf '%s\\n' \"$TEST_AGY_STDERR\"" + redirect + "\nexit " + tc.exit + "\n"
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, err := FetchLimits(config.Config{BinaryPath: binary, AccountHome: home, Workdir: dir})
+			if err == nil || IsQuotaVerificationError(err) != tc.challenge {
+				t.Fatalf("unexpected quota error: %v", err)
+			}
+			if !tc.challenge {
+				return
+			}
+			var pe *pluginabi.Error
+			if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusForbidden || pe.Retryable || pe.CredentialScoped {
+				t.Fatalf("expected a non-retryable, non-credential-scoped 403: %#v", err)
+			}
+			want := "Verify your account to continue"
+			if tc.wantLink != "" {
+				want += ": " + tc.wantLink
+			}
+			if pe.Message != want {
+				t.Fatalf("message = %q, want %q", pe.Message, want)
 			}
 		})
 	}

@@ -446,3 +446,124 @@ test('renders Verification required badge and Verify account link while respecti
   await getElementById('privacyToggle').dispatch('change');
   assert.equal(findLink(getElementById('accounts'), 'Verify account'), null);
 });
+
+test('surfaces quota verification challenge from Show limits without disconnecting', async () => {
+  const verifyUrl = 'https://accounts.google.com/v3/signin/continue?plt=limits-plt';
+  const elements = new Map();
+  const makeEl = (tag = '', id = '') => {
+    const classes = new Set();
+    const listeners = new Map();
+    const attrs = new Map();
+    const children = [];
+    return {
+      tag, id, value: '', href: '', textContent: '', disabled: false, checked: false, open: false, className: '',
+      children, attrs,
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (name, force) => (force === undefined ? (classes.has(name) ? classes.delete(name) : classes.add(name)) : (force ? classes.add(name) : classes.delete(name))),
+        contains: (name) => classes.has(name),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch: async (type, ev = { preventDefault() {} }) => {
+        for (const fn of listeners.get(type) || []) await fn(ev);
+      },
+      removeAttribute(attr) { attrs.delete(attr); if (attr === 'href') this.href = ''; },
+      setAttribute(k, v) { attrs.set(k, v); },
+      replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+      append(...nodes) { children.push(...nodes); },
+      focus() {}, select() {}, close() {},
+    };
+  };
+  const getElementById = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl('div', id));
+    return elements.get(id);
+  };
+  const collectText = (node) => {
+    if (typeof node === 'string') return node;
+    if (!node) return '';
+    return [node.textContent || '', ...(node.children || []).map(collectText)].filter(Boolean).join(' ');
+  };
+  const findByTagAndLabel = (node, tag, label) => {
+    if (!node || typeof node === 'string') return null;
+    if (node.tag === tag && collectText(node).trim() === label) return node;
+    for (const c of node.children || []) {
+      const found = findByTagAndLabel(c, tag, label);
+      if (found) return found;
+    }
+    return null;
+  };
+  const window = {};
+  window.parent = window;
+  runInNewContext(script, {
+    window, TextEncoder, TextDecoder, atob, URL, setTimeout, clearTimeout, Date,
+    document: {
+      getElementById,
+      createElement: (tag) => makeEl(tag),
+      createTextNode: (text) => text,
+    },
+    location: { host, origin },
+    navigator: { userAgent },
+    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(origin) : null) },
+    fetch: async (url) => {
+      if (url === '/v0/management/agy/accounts') {
+        return {
+          ok: true,
+          json: async () => ({
+            tracking: true,
+            accounts: [
+              {
+                auth_index: 'idx-fresh',
+                file: 'antigravity-fresh.json',
+                email: 'fresh@example.com',
+                signed_in: true,
+                disabled: false,
+                status: 'active',
+                groups: [],
+              },
+            ],
+          }),
+        };
+      }
+      if (url === '/v0/management/agy/limits?file=antigravity-fresh.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            provider: 'agy',
+            tracking: true,
+            groups: [],
+            code: 'agy_validation_required',
+            verification_url: verifyUrl,
+            error: 'Verify your account to continue.',
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  await new Promise(setImmediate);
+
+  const showBtn = findByTagAndLabel(getElementById('accounts'), 'button', 'Show limits');
+  assert.ok(showBtn, 'expected Show limits button');
+  await showBtn.dispatch('click');
+  await new Promise(setImmediate);
+
+  const list = getElementById('accounts');
+  const rendered = collectText(list);
+  assert.match(rendered, /Verification required/);
+  assert.match(rendered, /Verify your account to continue/);
+  const verifyBtn = findByTagAndLabel(list, 'a', 'Verify account');
+  assert.ok(verifyBtn, 'expected Verify account button after limits challenge');
+  assert.equal(verifyBtn.attrs.get('href'), verifyUrl);
+  const inlineLink = findByTagAndLabel(list, 'a', 'Open verification link');
+  assert.ok(inlineLink, 'expected inline verification link');
+  assert.equal(inlineLink.attrs.get('href'), verifyUrl);
+
+  getElementById('privacyToggle').checked = true;
+  await getElementById('privacyToggle').dispatch('change');
+  assert.equal(findByTagAndLabel(getElementById('accounts'), 'a', 'Verify account'), null);
+  assert.equal(findByTagAndLabel(getElementById('accounts'), 'a', 'Open verification link'), null);
+});

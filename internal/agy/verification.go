@@ -19,6 +19,7 @@ import (
 
 const (
 	ErrorCodeVerificationRequired = "validation_required"
+	QuotaVerificationCode         = "agy_validation_required"
 
 	verificationLogMaxAge    = 10 * time.Minute
 	verificationLogTailBytes = 256 << 10
@@ -88,7 +89,12 @@ func ExtractVerificationURL(text string) string {
 		if err != nil {
 			continue
 		}
-		if strings.EqualFold(parsed.Scheme, "https") && strings.EqualFold(parsed.Host, "accounts.google.com") && parsed.Path != "" {
+		if strings.EqualFold(parsed.Scheme, "https") &&
+			strings.EqualFold(parsed.Host, "accounts.google.com") &&
+			parsed.User == nil &&
+			parsed.Path != "" &&
+			parsed.RawQuery != "" &&
+			parsed.Fragment == "" {
 			return candidate
 		}
 	}
@@ -121,6 +127,35 @@ func NewVerificationRequiredError(msg, verifyURL string) *pluginabi.Error {
 		Retryable:        true,
 		CredentialScoped: true,
 	}
+}
+
+// QuotaVerificationError detects an account verification challenge emitted by
+// `agy usage`. Verification during quota inspection returns a non-retryable
+// 403 `agy_validation_required` error rather than disabling or cooling the
+// account, embedding a validated Google verification URL when available.
+func QuotaVerificationError(home, output string) error {
+	structured, _, text := splitAgyStderr(output)
+	if !strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED") &&
+		!IsVerificationRequiredMessage(text) &&
+		!IsVerificationRequiredMessage(structured.ShortError) {
+		return nil
+	}
+	combined := text + "\n" + structured.ShortError
+	verifyURL := ExtractVerificationURL(combined)
+	if verifyURL == "" && strings.TrimSpace(home) != "" {
+		verifyURL = FindVerificationURLInAgyLogs(home, "", combined, verificationLogMaxAge)
+	}
+	msg := "Verify your account to continue"
+	if verifyURL != "" {
+		msg += ": " + verifyURL
+	}
+	return pluginabi.NewError(QuotaVerificationCode, msg, http.StatusForbidden)
+}
+
+// IsQuotaVerificationError reports whether err is a quota-refresh verification challenge.
+func IsQuotaVerificationError(err error) bool {
+	var pe *pluginabi.Error
+	return errors.As(err, &pe) && pe != nil && pe.Code == QuotaVerificationCode
 }
 
 // EnrichVerificationError attempts to populate a missing verification URL from
