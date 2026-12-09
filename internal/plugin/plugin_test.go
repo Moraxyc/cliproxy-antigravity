@@ -1089,3 +1089,41 @@ func TestAuthRefreshValidatesLocalSignInAndEvictsCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginRegisterNegotiatesSchemaVersion(t *testing.T) {
+	t.Cleanup(func() { SetConfig(config.Default()) })
+	tests := []struct {
+		name         string
+		hostSchema   uint32
+		wantSchema   uint32
+		wantOmitBody bool
+	}{
+		{name: "v12 host", hostSchema: 12, wantSchema: 12, wantOmitBody: true},
+		{name: "future host capped", hostSchema: 15, wantSchema: 12, wantOmitBody: true},
+		{name: "v11 host", hostSchema: 11, wantSchema: 11, wantOmitBody: true},
+		{name: "v6 host omits omit-body-after", hostSchema: 6, wantSchema: 6, wantOmitBody: false},
+		{name: "omitted host schema defaults to max", hostSchema: 0, wantSchema: 12, wantOmitBody: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reqRaw, _ := json.Marshal(pluginabi.LifecycleRequest{SchemaVersion: tt.hostSchema})
+			raw, err := HandleMethod(pluginabi.MethodPluginRegister, reqRaw)
+			if err != nil {
+				t.Fatalf("HandleMethod(register) err = %v", err)
+			}
+			var env struct {
+				OK     bool                   `json:"ok"`
+				Result pluginabi.Registration `json:"result"`
+			}
+			if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+				t.Fatalf("response = %s, err = %v", raw, err)
+			}
+			if env.Result.SchemaVersion != tt.wantSchema {
+				t.Fatalf("schema_version = %d, want %d", env.Result.SchemaVersion, tt.wantSchema)
+			}
+			if env.Result.Capabilities.RequestInterceptorOmitBodyAfter != tt.wantOmitBody {
+				t.Fatalf("request_interceptor_omit_body_after = %v, want %v", env.Result.Capabilities.RequestInterceptorOmitBodyAfter, tt.wantOmitBody)
+			}
+		})
+	}
+}

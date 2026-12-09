@@ -20,7 +20,7 @@ import (
 const (
 	PluginID      = "cliproxy-antigravity"
 	ProviderID    = "agy"
-	SchemaVersion = 11
+	SchemaVersion = 12
 )
 
 // Version can be overridden with -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version at build time.

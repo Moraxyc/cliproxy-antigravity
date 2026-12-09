@@ -100,7 +100,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		}
 		SetConfig(cfg)
 		agy.EnsureAuthFiles(cfg)
-		return pluginabi.OKEnvelope(PluginRegistration())
+		return pluginabi.OKEnvelope(PluginRegistrationFor(negotiateSchemaVersion(req.SchemaVersion)))
 
 	case pluginabi.MethodModelRegister:
 		return pluginabi.OKEnvelope(pluginabi.ModelRegistrationResponse{
@@ -500,10 +500,21 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
+func negotiateSchemaVersion(hostSchema uint32) uint32 {
+	if hostSchema == 0 || hostSchema >= config.SchemaVersion {
+		return config.SchemaVersion
+	}
+	return hostSchema
+}
+
 func PluginRegistration() pluginabi.Registration {
+	return PluginRegistrationFor(config.SchemaVersion)
+}
+
+func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 	defaults := config.Default()
 	return pluginabi.Registration{
-		SchemaVersion: config.SchemaVersion,
+		SchemaVersion: schemaVersion,
 		Metadata: pluginabi.Metadata{
 			Name:             "CLIProxy Antigravity",
 			Version:          config.Version,
@@ -535,7 +546,7 @@ func PluginRegistration() pluginabi.Registration {
 			Scheduler:                       true,
 			SchedulerAcrossPriorities:       true,
 			RequestInterceptor:              true,
-			RequestInterceptorOmitBodyAfter: true,
+			RequestInterceptorOmitBodyAfter: schemaVersion >= 7,
 			ModelRegistrar:                  true,
 			ModelProvider:                   true,
 			ModelRouter:                     false,

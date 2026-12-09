@@ -133,6 +133,12 @@ func NewRetryableError(code, message string, status int) error {
 	return &Error{Code: code, Message: message, HTTPStatus: status, Retryable: true}
 }
 
+// NewRetryableErrorAfter marks a transient upstream failure retryable and
+// carries an advisory cooldown for hosts that honor retry_after_seconds.
+func NewRetryableErrorAfter(code, message string, status, retryAfterSeconds int) error {
+	return &Error{Code: code, Message: message, HTTPStatus: status, Retryable: true, RetryAfterSeconds: retryAfterSeconds}
+}
+
 func OKEnvelope(v any) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
