@@ -282,6 +282,25 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: enforce_limits must be true or false", lineNo)
 			}
 			cfg.EnforceLimits = parsed
+		case "auto_disable_tos":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: auto_disable_tos must be true or false", lineNo)
+			}
+			cfg.AutoDisableTOS = parsed
+		case "auto_disable_invalid_license":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: auto_disable_invalid_license must be true or false", lineNo)
+			}
+			cfg.AutoDisableInvalidLicense = parsed
+		case "model_api_max_retries":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return Config{}, fmt.Errorf("line %d: model_api_max_retries must be a non-negative integer", lineNo)
+			}
+			cfg.ModelAPIMaxRetries = parsed
+			cfg.ModelAPIMaxRetriesSet = true
 		case "max_prompt_bytes":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || (parsed != 0 && parsed < 16*1024) {

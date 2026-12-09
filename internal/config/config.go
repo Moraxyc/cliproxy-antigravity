@@ -51,6 +51,10 @@ type Config struct {
 	LimitsTracking             bool
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
+	AutoDisableTOS             bool
+	AutoDisableInvalidLicense  bool
+	ModelAPIMaxRetries         int
+	ModelAPIMaxRetriesSet      bool
 	AccountsDir                string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error", or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
@@ -120,7 +124,8 @@ func (c Config) IsACPFat() bool {
 // ACPSettingsChanged reports a change that running resident agy processes cannot pick up.
 func ACPSettingsChanged(a, b Config) bool {
 	return a.IsACP() != b.IsACP() || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
-		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions
+		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
+		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries || a.ModelAPIMaxRetriesSet != b.ModelAPIMaxRetriesSet
 }
 
 // ACPProfileChanged reports switching between acp-thin and acp-fat while keeping the resident process.
@@ -240,13 +245,16 @@ func WithAccount(cfg Config, authMetadata map[string]any) (Config, error) {
 	return cfg, nil
 }
 
-// ApplyAccountEnv points agy at the account's home and optional outbound proxy.
+// ApplyAccountEnv points agy at the account's home, optional model API retry budget, and outbound proxy.
 func ApplyAccountEnv(cmd *exec.Cmd, cfg Config) {
-	if cfg.AccountHome == "" && cfg.ProxyURL == "" {
+	if cfg.AccountHome == "" && cfg.ProxyURL == "" && !cfg.ModelAPIMaxRetriesSet {
 		return
 	}
 	// Later duplicates win, so these override the inherited values.
 	env := os.Environ()
+	if cfg.ModelAPIMaxRetriesSet {
+		env = append(env, "AGY_CLI_MODEL_API_MAX_RETRIES="+strconv.Itoa(cfg.ModelAPIMaxRetries))
+	}
 	if cfg.AccountHome != "" {
 		env = append(env, "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
 		if runtime.GOOS == "linux" {

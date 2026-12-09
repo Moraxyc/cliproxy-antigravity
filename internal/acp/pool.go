@@ -16,10 +16,11 @@ import (
 )
 
 type acpStart struct {
-	home   string
-	done   chan struct{}
-	client *acpClient
-	err    error
+	home    string
+	done    chan struct{}
+	client  *acpClient
+	err     error
+	waiters int // acquires blocked on done; each receives a pre-reserved busy slot
 }
 
 var acpPool = struct {
@@ -221,6 +222,10 @@ func AcquireLease(cfg config.Config) (*acpClient, func(), error) {
 			acpPool.Unlock()
 			return nil, nil, pluginabi.NewRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
 		}
+		if err := agy.AccountCoolingError(cfg); err != nil {
+			acpPool.Unlock()
+			return nil, nil, err
+		}
 		if c := acpPool.clients[key]; c != nil && c.alive() {
 			c.busy.Add(1)
 			c.lastUsed.Store(time.Now().UnixNano())
@@ -228,13 +233,13 @@ func AcquireLease(cfg config.Config) (*acpClient, func(), error) {
 			return c, releaseFunc(c), nil
 		}
 		if pending := acpPool.starting[key]; pending != nil {
+			pending.waiters++
 			acpPool.Unlock()
 			<-pending.done
 			if pending.err != nil {
 				return nil, nil, pending.err
 			}
-			// Re-check and reserve under acpPool.Lock so eviction cannot race with a waiter.
-			continue
+			return pending.client, releaseFunc(pending.client), nil
 		}
 		gen := acpPool.generation
 		pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
@@ -260,7 +265,8 @@ func AcquireLease(cfg config.Config) (*acpClient, func(), error) {
 		if err == nil && stillValid {
 			client.pooled = true
 			client.generation = gen
-			client.busy.Add(1)
+			// Reserve one slot for this caller and one for every waiter blocked on pending.done.
+			client.busy.Add(int64(1 + pending.waiters))
 			client.lastUsed.Store(time.Now().UnixNano())
 			acpPool.clients[key] = client
 			evicted = evictIdleLocked(key, maxWorkers)
@@ -290,10 +296,17 @@ func RetireAccount(home, reason string) {
 		reason = "agy acp account retired"
 	}
 	var retired []*acpClient
+	var temporary []*acpClient
 	acpPool.Lock()
 	for key, pending := range acpPool.starting {
 		if sameAccountHome(pending.home, home) {
 			delete(acpPool.starting, key)
+		}
+	}
+	for c := range acpPool.temps {
+		if sameAccountHome(c.home, home) {
+			delete(acpPool.temps, c)
+			temporary = append(temporary, c)
 		}
 	}
 	for key, c := range acpPool.clients {
@@ -303,6 +316,9 @@ func RetireAccount(home, reason string) {
 		}
 	}
 	acpPool.Unlock()
+	for _, c := range temporary {
+		c.shutdown(errors.New(reason))
+	}
 	for _, c := range retired {
 		c := c
 		pluginabi.SafeGo("retireACPAccount", func() {
@@ -315,8 +331,8 @@ func RetireAccount(home, reason string) {
 }
 
 // RetireAccountOnError retires the account's resident ACP worker once in-flight
-// turns finish when err reflects a terminal credential error or sustained quota
-// cooldown, reclaiming resident memory while the account is cooling.
+// turns finish when err reflects a terminal credential error, license cooldown,
+// or sustained quota cooldown, reclaiming resident memory while the account is cooling.
 func RetireAccountOnError(cfg config.Config, err error) {
 	if err == nil {
 		return
@@ -326,10 +342,14 @@ func RetireAccountOnError(cfg config.Config, err error) {
 		return
 	}
 	switch {
-	case pe.Code == "tos_violation",
+	case pe.Code == agy.ErrorCodeTOSViolation,
+		pe.Code == agy.ErrorCodeTOSDisabled,
 		pe.Code == agy.ErrorCodeVerificationRequired,
+		pe.Code == agy.ErrorCodeAccountNotEligible,
 		pe.Code == "agy_authentication_error":
 		RetireAccount(cfg.AccountHome, "agy acp account unavailable: "+pe.Code)
+	case pe.Code == agy.ErrorCodeLicenseUnavailable && pe.Retryable:
+		RetireAccount(cfg.AccountHome, "agy acp account cooling down")
 	case pe.HTTPStatus == http.StatusTooManyRequests &&
 		pe.Code != pluginabi.ErrorCodeTransientRateLimit &&
 		(pe.CredentialScoped || pe.RetryAfterSeconds >= 60):

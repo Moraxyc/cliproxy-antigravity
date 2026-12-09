@@ -286,14 +286,16 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		plan.activeStagedBytes = plan.fullStagedBytes
 	}
 	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse)
-	if err != nil && canRetryTurn() && ctx.Err() == nil &&
+	var violation *agy.StructuredTOSError
+	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || (plan.reuse != nil && sessionGone(err))) {
 		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil)
 	}
-	if err == nil {
-		result.StagedBytes = plan.activeStagedBytes
+	if err != nil {
+		return agytypes.Result{}, nil, agy.HandleTOSFailover(cfg.AccountHome, err)
 	}
-	return result, conv, err
+	result.StagedBytes = plan.activeStagedBytes
+	return result, conv, nil
 }
 
 func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv) (agytypes.Result, *Conv, error, bool) {
@@ -364,7 +366,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 		if conv != nil {
 			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		}
-		return agytypes.Result{}, acpErr
+		return agytypes.Result{}, agy.ApplyAccountError(cfg.AccountHome, acpErr)
 	}
 	toolCalls, isToolCall, toolErr := openai.DecodeToolReply(result.Response, openai.EffectiveTools(req.Payload))
 	if toolErr != nil {

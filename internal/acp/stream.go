@@ -110,6 +110,7 @@ func runACPStream(
 	}
 	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, checkResponse); acpErr != nil {
 		closeConvSession(conv)
+		acpErr = agy.ApplyAccountError(cfg.AccountHome, acpErr)
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, acpErr)
 		ClearAffinityOnFatalError(cfg, handled)
 		RetireAccountOnError(cfg, handled)

@@ -204,8 +204,8 @@ func formatQuotaResetMessage(detail string, reset, now time.Time) string {
 	)
 }
 
-// ResetAccountRuntimeCooldown clears local runtime exhaustion entries for cfg's
-// account and marks its cached /usage limits stale so the next check refreshes.
+// ResetAccountRuntimeCooldown clears local runtime exhaustion and account cooldown
+// entries for cfg's account and marks its cached /usage limits stale so the next check refreshes.
 func ResetAccountRuntimeCooldown(cfg config.Config) int {
 	c := limitsCacheFor(cfg)
 	c.Lock()
@@ -213,6 +213,9 @@ func ResetAccountRuntimeCooldown(cfg config.Config) int {
 	clear(c.runtimeExhausted)
 	c.stale = true
 	c.Unlock()
+	if AccountCooldowns.Clear(cfg.AccountHome) {
+		cleared++
+	}
 	return cleared
 }
 
@@ -274,10 +277,10 @@ func HandleExecutionError(cfg config.Config, nativeModel string, err error) erro
 		return err
 	}
 	switch pe.Code {
-	case "tos_violation", "agy_authentication_error", pluginabi.ErrorCodeModelNotFound:
+	case ErrorCodeTOSViolation, ErrorCodeTOSDisabled, "agy_authentication_error", pluginabi.ErrorCodeModelNotFound:
 		InvalidateAccountModels(cfg.AccountHome)
 		return err
-	case ErrorCodeVerificationRequired:
+	case ErrorCodeVerificationRequired, ErrorCodeAccountNotEligible:
 		InvalidateAccountModels(cfg.AccountHome)
 		return EnrichVerificationError(cfg, "", "", err)
 	}

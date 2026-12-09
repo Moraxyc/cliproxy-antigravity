@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
@@ -337,7 +338,10 @@ func ClearAffinityOnFatalError(cfg config.Config, err error) bool {
 	if !errors.As(err, &pe) || pe == nil {
 		return false
 	}
-	if pe.Code != "tos_violation" && !pe.CredentialScoped {
+	if pe.Code != agy.ErrorCodeTOSViolation &&
+		pe.Code != agy.ErrorCodeTOSDisabled &&
+		pe.Code != agy.ErrorCodeLicenseUnavailable &&
+		!pe.CredentialScoped {
 		return false
 	}
 	return ClearAffinityForHome(config.SessionHome(cfg.AccountHome)) > 0

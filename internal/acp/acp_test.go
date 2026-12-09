@@ -472,11 +472,11 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	}
 	tosBanner := "⚠ This service has been disabled in this account for violation\n of Terms of Service. Please submit an appeal to continue using\n this product."
 	tosErr := pluginabi.AsError(ClassifyWarningReply(tosBanner))
-	if tosErr.Code != "tos_violation" || tosErr.HTTPStatus != http.StatusForbidden || !tosErr.Retryable || !tosErr.CredentialScoped {
+	if tosErr.Code != "agy_permission_denied" || tosErr.HTTPStatus != http.StatusForbidden {
 		t.Fatalf("unexpected ToS warning classification: %#v", tosErr)
 	}
 	midTurnTOS := pluginabi.AsError(ClassifyWarningReply("Partial response.\n\n" + tosBanner + "\n"))
-	if midTurnTOS.Code != "tos_violation" || midTurnTOS.HTTPStatus != http.StatusForbidden {
+	if midTurnTOS.Code != "agy_permission_denied" || midTurnTOS.HTTPStatus != http.StatusForbidden {
 		t.Fatalf("unexpected mid-turn ToS warning classification: %#v", midTurnTOS)
 	}
 	capErr := pluginabi.AsError(ClassifyWarningReply("⚠ MODEL_CAPACITY_EXHAUSTED: No capacity available for model."))
@@ -574,10 +574,10 @@ func TestClassifyACPWarningReplyAndStreamGuard(t *testing.T) {
 	}
 
 	g3 := &StreamGuard{}
-	if got := g3.Feed("⚠ Note: "); got != "" {
-		t.Fatalf("expected leading ⚠ to hold, got %q", got)
+	if got := g3.Feed("⚠ Individual quota reached: "); got != "" {
+		t.Fatalf("expected known leading ⚠ banner prefix to hold, got %q", got)
 	}
-	if got := g3.Feed(strings.Repeat("x", acpWarningGuardMaxBytes)); !strings.HasPrefix(got, "⚠ Note: ") {
+	if got := g3.Feed(strings.Repeat("x", acpWarningGuardMaxBytes)); !strings.HasPrefix(got, "⚠ Individual quota reached: ") {
 		t.Fatalf("expected guard to release once buffer exceeds cap, got %q", got)
 	}
 }
@@ -1198,4 +1198,39 @@ func TestACPStreamMalformedToolCallClosesErrorAndSession(t *testing.T) {
 		t.Fatal("malformed tool call must not retain session")
 	}
 	waitForClose(t, buf, "sess-malformed")
+}
+
+func TestStreamGuardHoldsSplitUnicodeBannerAndReleasesNormalWarningEarly(t *testing.T) {
+	// Ordinary warning-led prose streams immediately once its wording diverges from known banners.
+	var g StreamGuard
+	if out := g.Feed("⚠"); out != "" {
+		t.Fatalf("lone warning symbol should be held, got %q", out)
+	}
+	if out := g.Feed(" Warning: make sure to run tests."); out == "" {
+		t.Fatal("ordinary warning-led prose should release immediately once wording diverges")
+	}
+
+	// Split NBSP + ⚠ + license banner stays held until end of turn.
+	var g2 StreamGuard
+	for _, chunk := range []string{"\u00a0", "⚠", " ", "You do not have a valid license of this product."} {
+		if out := g2.Feed(chunk); out != "" {
+			t.Fatalf("known license banner leaked chunk %q: %q", chunk, out)
+		}
+	}
+	if err := ClassifyWarningReply(g2.Text()); err == nil || pluginabi.AsError(err).Code != agy.ErrorCodeLicenseUnavailable {
+		t.Fatalf("expected license error from held banner, got %v", err)
+	}
+
+	// Ordinary answer mentioning capacity is NOT misclassified as 503.
+	if err := ClassifyWarningReply("⚠ Kubernetes cluster has no capacity available in namespace prod."); err != nil {
+		t.Fatalf("ordinary capacity prose misclassified: %v", err)
+	}
+	// Actual upstream capacity banner IS classified as retryable 503 with 120s cooldown.
+	capErr := ClassifyWarningReply("⚠ No capacity available for model gemini-4-hydrogen. Try again later.")
+	if capErr == nil {
+		t.Fatal("expected 503 for capacity banner")
+	}
+	if pe := pluginabi.AsError(capErr); pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 120 {
+		t.Fatalf("capacity banner = %#v, want retryable 503 after 120s", pe)
+	}
 }

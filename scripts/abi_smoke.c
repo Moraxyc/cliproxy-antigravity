@@ -88,6 +88,9 @@ int main(int argc, char **argv) {
     require_substr(reg, "\"auth_provider\":true", "auth_provider");
     require_substr(reg, "\"model_router\":false", "model_router");
     require_substr(reg, "\"Name\":\"strip_client_metadata\"", "strip_client_metadata field");
+    require_substr(reg, "\"Name\":\"auto_disable_tos\"", "auto_disable_tos field");
+    require_substr(reg, "\"Name\":\"auto_disable_invalid_license\"", "auto_disable_invalid_license field");
+    require_substr(reg, "\"Name\":\"model_api_max_retries\"", "model_api_max_retries field");
 
     const char *expected_version = getenv("EXPECTED_PLUGIN_VERSION");
     if (expected_version != NULL && expected_version[0] != '\0') {

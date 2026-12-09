@@ -195,6 +195,9 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := agy.AccountCoolingError(cfg); err != nil {
+			return nil, err
+		}
 		watchCtx, stopWatch := pluginabi.WatchHostContext(context.Background(), req.HostCallbackID)
 		handoff := false
 		defer func() {
@@ -530,6 +533,9 @@ func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 				{Name: "limits_tracking", Type: pluginabi.ConfigFieldTypeBoolean, Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy usage --json (falling back to /usage on older CLI builds; default: true)."},
 				{Name: "limits_refresh_interval", Type: pluginabi.ConfigFieldTypeString, Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
 				{Name: "enforce_limits", Type: pluginabi.ConfigFieldTypeBoolean, Default: defaults.EnforceLimits, Description: "Reject requests with HTTP 429 when the quota group of the model is exhausted, without launching agy (default: false)."},
+				{Name: "auto_disable_tos", Type: pluginabi.ConfigFieldTypeBoolean, Default: defaults.AutoDisableTOS, Description: "Disable matching agy auth via the host for a structured Terms of Service rejection. Requires an explicit account home. The host can retry another account only before the first stream chunk (including keepalives) (default: false)."},
+				{Name: "auto_disable_invalid_license", Type: pluginabi.ConfigFieldTypeBoolean, Default: defaults.AutoDisableInvalidLicense, Description: "Report a recognized invalid-license banner as a non-retryable HTTP 403 without disabling auth. By default, use a 30s retryable cooldown (default: false)."},
+				{Name: "model_api_max_retries", Type: pluginabi.ConfigFieldTypeInteger, Description: "Overrides AGY_CLI_MODEL_API_MAX_RETRIES when set; otherwise inherits the process environment. Setting 0 fails over to another account immediately when the upstream reports no capacity instead of retrying inside agy for minutes."},
 				{Name: "max_prompt_bytes", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
 				{Name: "max_prompt_action", Type: pluginabi.ConfigFieldTypeEnum, Default: defaults.MaxPromptAction, EnumValues: []string{config.PromptActionStage, config.PromptActionError, config.PromptActionTrim}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write the prompt to a file that agy reads in full: a private temp file in mode: print and acp / acp-thin, <workdir>/cpa-stage/<account>/ in mode: acp-fat), error (reject with HTTP 413 request_scoped so the client can compact), or trim (in ACP modes, drop the oldest middle messages and mark the gap, staging when that cannot fit or attachments are present; print mode stages). Ignored when max_prompt_bytes is 0."},
 				{Name: "stream_keepalive_interval", Type: pluginabi.ConfigFieldTypeString, Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 15s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},

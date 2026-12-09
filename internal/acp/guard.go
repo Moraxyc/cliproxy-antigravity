@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -14,9 +15,10 @@ import (
 
 const acpWarningGuardMaxBytes = 1024
 
-// StreamGuard holds the start of an ACP turn only while it could be agy's
-// "⚠ <error>" step banner so quota/auth failures close the stream with an error
-// before emitting any SSE chunk.
+// StreamGuard holds the start of a streaming turn only while it could be an
+// unresolved prefix of agy's "⚠ <error>" step banner so upstream failures close
+// the stream with a structured error before emitting any SSE chunk. Ordinary
+// warning-led assistant output starts streaming as soon as its wording diverges.
 type StreamGuard struct {
 	buf     strings.Builder
 	decided bool
@@ -31,26 +33,11 @@ func (g *StreamGuard) Feed(delta string) string {
 	}
 	g.buf.WriteString(delta)
 	full := g.buf.String()
-	trimmed := strings.TrimLeftFunc(full, unicode.IsSpace)
-	if trimmed == "" {
-		if len(full) > acpWarningGuardMaxBytes {
-			g.decided = true
-			return full
-		}
+	if streamHeldForLeadingBanner(full) && len(full) <= acpWarningGuardMaxBytes {
 		return ""
 	}
-	if !strings.HasPrefix(trimmed, "⚠") {
-		if len(trimmed) < len("⚠") && strings.HasPrefix("⚠", trimmed) {
-			return ""
-		}
-		g.decided = true
-		return full
-	}
-	if len(full) > acpWarningGuardMaxBytes {
-		g.decided = true
-		return full
-	}
-	return ""
+	g.decided = true
+	return full
 }
 
 func (g *StreamGuard) Flush() string {
@@ -59,6 +46,81 @@ func (g *StreamGuard) Flush() string {
 	}
 	g.decided = true
 	return g.buf.String()
+}
+
+// Text returns the raw text buffered by StreamGuard so far.
+func (g *StreamGuard) Text() string {
+	return g.buf.String()
+}
+
+// streamHeldForLeadingBanner reports whether streamed text at byte 0 is still
+// compatible with leading whitespace, an incomplete UTF-8 rune, or a known
+// upstream "⚠ <error>" banner starter.
+func streamHeldForLeadingBanner(streamed string) bool {
+	trimmed := strings.TrimLeftFunc(streamed, unicode.IsSpace)
+	if trimmed == "" || !utf8.FullRuneInString(trimmed) {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "⚠") {
+		return len(trimmed) < len("⚠") && strings.HasPrefix("⚠", trimmed)
+	}
+	rest := strings.TrimPrefix(trimmed, "⚠")
+	if rest == "" {
+		return true
+	}
+	if !utf8.FullRuneInString(rest) {
+		return true
+	}
+	rest = strings.TrimLeftFunc(strings.TrimPrefix(rest, "\ufe0f"), unicode.IsSpace)
+	if rest == "" || !utf8.FullRuneInString(rest) {
+		return true
+	}
+	return streamCouldBeErrorBanner(strings.Join(strings.Fields(strings.ToLower(rest)), " "))
+}
+
+// streamCouldBeErrorBanner reports whether the normalized text after a leading ⚠
+// is still compatible with any known upstream error banner starter.
+func streamCouldBeErrorBanner(lower string) bool {
+	for _, prefix := range [...]string{
+		"no capacity available for model ",
+		"our servers are experiencing high traffic",
+		"unavailable (code 503)",
+		"model_capacity_exhausted",
+		agy.AgyLicensePrefix,
+		agy.AgyEligibilityPrefix,
+		agy.AgyTOSBannerPrefix,
+		agy.AgyWeeklyLimitPrefix,
+		"verification required",
+		"verify your account",
+		"agent execution terminated due to error",
+		"agent executor error:",
+		"unknown model key",
+		"exhausted your capacity",
+		"authentication expired",
+		"resource_exhausted",
+		"permission_denied",
+		"invalid model selection",
+		"insufficient_g1_credits_balance",
+		"prepaid_balance_exhausted",
+		"prepaid_balance_exceeded",
+		"insufficient_credits",
+		"credits_exhausted",
+	} {
+		if strings.HasPrefix(prefix, lower) || strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	const quotaAnchor = "individual quota reached"
+	if strings.HasPrefix(quotaAnchor, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, quotaAnchor); ok {
+		// Only the structured "reached. Please upgrade…" / "reached: … Resets in…"
+		// banner qualifies; prose like "reached is a dashboard metric" streams immediately.
+		after = strings.TrimLeft(after, " \t")
+		return after == "" || strings.ContainsAny(after[:1], ".-:,")
+	}
+	return false
 }
 
 func trailingWarningBanner(trimmed string) string {
@@ -83,11 +145,14 @@ func classifyACPBanner(banner string, strict bool) error {
 	}
 	if agy.IsTOSViolationMessage(banner) ||
 		agy.IsVerificationRequiredMessage(banner) ||
+		agy.IsAccountNotEligibleMessage(banner) ||
 		agy.IsLicenseUnavailableMessage(banner) ||
-		agy.IsServerCapacityMessage(banner) ||
+		agy.IsCapacityBanner(banner) ||
+		strings.Contains(lower, "model_capacity_exhausted") ||
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "individual quota reached") ||
 		strings.Contains(lower, "exhausted your capacity") ||
+		strings.HasPrefix(agy.WarningBody(banner), agy.AgyWeeklyLimitPrefix) ||
 		agy.IsAccountCreditExhaustion(banner) ||
 		strings.Contains(lower, "authentication expired") ||
 		strings.Contains(lower, " log back in") ||

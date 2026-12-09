@@ -81,7 +81,10 @@ func RunJSON(cfg config.Config, opts agytypes.Options, prompt string) (agytypes.
 	return RunJSONContext(context.Background(), cfg, opts, prompt)
 }
 
-func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.Options, prompt string) (agytypes.Result, string, error) {
+func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.Options, prompt string) (result agytypes.Result, stderrText string, err error) {
+	defer func() {
+		err = ApplyAccountError(cfg.AccountHome, err)
+	}()
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -112,9 +115,15 @@ func RunJSONContext(parentCtx context.Context, cfg config.Config, opts agytypes.
 		if errWait != nil {
 			return agytypes.Result{}, stderr.String(), EnrichVerificationError(cfg, "", stderr.String(), ClassifyError(errWait, stderr.String()))
 		}
+		if resErr := PrintResultError("", stderr.String()); resErr != nil {
+			return result, stderr.String(), EnrichVerificationError(cfg, "", stderr.String(), resErr)
+		}
 		return agytypes.Result{}, stderr.String(), pluginabi.NewError("invalid_upstream_response", "agy returned invalid JSON: "+errParse.Error(), http.StatusBadGateway)
 	}
 
+	if resErr := PrintResultError(result.Response, stderr.String(), result.Error); resErr != nil {
+		return result, stderr.String(), EnrichVerificationError(cfg, result.ConversationID, stderr.String(), resErr)
+	}
 	if !strings.EqualFold(result.Status, "SUCCESS") {
 		msg := strings.TrimSpace(result.Error)
 		if msg == "" {

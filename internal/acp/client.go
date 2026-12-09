@@ -221,6 +221,11 @@ func startACP(cfg config.Config, key string, temporary bool) (*acpClient, error)
 		c.shutdown(err)
 		return nil, err
 	}
+	if err := agy.AccountCoolingError(cfg); err != nil {
+		acpPool.Unlock()
+		c.shutdown(err)
+		return nil, err
+	}
 	// Track both temporary discovery processes and in-flight pool startups so shutdown stops them immediately.
 	acpPool.temps[c] = struct{}{}
 	acpPool.Unlock()
@@ -558,6 +563,14 @@ func (c *acpClient) wrapErr(err error) error {
 }
 
 func (c *acpClient) wrapErrForSession(err error, sessionID string) error {
+	classified := c.classifyErrForSession(err, sessionID)
+	if agy.NoteAccountCooldownFromError(c.home, classified) {
+		RetireAccount(c.home, "agy acp account cooling down")
+	}
+	return classified
+}
+
+func (c *acpClient) classifyErrForSession(err error, sessionID string) error {
 	if err == nil {
 		return nil
 	}
@@ -573,13 +586,36 @@ func (c *acpClient) wrapErrForSession(err error, sessionID string) error {
 	var rpcErr *acpRPCError
 	switch {
 	case errors.As(err, &rpcErr):
-		classified = agy.ClassifyError(errors.New(rpcErr.Message), "")
-	case errors.Is(err, context.DeadlineExceeded):
+		if structured := acpStructuredAccountError(rpcErr); structured != nil {
+			classified = agy.ClassifyFailure(errors.New(rpcErr.Message), *structured, true, "")
+		} else {
+			classified = agy.ClassifyError(errors.New(rpcErr.Message), "")
+		}
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return agy.ClassifyError(err, "")
 	default:
-		classified = agy.ClassifyError(err, stderr)
+		// A resident worker's stderr spans turns and must not classify this turn's failure.
+		classified = agy.ClassifyError(err, "")
 	}
 	return agy.EnrichVerificationError(config.Config{AccountHome: c.home}, sessionID, stderr, classified)
+}
+
+// acpStructuredAccountError extracts structured account errors from the current
+// RPC response's error.data. Message text, streamed output, and resident stderr
+// are never treated as structured evidence for permanent disables.
+func acpStructuredAccountError(err *acpRPCError) *agy.StructuredError {
+	if err == nil || len(err.Data) == 0 {
+		return nil
+	}
+	var structured agy.StructuredError
+	if json.Unmarshal(err.Data, &structured) == nil &&
+		(agy.IsTOSViolationReason(structured.Reason) ||
+			strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED") ||
+			agy.IsLicenseUnavailableMessage(structured.ShortError) ||
+			agy.IsAccountNotEligibleMessage(structured.ShortError)) {
+		return &structured
+	}
+	return nil
 }
 
 func isACPModelRejection(err *acpRPCError) bool {

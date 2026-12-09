@@ -48,7 +48,7 @@ func IsVerificationRequiredMessage(msg string) bool {
 		return true
 	}
 	if strings.Contains(norm, "not eligible for antigravity") &&
-		(strings.Contains(norm, "eligibility check") || strings.Contains(norm, "verify your account")) {
+		(strings.Contains(norm, "verify your account") || ExtractVerificationURL(msg) != "") {
 		return true
 	}
 	stripped := strings.TrimSpace(strings.TrimLeft(norm, "⚠️ "))
@@ -165,7 +165,7 @@ func EnrichVerificationError(cfg config.Config, sessionID, extra string, err err
 		return nil
 	}
 	var pe *pluginabi.Error
-	if !errors.As(err, &pe) || pe == nil || pe.Code != ErrorCodeVerificationRequired {
+	if !errors.As(err, &pe) || pe == nil || (pe.Code != ErrorCodeVerificationRequired && pe.Code != ErrorCodeAccountNotEligible) {
 		return err
 	}
 	if ExtractVerificationURL(pe.Message) != "" {
@@ -174,6 +174,11 @@ func EnrichVerificationError(cfg config.Config, sessionID, extra string, err err
 	verifyURL := FindVerificationURLInAgyLogs(cfg.AccountHome, sessionID, extra, verificationLogMaxAge)
 	if verifyURL == "" {
 		return err
+	}
+	if pe.Code == ErrorCodeAccountNotEligible {
+		cp := *pe
+		cp.Message = strings.TrimSpace(cp.Message) + "\n\nPlease verify your account in your browser to continue: " + verifyURL
+		return &cp
 	}
 	return NewVerificationRequiredError(pe.Message, verifyURL)
 }

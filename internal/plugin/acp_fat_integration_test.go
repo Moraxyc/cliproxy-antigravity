@@ -1141,14 +1141,14 @@ done
 		t.Fatalf("MethodExecutorExecuteStream failed: %v", err)
 	}
 	pe := pluginabi.AsError(<-streamDone)
-	if pe.Code != "tos_violation" || pe.HTTPStatus != 403 || !pe.Retryable || !pe.CredentialScoped {
-		t.Fatalf("expected 403 tos_violation stream close, got %#v", pe)
+	if pe.Code != "agy_permission_denied" || pe.HTTPStatus != 403 {
+		t.Fatalf("expected 403 agy_permission_denied stream close for plain-text ToS banner, got %#v", pe)
 	}
 	if emittedChunks != 0 {
-		t.Fatalf("expected 0 SSE chunks before tos_violation close, got %d", emittedChunks)
+		t.Fatalf("expected 0 SSE chunks before ToS warning close, got %d", emittedChunks)
 	}
 	if acp.HasAffinity() {
-		t.Fatal("tos_violation must not save conversation affinity")
+		t.Fatal("ToS warning banner must not save conversation affinity")
 	}
 
 	_, err := ExecuteNonStream(pluginabi.ExecutorRequest{
@@ -1157,11 +1157,11 @@ done
 		Payload:      payload,
 	})
 	peNonStream := pluginabi.AsError(err)
-	if peNonStream.Code != "tos_violation" || peNonStream.HTTPStatus != 403 || !peNonStream.Retryable || !peNonStream.CredentialScoped {
-		t.Fatalf("expected 403 tos_violation non-stream error, got %#v", peNonStream)
+	if peNonStream.Code != "agy_permission_denied" || peNonStream.HTTPStatus != 403 {
+		t.Fatalf("expected 403 agy_permission_denied non-stream error for plain-text ToS banner, got %#v", peNonStream)
 	}
 	if acp.HasAffinity() {
-		t.Fatal("tos_violation non-stream must not save conversation affinity")
+		t.Fatal("ToS warning banner non-stream must not save conversation affinity")
 	}
 }
 

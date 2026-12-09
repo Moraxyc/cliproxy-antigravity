@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -407,5 +408,44 @@ func TestParseStripClientMetadata(t *testing.T) {
 	}
 	if _, err := Parse([]byte("strip_client_metadata: not-a-bool\n")); err == nil {
 		t.Fatal("expected error for invalid strip_client_metadata")
+	}
+}
+
+func TestParseAutoDisableAndModelAPIMaxRetries(t *testing.T) {
+	def := Default()
+	if def.AutoDisableTOS || def.AutoDisableInvalidLicense || def.ModelAPIMaxRetriesSet || def.ModelAPIMaxRetries != 0 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+	cfg, err := Parse([]byte("auto_disable_tos: true\nauto_disable_invalid_license: true\nmodel_api_max_retries: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoDisableTOS || !cfg.AutoDisableInvalidLicense || !cfg.ModelAPIMaxRetriesSet || cfg.ModelAPIMaxRetries != 0 {
+		t.Fatalf("parsed unexpected values: %+v", cfg)
+	}
+	if !ACPSettingsChanged(def, cfg) {
+		t.Fatal("setting model_api_max_retries must trigger ACP resident restart")
+	}
+	cmd := exec.Command("true")
+	ApplyAccountEnv(cmd, cfg)
+	foundRetryEnv := false
+	for _, kv := range cmd.Env {
+		if kv == "AGY_CLI_MODEL_API_MAX_RETRIES=0" {
+			foundRetryEnv = true
+			break
+		}
+	}
+	if !foundRetryEnv {
+		t.Fatalf("expected AGY_CLI_MODEL_API_MAX_RETRIES=0 in env, got %v", cmd.Env)
+	}
+	for _, bad := range []string{
+		"auto_disable_tos: maybe\n",
+		"auto_disable_invalid_license: nope\n",
+		"model_api_max_retries: -1\n",
+		"model_api_max_retries: fast\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected parse error for %q", bad)
+		}
 	}
 }

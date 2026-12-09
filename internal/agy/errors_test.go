@@ -16,9 +16,13 @@ import (
 )
 
 func TestClassifyErrorTOSViolationPrecedesQuotaAndAuthKeywords(t *testing.T) {
+	t.Cleanup(func() { config.Set(config.Default()) })
+
+	// Plain-text ToS message containing quota/auth words classifies as 403 agy_permission_denied (not 429 or 401),
+	// and never triggers tos_violation permanent disable without a structured upstream reason.
 	msg := "This service has been disabled in this account for violation of Terms of Service. Sign in to review your quota and credential appeal status."
 	pe := pluginabi.AsError(ClassifyError(errors.New(msg), ""))
-	if pe.Code != "tos_violation" || pe.HTTPStatus != http.StatusForbidden || !pe.CredentialScoped || !pe.Retryable {
+	if pe.Code != "agy_permission_denied" || pe.HTTPStatus != http.StatusForbidden {
 		t.Fatalf("unexpected ToS classification: %#v", pe)
 	}
 
@@ -27,8 +31,13 @@ func TestClassifyErrorTOSViolationPrecedesQuotaAndAuthKeywords(t *testing.T) {
 		t.Fatalf("unexpected plain permission_denied classification: %#v", plain)
 	}
 
+	cfg := config.Default()
+	cfg.AutoDisableTOS = true
+	config.Set(cfg)
+
 	for _, reason := range []string{
 		"TOS_VIOLATION",
+		"SERVICE_SUSPENDED",
 		"TOS_VIOLATION_CONTACT_SUPPORT",
 		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
 		" tos_violation_contact_support ",
@@ -37,8 +46,13 @@ func TestClassifyErrorTOSViolationPrecedesQuotaAndAuthKeywords(t *testing.T) {
 			t.Fatalf("IsTOSViolationReason(%q) = false, want true", reason)
 		}
 		stderr := "AGY_ERROR: " + `{"short_error":"Access denied. Contact support.","status":"PERMISSION_DENIED","error_code":403,"reason":"` + reason + `"}`
-		got := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), stderr))
-		if got.Code != "tos_violation" || got.HTTPStatus != http.StatusForbidden || !got.CredentialScoped || !got.Retryable {
+		raw := ClassifyError(errors.New("exit status 1"), stderr)
+		var marker *StructuredTOSError
+		if !errors.As(raw, &marker) {
+			t.Fatalf("structured reason %q missing *StructuredTOSError wrapper", reason)
+		}
+		got := pluginabi.AsError(raw)
+		if got.Code != ErrorCodeTOSViolation || got.HTTPStatus != http.StatusForbidden || !got.CredentialScoped || !got.Retryable {
 			t.Fatalf("structured reason %q classified as %#v, want 403 tos_violation", reason, got)
 		}
 	}

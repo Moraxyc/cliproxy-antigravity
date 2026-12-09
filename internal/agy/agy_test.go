@@ -550,15 +550,40 @@ func TestClassifyAgyErrorModelNotFoundUsesHostCode(t *testing.T) {
 }
 
 func TestClassifyAgyErrorPermissionDeniedAndTOSViolation(t *testing.T) {
+	t.Cleanup(func() { config.Set(config.Default()) })
+
+	// Plain-text ToS banners stay agy_permission_denied (403) even when auto_disable_tos is true.
 	tosMsg := "This service has been disabled in this account for violation\n of Terms of Service. Please submit an appeal to continue using\n this product."
 	tosErr := pluginabi.AsError(ClassifyError(errors.New(tosMsg), ""))
-	if tosErr.Code != "tos_violation" || tosErr.HTTPStatus != http.StatusForbidden || !tosErr.Retryable || !tosErr.CredentialScoped {
-		t.Fatalf("unexpected TOS classification: %#v", tosErr)
+	if tosErr.Code != "agy_permission_denied" || tosErr.HTTPStatus != http.StatusForbidden || tosErr.Retryable {
+		t.Fatalf("plain-text TOS classification (default) = %#v, want non-retryable 403 agy_permission_denied", tosErr)
 	}
 
-	structuredTOS := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), "AGY_ERROR: {\"short_error\":\"access denied\",\"status\":\"PERMISSION_DENIED\",\"error_code\":403,\"reason\":\"TOS_VIOLATION\"}\n"))
-	if structuredTOS.Code != "tos_violation" || structuredTOS.HTTPStatus != http.StatusForbidden || !structuredTOS.CredentialScoped {
-		t.Fatalf("unexpected structured TOS classification: %#v", structuredTOS)
+	structuredStderr := "AGY_ERROR: {\"short_error\":\"access denied\",\"status\":\"PERMISSION_DENIED\",\"error_code\":403,\"reason\":\"TOS_VIOLATION\"}\n"
+	// With auto_disable_tos disabled (default), structured TOS_VIOLATION stays agy_permission_denied.
+	structuredOff := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), structuredStderr))
+	if structuredOff.Code != "agy_permission_denied" || structuredOff.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("structured TOS (auto_disable_tos=false) = %#v, want 403 agy_permission_denied", structuredOff)
+	}
+
+	// With auto_disable_tos enabled, structured TOS_VIOLATION returns *StructuredTOSError wrapping tos_violation/403.
+	cfg := config.Default()
+	cfg.AutoDisableTOS = true
+	config.Set(cfg)
+	rawOn := ClassifyError(errors.New("exit status 1"), structuredStderr)
+	var structuredMarker *StructuredTOSError
+	if !errors.As(rawOn, &structuredMarker) {
+		t.Fatalf("structured TOS (auto_disable_tos=true) missing *StructuredTOSError wrapper: %#v", rawOn)
+	}
+	structuredOn := pluginabi.AsError(rawOn)
+	if structuredOn.Code != ErrorCodeTOSViolation || structuredOn.HTTPStatus != http.StatusForbidden || !structuredOn.CredentialScoped {
+		t.Fatalf("structured TOS (auto_disable_tos=true) = %#v, want 403 tos_violation credential_scoped", structuredOn)
+	}
+
+	// Plain-text TOS never becomes tos_violation even when auto_disable_tos is enabled.
+	plainOn := pluginabi.AsError(ClassifyError(errors.New(tosMsg), ""))
+	if plainOn.Code != "agy_permission_denied" || plainOn.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("plain-text TOS (auto_disable_tos=true) = %#v, want agy_permission_denied", plainOn)
 	}
 
 	permErr := pluginabi.AsError(ClassifyError(errors.New("PERMISSION_DENIED: missing scope"), ""))

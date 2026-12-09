@@ -135,6 +135,9 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	if err != nil {
 		return pluginabi.ExecutorResponse{}, err
 	}
+	if err := agy.AccountCoolingError(cfg); err != nil {
+		return pluginabi.ExecutorResponse{}, err
+	}
 	opts, isACP := ResolveExecutionOptionsForRequestContext(watchCtx, req, cfg)
 	if isACP {
 		if err := acp.BeginWork(); err != nil {
@@ -286,7 +289,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		cleanup()
-		openai.StreamClose(streamID, handleExecutionError(cfg, opts.NativeModel, agy.ClassifyError(err, stderr.String())))
+		openai.StreamClose(streamID, handleExecutionError(cfg, opts.NativeModel, agy.ClassifyErrorForAccount(cfg, err, stderr.String())))
 		return
 	}
 	proc.Active.Add(cmd)
@@ -313,11 +316,20 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	var terminal *agytypes.Result
 	var streamError string
+	var entitlementErr error
+	rememberEntitlement := func(messages ...string) {
+		for _, message := range messages {
+			if entitlementErr == nil {
+				entitlementErr = agy.EntitlementError(message)
+			}
+		}
+	}
 	effectiveTools := openai.EffectiveTools(req.Payload)
 	if !opts.HasTools {
 		effectiveTools = nil
 	}
-	// With client tools, hold leading text back while it may start a tool-call block.
+	// Hold leading ⚠ error banners and potential <function_calls> prefixes before emitting.
+	guard := &acp.StreamGuard{}
 	filter := openai.NewToolStreamFilter(len(effectiveTools) > 0)
 
 	for scanner.Scan() {
@@ -339,29 +351,34 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 			})
 		case "step_update":
 			if event.StepUpdate.StepType == "agent_response" && event.StepUpdate.TextDelta != "" {
-				if pending := filter.Feed(event.StepUpdate.TextDelta); pending != "" {
-					if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
-						proc.KillProcessTree(cmd)
-						_ = cmd.Wait()
-						cleanup()
-						out.CloseError(err)
-						return
+				if ready := guard.Feed(event.StepUpdate.TextDelta); ready != "" {
+					if pending := filter.Feed(ready); pending != "" {
+						if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
+							proc.KillProcessTree(cmd)
+							_ = cmd.Wait()
+							cleanup()
+							out.CloseError(err)
+							return
+						}
 					}
 				}
 			}
 		case "result":
 			if event.Result != nil {
 				copyResult := *event.Result
+				rememberEntitlement(copyResult.Error, copyResult.Response)
 				terminal = &copyResult
 				updateConversationID(copyResult.ConversationID)
 			}
 		case "error":
+			rememberEntitlement(event.Message)
 			streamError = strings.TrimSpace(event.Message)
 			if streamError == "" {
 				streamError = "Antigravity stream failed"
 			}
 		default:
 			if event.Status != "" {
+				rememberEntitlement(event.Error, event.Response)
 				terminal = &agytypes.Result{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
 				updateConversationID(event.ConversationID)
 			}
@@ -377,7 +394,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 	if ctxErr := pluginabi.ContextErr(ctx); errors.Is(ctxErr, context.Canceled) || errors.Is(ctxErr, context.DeadlineExceeded) {
-		out.CloseError(agy.ClassifyError(ctxErr, stderr.String()))
+		out.CloseError(agy.ClassifyErrorForAccount(cfg, ctxErr, stderr.String()))
 		return
 	}
 	if scanErr != nil {
@@ -385,8 +402,26 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 	enrichAndHandle := func(classified error) error {
+		classified = agy.ApplyAccountError(cfg.AccountHome, classified)
 		enriched := agy.EnrichVerificationError(cfg, session.NativeID, stderr.String(), classified)
 		return handleExecutionError(cfg, opts.NativeModel, enriched)
+	}
+	streamedCheck := filter.Text()
+	if streamedCheck == "" {
+		streamedCheck = guard.Text()
+	}
+	rememberEntitlement(streamedCheck)
+	if entitlementErr != nil {
+		out.CloseError(enrichAndHandle(entitlementErr))
+		return
+	}
+	bannerCheck := streamedCheck
+	if terminal != nil && strings.TrimSpace(terminal.Response) != "" {
+		bannerCheck = terminal.Response
+	}
+	if resErr := agy.PrintResultError(bannerCheck, stderr.String()); resErr != nil {
+		out.CloseError(enrichAndHandle(resErr))
+		return
 	}
 	if streamError != "" {
 		out.CloseError(enrichAndHandle(agy.ClassifyError(errors.New(streamError), stderr.String())))
@@ -410,6 +445,14 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 	if waitErr != nil {
 		out.CloseError(enrichAndHandle(agy.ClassifyError(waitErr, stderr.String())))
 		return
+	}
+	if rem := guard.Flush(); rem != "" {
+		if pending := filter.Feed(rem); pending != "" {
+			if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
+				out.CloseError(err)
+				return
+			}
+		}
 	}
 
 	fullResponse, toolCalls, isToolCall, pendingContent, toolErr := filter.ReconcileTerminal(terminal.Response, effectiveTools)

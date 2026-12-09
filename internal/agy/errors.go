@@ -14,7 +14,23 @@ import (
 	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
+
+const (
+	ErrorCodeTOSViolation       = "tos_violation"
+	ErrorCodeLicenseUnavailable = "agy_license_unavailable"
+	ErrorCodeAccountNotEligible = "agy_account_not_eligible"
+
+	AgyLicensePrefix     = "you do not have a valid license of this product"
+	AgyEligibilityPrefix = "eligibility check failed"
+	AgyTOSBannerPrefix   = "this service has been disabled in this account"
+	AgyWeeklyLimitPrefix = "antigravity weekly limit for "
+
+	defaultCapacityCooldownSeconds    = 120
+	licenseUnavailableCooldownSeconds = 30
+	accountNotEligibleCooldownSeconds = 30
 )
 
 // StructuredError is the machine-readable "AGY_ERROR: {...}" line agy writes to stderr.
@@ -246,11 +262,24 @@ func isAccountCreditExhaustion(msg string) bool {
 	return IsAccountCreditExhaustion(msg)
 }
 
+// WarningBody strips a leading warning symbol (⚠ / ⚠️), normalizes whitespace,
+// and lowercases msg so banner prefix checks work across single- and multi-line text.
+func WarningBody(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if strings.HasPrefix(msg, "⚠") {
+		msg = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(msg, "⚠"), "\ufe0f"))
+	}
+	return strings.Join(strings.Fields(strings.ToLower(msg)), " ")
+}
+
 // IsTOSViolationReason reports whether a structured Google RPC / agy ErrorInfo
 // reason indicates an account-level Terms-of-Service suspension.
 func IsTOSViolationReason(reason string) bool {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
-	case "TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+	case "TOS_VIOLATION",
+		"SERVICE_SUSPENDED",
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
 		return true
 	default:
 		return false
@@ -260,25 +289,62 @@ func IsTOSViolationReason(reason string) bool {
 // IsTOSViolationMessage reports whether an agy error describes an account-level
 // Terms-of-Service suspension returned by Antigravity.
 func IsTOSViolationMessage(msg string) bool {
-	norm := strings.Join(strings.Fields(strings.ToLower(msg)), " ")
+	if IsTOSViolationReason(msg) {
+		return true
+	}
+	norm := WarningBody(msg)
 	if strings.Contains(norm, "tos_violation") {
 		return true
 	}
-	if strings.Contains(norm, "this service has been disabled in this account") {
+	if strings.HasPrefix(norm, AgyTOSBannerPrefix) && strings.Contains(norm, "terms of service") {
 		return true
 	}
-	return strings.Contains(norm, "violation of terms of service") &&
-		(strings.Contains(norm, "disabled") || strings.Contains(norm, "submit an appeal"))
+	return strings.Contains(norm, "terms of service") &&
+		(strings.Contains(norm, "this service has been disabled in this account") ||
+			(strings.Contains(norm, "violation of terms of service") && (strings.Contains(norm, "disabled") || strings.Contains(norm, "submit an appeal"))))
 }
 
 // IsLicenseUnavailableMessage reports whether an agy error or warning banner
-// indicates an invalid/missing product license entitlement check. Because agy
-// can emit this intermittently on healthy credentials, it is classified as a
-// retryable 503 with a short cooldown rather than disabling the account.
+// indicates an invalid/missing product license entitlement check. Anchored to
+// the upstream wording so ordinary prose discussing licenses is never rejected.
 func IsLicenseUnavailableMessage(msg string) bool {
-	norm := strings.Join(strings.Fields(strings.ToLower(msg)), " ")
-	return strings.Contains(norm, "valid license of this product") ||
-		(strings.Contains(norm, "valid license") && strings.Contains(norm, "request a license"))
+	return strings.HasPrefix(WarningBody(msg), AgyLicensePrefix)
+}
+
+// IsAccountNotEligibleMessage recognizes the explicit Antigravity eligibility
+// banner. Browser verification can restore access, so eligibility is retryable
+// and never feeds the permanent ToS disable policy.
+func IsAccountNotEligibleMessage(msg string) bool {
+	norm := WarningBody(msg)
+	return strings.HasPrefix(norm, AgyEligibilityPrefix+":") && strings.Contains(norm, "not eligible for antigravity")
+}
+
+// AccountNotEligibleError returns a retryable HTTP 403 error for eligibility
+// rejections so the host rotates away without permanently disabling the credential.
+func AccountNotEligibleError(msg string) *pluginabi.Error {
+	const fallback = "Antigravity account is not eligible; verify the account in the browser"
+	return &pluginabi.Error{
+		Code:              ErrorCodeAccountNotEligible,
+		Message:           agytypes.NonEmpty(strings.TrimSpace(msg), fallback),
+		HTTPStatus:        http.StatusForbidden,
+		Retryable:         true,
+		RetryAfterSeconds: accountNotEligibleCooldownSeconds,
+		CredentialScoped:  true,
+	}
+}
+
+// EntitlementError classifies a license or eligibility rejection message.
+func EntitlementError(msg string) error {
+	if IsLicenseUnavailableMessage(msg) {
+		return classifyLicenseUnavailable(msg, config.Current().AutoDisableInvalidLicense)
+	}
+	if IsAccountNotEligibleMessage(msg) {
+		if IsVerificationRequiredMessage(msg) {
+			return classify403(msg, false, true)
+		}
+		return AccountNotEligibleError(msg)
+	}
+	return nil
 }
 
 // IsPermissionDeniedMessage reports whether an agy error indicates HTTP 403 /
@@ -291,6 +357,22 @@ func IsPermissionDeniedMessage(msg string) bool {
 	return strings.Contains(lower, "permission_denied") || strings.Contains(lower, "permission denied")
 }
 
+// IsCapacityBanner matches the upstream no-capacity 503 banner by its leading
+// wording so an assistant reply that merely discusses server capacity is not
+// discarded as a 503.
+func IsCapacityBanner(body string) bool {
+	lower := WarningBody(body)
+	if strings.HasPrefix(lower, "no capacity available for model ") {
+		return true
+	}
+	if strings.HasPrefix(lower, "our servers are experiencing high traffic") &&
+		strings.Contains(lower, "try again") {
+		return true
+	}
+	return strings.HasPrefix(lower, "unavailable (code 503)") &&
+		strings.Contains(lower, "no capacity available")
+}
+
 // IsServerCapacityMessage reports whether an agy error describes transient
 // server-side capacity exhaustion or HTTP 503 unavailability rather than
 // personal account quota exhaustion.
@@ -301,8 +383,25 @@ func IsServerCapacityMessage(msg string) bool {
 	}
 	return strings.Contains(lower, "model_capacity_exhausted") ||
 		strings.Contains(lower, "no capacity available") ||
+		strings.Contains(lower, "unavailable (code 503)") ||
 		strings.Contains(lower, "503 service unavailable") ||
-		strings.Contains(lower, "service unavailable")
+		strings.Contains(lower, "service unavailable") ||
+		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
+}
+
+// IsErrorBanner reports whether msg is a leading ⚠ upstream error banner
+// emitted by agy as assistant content instead of a hard RPC/process failure.
+func IsErrorBanner(msg string) bool {
+	t := strings.TrimSpace(msg)
+	if !strings.HasPrefix(t, "⚠") {
+		return false
+	}
+	body := WarningBody(t)
+	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
+		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
+		(strings.HasPrefix(body, AgyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
+	return IsCapacityBanner(body) || quotaBanner || IsAccountNotEligibleMessage(body) ||
+		IsVerificationRequiredMessage(body) || IsTOSViolationMessage(body) || IsLicenseUnavailableMessage(body)
 }
 
 func isTransientTransportError(err error, lower string) bool {
@@ -346,9 +445,17 @@ const agyErrorPrefix = "AGY_ERROR:"
 
 // splitAgyStderr separates the last structured AGY_ERROR line from the human-readable stderr text.
 func splitAgyStderr(stderr string) (StructuredError, bool, string) {
-	var structured StructuredError
-	found := false
-	var text []string
+	structured, found, text, _ := readAgyStderr(stderr)
+	return structured, found, text
+}
+
+func readAgyStderr(stderr string) (structured StructuredError, found bool, text, entitlement string) {
+	var lines []string
+	remember := func(message string) {
+		if entitlement == "" && (IsLicenseUnavailableMessage(message) || IsAccountNotEligibleMessage(message)) {
+			entitlement = message
+		}
+	}
 	for _, line := range strings.Split(stderr, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if rest, ok := strings.CutPrefix(trimmed, agyErrorPrefix); ok {
@@ -356,20 +463,52 @@ func splitAgyStderr(stderr string) (StructuredError, bool, string) {
 			if json.Unmarshal([]byte(strings.TrimSpace(rest)), &parsed) == nil {
 				structured = parsed
 				found = true
+				remember(parsed.ShortError)
 			}
 			continue
 		}
 		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "error:"))
 		if trimmed != "" {
-			text = append(text, trimmed)
+			lines = append(lines, trimmed)
+			if strings.HasPrefix(trimmed, "⚠") {
+				remember(trimmed)
+			}
 		}
 	}
-	return structured, found, strings.Join(text, "\n")
+	return structured, found, strings.Join(lines, "\n"), entitlement
+}
+
+// PrintResultError inspects turn-local print stderr and response text even when
+// agy exited 0 or returned a SUCCESS result carrying an inline ⚠ error banner.
+func PrintResultError(response, stderr string, errorFields ...string) error {
+	structured, found, text, entitlement := readAgyStderr(stderr)
+	if entitlement != "" && found && IsTOSViolationReason(structured.Reason) {
+		return EntitlementError(entitlement)
+	}
+	// A generic stream error must not hide an entitlement or eligibility rejection.
+	for _, message := range errorFields {
+		if err := EntitlementError(message); err != nil {
+			return err
+		}
+	}
+	if found && (IsTOSViolationReason(structured.Reason) || IsLicenseUnavailableMessage(structured.ShortError) || IsAccountNotEligibleMessage(structured.ShortError)) {
+		return ClassifyFailure(errors.New(strings.TrimSpace(response)), structured, true, text)
+	}
+	if trimmed := strings.TrimSpace(response); strings.HasPrefix(trimmed, "⚠") && IsErrorBanner(trimmed) {
+		return ClassifyError(errors.New(trimmed), "")
+	}
+	return nil
 }
 
 func ClassifyError(err error, stderr string) error {
-	structured, hasStructured, stderrText := splitAgyStderr(stderr)
+	structured, hasStructured, stderrText, entitlement := readAgyStderr(stderr)
+	if entitlement != "" && hasStructured && IsTOSViolationReason(structured.Reason) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		return EntitlementError(entitlement)
+	}
+	return ClassifyFailure(err, structured, hasStructured, stderrText)
+}
 
+func ClassifyFailure(err error, structured StructuredError, hasStructured bool, stderrText string) error {
 	// "exit status N" says nothing useful when agy explained itself on stderr.
 	var exitErr *exec.ExitError
 	errText := errorString(err)
@@ -399,37 +538,62 @@ func ClassifyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
-		case IsLicenseUnavailableMessage(msg) || IsLicenseUnavailableMessage(structured.ShortError):
-			detail := msg
+		case IsLicenseUnavailableMessage(structured.ShortError) || IsLicenseUnavailableMessage(msg):
+			detail := agytypes.NonEmpty(structured.ShortError, msg)
 			if !IsLicenseUnavailableMessage(detail) {
-				detail = structured.ShortError
+				detail = msg
 			}
-			return classifyLicenseUnavailable(detail)
+			return classifyLicenseUnavailable(detail, config.Current().AutoDisableInvalidLicense)
+		case strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"):
+			return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
+		case IsAccountNotEligibleMessage(structured.ShortError) || IsAccountNotEligibleMessage(msg):
+			detail := agytypes.NonEmpty(structured.ShortError, msg)
+			if IsVerificationRequiredMessage(detail) || IsVerificationRequiredMessage(msg) {
+				return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
+			}
+			return AccountNotEligibleError(detail)
+		case IsTOSViolationReason(structured.Reason):
+			enabled := config.Current().AutoDisableTOS
+			classified := classifyTOSViolation(agytypes.NonEmpty(structured.ShortError, msg), enabled)
+			if enabled {
+				return &StructuredTOSError{Err: classified}
+			}
+			return classified
+		case IsTOSViolationMessage(structured.ShortError):
+			return classifyTOSViolation(structured.ShortError, false)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason):
-			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable, retryAfter, IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError))
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if r := ExtractRetryAfterSeconds(detail, time.Now()); r > retryAfter {
+				retryAfter = r
+			}
+			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable || retryAfter > 0, retryAfter, IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError))
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
-			return classify403(msg, IsTOSViolationReason(structured.Reason), strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"))
+			return classify403(msg, false, false)
 		case structured.Status == "DEADLINE_EXCEEDED" || structured.Reason == "print_timeout":
 			return &pluginabi.Error{Code: "agy_timeout", Message: agytypes.NonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
 		case structured.ErrorCode == http.StatusServiceUnavailable || strings.EqualFold(strings.TrimSpace(structured.Status), "UNAVAILABLE"):
-			return classify503(msg, retryAfter)
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if structured.Retryable || IsServerCapacityMessage(detail) {
+				return classify503(msg, retryAfter, true)
+			}
+			return classify503(msg, 0, false)
 		case structured.ErrorCode >= 500 && structured.ErrorCode <= 599:
 			return &pluginabi.Error{Code: "agy_upstream_error", Message: agytypes.NonEmpty(msg, "Antigravity upstream error"), HTTPStatus: http.StatusBadGateway, Retryable: structured.Retryable}
 		}
 	}
 
 	switch {
-	case IsTOSViolationMessage(msg):
-		return classify403(msg, false, false)
-	case IsVerificationRequiredMessage(msg):
+	case !hasStructured && IsLicenseUnavailableMessage(msg):
+		return classifyLicenseUnavailable(msg, config.Current().AutoDisableInvalidLicense)
+	case !hasStructured && IsVerificationRequiredMessage(msg):
 		return classify403(msg, false, true)
-	case IsLicenseUnavailableMessage(msg):
-		return classifyLicenseUnavailable(msg)
-	case IsServerCapacityMessage(msg):
-		return classify503(msg, retryAfter)
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), IsQuotaExhaustionMessage(msg), (strings.Contains(lower, "exhausted") && retryAfter > 0):
+	case !hasStructured && IsAccountNotEligibleMessage(msg):
+		return AccountNotEligibleError(msg)
+	case !hasStructured && IsTOSViolationMessage(msg):
+		return classifyTOSViolation(msg, false)
+	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"), (IsQuotaExhaustionMessage(msg) && !IsServerCapacityMessage(msg)), (strings.Contains(lower, "exhausted") && retryAfter > 0 && !IsServerCapacityMessage(msg)):
 		return classify429(msg, lower, false, true, retryAfter, false)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agytypes.NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
@@ -437,6 +601,10 @@ func ClassifyError(err error, stderr string) error {
 		return pluginabi.NewError(pluginabi.ErrorCodeModelNotFound, agytypes.NonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "log back in"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "authentication"), strings.Contains(lower, "credential"):
 		return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case IsServerCapacityMessage(msg):
+		// Check capacity after the more specific quota, request, and credential
+		// classes so an unrelated error quoting capacity wording is not misclassified.
+		return classify503(msg, retryAfter, true)
 	case IsPermissionDeniedMessage(msg):
 		return classify403(msg, false, false)
 	case !hasStructured && isTransientTransportError(err, lower):
@@ -446,15 +614,27 @@ func ClassifyError(err error, stderr string) error {
 	}
 }
 
-func classify403(msg string, structuredTOS, structuredValidation bool) *pluginabi.Error {
-	if structuredTOS || IsTOSViolationMessage(msg) {
+func classifyTOSViolation(msg string, autoDisable bool) *pluginabi.Error {
+	msg = agytypes.NonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation")
+	if autoDisable {
 		return &pluginabi.Error{
-			Code:             "tos_violation",
-			Message:          agytypes.NonEmpty(msg, "Antigravity service has been disabled for violation of Terms of Service"),
+			Code:             ErrorCodeTOSViolation,
+			Message:          msg,
 			HTTPStatus:       http.StatusForbidden,
 			Retryable:        true,
 			CredentialScoped: true,
 		}
+	}
+	return &pluginabi.Error{
+		Code:       "agy_permission_denied",
+		Message:    msg,
+		HTTPStatus: http.StatusForbidden,
+	}
+}
+
+func classify403(msg string, structuredTOS, structuredValidation bool) *pluginabi.Error {
+	if structuredTOS || IsTOSViolationMessage(msg) {
+		return classifyTOSViolation(msg, structuredTOS && config.Current().AutoDisableTOS)
 	}
 	if structuredValidation || IsVerificationRequiredMessage(msg) {
 		return NewVerificationRequiredError(msg, ExtractVerificationURL(msg))
@@ -466,24 +646,34 @@ func classify403(msg string, structuredTOS, structuredValidation bool) *pluginab
 	}
 }
 
-const licenseUnavailableCooldownSeconds = 30
-
-func classifyLicenseUnavailable(msg string) *pluginabi.Error {
+func classifyLicenseUnavailable(msg string, terminal bool) *pluginabi.Error {
+	msg = agytypes.NonEmpty(msg, "Antigravity account does not have a valid license")
+	if terminal {
+		// Never emit tos_violation: the host persists a permanent disable for that code.
+		return &pluginabi.Error{
+			Code:       ErrorCodeLicenseUnavailable,
+			Message:    msg,
+			HTTPStatus: http.StatusForbidden,
+		}
+	}
 	return &pluginabi.Error{
-		Code:              "agy_license_unavailable",
-		Message:           agytypes.NonEmpty(msg, "Antigravity account does not have a valid license"),
+		Code:              ErrorCodeLicenseUnavailable,
+		Message:           msg,
 		HTTPStatus:        http.StatusServiceUnavailable,
 		Retryable:         true,
 		RetryAfterSeconds: licenseUnavailableCooldownSeconds,
 	}
 }
 
-func classify503(msg string, retryAfter int) *pluginabi.Error {
+func classify503(msg string, retryAfter int, retryable bool) *pluginabi.Error {
+	if retryable && retryAfter <= 0 {
+		retryAfter = defaultCapacityCooldownSeconds
+	}
 	return &pluginabi.Error{
 		Code:              "agy_service_unavailable",
 		Message:           agytypes.NonEmpty(msg, "Antigravity service is temporarily unavailable"),
 		HTTPStatus:        http.StatusServiceUnavailable,
-		Retryable:         true,
+		Retryable:         retryable,
 		RetryAfterSeconds: retryAfter,
 	}
 }

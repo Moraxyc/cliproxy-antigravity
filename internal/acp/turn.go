@@ -103,7 +103,7 @@ func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts a
 	if _, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model}); err != nil {
 		c.closeSession(sessionID)
 		var rpcErr *acpRPCError
-		if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) {
+		if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) && acpStructuredAccountError(rpcErr) == nil {
 			return pluginabi.NewError(pluginabi.ErrorCodeModelNotFound, "Antigravity model not available: "+model+" ("+rpcErr.Message+")", http.StatusNotFound), false
 		}
 		return c.wrapErr(err), !c.alive()
@@ -182,7 +182,18 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 					cancelTurn()
 					return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 				}
-				return agytypes.Result{}, c.wrapErrForSession(out.err, sessionID), !c.alive()
+				classified := c.classifyErrForSession(out.err, sessionID)
+				var violation *agy.StructuredTOSError
+				if errors.As(classified, &violation) {
+					// Contradictory entitlement or eligibility output is not ToS evidence.
+					if message := text.String(); agy.IsLicenseUnavailableMessage(message) || agy.IsAccountNotEligibleMessage(message) {
+						classified = agy.ClassifyError(errors.New(strings.TrimSpace(message)), "")
+					}
+				}
+				if agy.NoteAccountCooldownFromError(c.home, classified) {
+					RetireAccount(c.home, "agy acp account cooling down")
+				}
+				return agytypes.Result{}, classified, !c.alive()
 			}
 			var res struct {
 				StopReason string          `json:"stopReason"`

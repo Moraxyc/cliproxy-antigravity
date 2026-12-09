@@ -52,15 +52,17 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
 	// chunk reached the client.
 	continued := plan.reuse != nil || plan.resumeID != ""
-	if err != nil && canRetryTurn() && ctx.Err() == nil &&
+	var violation *agy.StructuredTOSError
+	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
 		plan.executed = "replay"
 		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, "")
 	}
-	if err == nil {
-		result.PromptBytes, result.StagedBytes, result.SessionPath = plan.activeStats()
+	if err != nil {
+		return agytypes.Result{}, nil, agy.HandleTOSFailover(cfg.AccountHome, err)
 	}
-	return result, conv, err
+	result.PromptBytes, result.StagedBytes, result.SessionPath = plan.activeStats()
+	return result, conv, nil
 }
 
 func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv, resumeID string) (agytypes.Result, *Conv, error, bool) {
@@ -144,6 +146,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 		return agytypes.Result{}, err
 	}
 	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, result.Response); acpErr != nil {
+		acpErr = agy.ApplyAccountError(cfg.AccountHome, acpErr)
 		ClearAffinityOnFatalError(cfg, acpErr)
 		if conv != nil {
 			pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
