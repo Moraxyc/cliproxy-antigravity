@@ -412,7 +412,11 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		return
 	}
 
-	fullResponse, toolCalls, isToolCall, pendingContent := filter.ReconcileTerminal(terminal.Response, effectiveTools)
+	fullResponse, toolCalls, isToolCall, pendingContent, toolErr := filter.ReconcileTerminal(terminal.Response, effectiveTools)
+	if toolErr != nil {
+		out.CloseError(toolErr)
+		return
+	}
 	if strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying

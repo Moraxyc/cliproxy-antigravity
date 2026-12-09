@@ -135,7 +135,12 @@ func runACPStream(
 			}
 		}
 	}
-	fullResponse, toolCalls, isToolCall, pendingContent := filter.ReconcileTerminal(result.Response, effectiveTools)
+	fullResponse, toolCalls, isToolCall, pendingContent, toolErr := filter.ReconcileTerminal(result.Response, effectiveTools)
+	if toolErr != nil {
+		closeConvSession(conv)
+		out.CloseError(toolErr)
+		return
+	}
 	var retainedContent string
 	if isToolCall {
 		retainedContent = filter.EmittedText()

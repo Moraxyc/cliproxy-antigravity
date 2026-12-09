@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
 // DeclaredTools lists the tool specs the client advertised.
@@ -52,6 +56,7 @@ func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
 	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
 	b.WriteString("Write strings without quoting or escaping. Use JSON for lists and objects, and for scalars only if the schema rules out strings. One line break next to each parameter tag is removed.\n")
+	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
 	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
@@ -196,6 +201,33 @@ func ParseToolCalls(response string, tools []json.RawMessage) ([]ToolCall, bool)
 		}
 	}
 	return nil, false
+}
+
+// DecodeToolReply separates rejected leading tool attempts from ordinary text
+// without relaxing the parser or exposing raw arguments in the error.
+func DecodeToolReply(response string, tools []json.RawMessage) ([]ToolCall, bool, error) {
+	calls, ok := ParseToolCalls(response, tools)
+	if ok || len(ToolNamesFromSpecs(tools)) == 0 {
+		return calls, ok, nil
+	}
+	text := strings.TrimSpace(response)
+	for _, wrapper := range toolCallWrappers {
+		if body, leading := strings.CutPrefix(text, wrapper.open); leading {
+			// A closed valid example followed by prose still belongs in the text channel.
+			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
+				if _, example := ParseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
+					return nil, false, nil
+				}
+			}
+			body = strings.TrimSpace(body)
+			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
+				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				return nil, false, pluginabi.NewError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
+			}
+			break
+		}
+	}
+	return nil, false, nil
 }
 
 func parseInvokes(body string, tools []json.RawMessage, names []string) []ToolCall {

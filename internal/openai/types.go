@@ -40,7 +40,7 @@ type Message struct {
 }
 
 type ToolCall struct {
-	Index    int              `json:"index,omitempty"`
+	Index    int              `json:"index"`
 	ID       string           `json:"id"`
 	Type     string           `json:"type"`
 	Function FunctionCallDesc `json:"function"`
@@ -225,7 +225,10 @@ func MakeChatCompletionForPayload(requestedModel string, payload []byte, result 
 
 func MakeChatCompletion(requestedModel string, tools []json.RawMessage, result agytypes.Result) ([]byte, error) {
 	model := DisplayModel(requestedModel)
-	toolCalls, isToolCall := ParseToolCalls(result.Response, tools)
+	toolCalls, isToolCall, err := DecodeToolReply(result.Response, tools)
+	if err != nil {
+		return nil, err
+	}
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, EmptyResponseError()
 	}

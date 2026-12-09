@@ -366,7 +366,11 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 		}
 		return agytypes.Result{}, acpErr
 	}
-	toolCalls, isToolCall := openai.ParseToolCalls(result.Response, openai.EffectiveTools(req.Payload))
+	toolCalls, isToolCall, toolErr := openai.DecodeToolReply(result.Response, openai.EffectiveTools(req.Payload))
+	if toolErr != nil {
+		closeConvSession(conv)
+		return agytypes.Result{}, toolErr
+	}
 	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
 	return result, nil
 }

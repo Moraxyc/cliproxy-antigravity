@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
 func TestDeclaredToolsAndNames(t *testing.T) {
@@ -321,5 +322,85 @@ func TestBuildChatPromptSplitForwardsAllToolsInFunctionCallsFormat(t *testing.T)
 	sysMany, _, err := BuildChatPromptSplit(manyReq, "", nil)
 	if err != nil || !strings.Contains(sysMany, "tool_y") || !strings.Contains(sysMany, "<function_calls>") {
 		t.Fatalf("BuildChatPromptSplit unexpected: err=%v\n%s", err, sysMany)
+	}
+}
+
+// Streaming clients require choices[].delta.tool_calls[].index on every call,
+// including the first one at index 0 (issue #77).
+func TestToolCallsMarshalIndex(t *testing.T) {
+	tools := DeclaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]}`))
+	invoke := func(cmd string) string {
+		return "<invoke name=\"bash\">\n<parameter name=\"command\">" + cmd + "</parameter>\n</invoke>\n"
+	}
+	calls, ok := ParseToolCalls("<function_calls>\n"+invoke("ls")+invoke("pwd")+"</function_calls>", tools)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
+	}
+	raw, err := json.Marshal(map[string]any{"tool_calls": calls})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		ToolCalls []map[string]any `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for i, call := range decoded.ToolCalls {
+		if got, present := call["index"]; !present || got != float64(i) {
+			t.Fatalf("tool call %d: index = %v (present=%v), want %d in %s", i, got, present, i, raw)
+		}
+	}
+}
+
+const typedEditTool = `{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"}}}}}`
+
+const malformedEditCall = "<function_calls><invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"line one\nline two\"}</parameter></invoke></function_calls>"
+
+func TestMalformedToolCallNonStreaming(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	for _, response := range []string{
+		malformedEditCall,
+		strings.TrimSuffix(malformedEditCall, "</function_calls>"),
+		`<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`,
+	} {
+		payload, err := MakeChatCompletion("m", tools, agytypes.Result{Response: response})
+		if err == nil || pluginabi.AsError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
+			t.Fatalf("expected invalid_tool_call without raw arguments; got err=%v payload=%s", err, payload)
+		}
+	}
+	for _, response := range []string{
+		"Example: " + malformedEditCall,
+		"<function_calls> is the opening tag.",
+		"<function_calls>\nExample markup\n</function_calls>",
+		`<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls> followed by prose.`,
+	} {
+		if _, err := MakeChatCompletion("m", tools, agytypes.Result{Response: response}); err != nil {
+			t.Fatalf("ordinary prose rejected (%q): %v", response, err)
+		}
+	}
+	if _, err := MakeChatCompletion("m", nil, agytypes.Result{Response: malformedEditCall}); err != nil {
+		t.Fatalf("markup with no client tools should stay text: %v", err)
+	}
+}
+
+func TestToolStreamFilterReconcileMalformed(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	for _, tc := range []struct {
+		name, delta, final string
+	}{
+		{name: "malformed typed call", delta: "<function_calls>", final: malformedEditCall},
+		{name: "malformed final differs from held call", delta: `<function_calls><invoke name="edit"><parameter name="change">different`, final: malformedEditCall},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := NewToolStreamFilter(true)
+			if out := f.Feed(tc.delta); out != "" {
+				t.Fatalf("expected leading delta held, got %q", out)
+			}
+			_, calls, isTool, pending, err := f.ReconcileTerminal(tc.final, tools)
+			if err == nil || pluginabi.AsError(err).Code != "invalid_tool_call" || isTool || len(calls) != 0 || pending != "" {
+				t.Fatalf("got calls=%v isTool=%v pending=%q err=%v; want invalid_tool_call", calls, isTool, pending, err)
+			}
+		})
 	}
 }

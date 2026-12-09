@@ -1145,3 +1145,57 @@ func TestACPFatTrimDropsMiddleFallbackToStageAndNoOrphanTools(t *testing.T) {
 		t.Fatalf("kept history starts with an orphaned tool result:\n%.400s", after)
 	}
 }
+
+func TestACPStreamMalformedToolCallClosesErrorAndSession(t *testing.T) {
+	DropAllConvs()
+	t.Cleanup(DropAllConvs)
+
+	const typedEditTool = `{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"}}}}}`
+	const malformedCall = "<function_calls><invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"line one\nline two\"}</parameter></invoke></function_calls>"
+
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	t.Cleanup(func() { close(client.dead) })
+	conv := &Conv{client: client, sessionID: "sess-malformed"}
+
+	prevEmit, prevClose := openai.StreamEmitChunk, openai.StreamClose
+	t.Cleanup(func() { openai.StreamEmitChunk, openai.StreamClose = prevEmit, prevClose })
+	var emitted strings.Builder
+	openai.StreamEmitChunk = func(_ string, raw []byte) error { emitted.Write(raw); return nil }
+	var closeErr error
+	openai.StreamClose = func(_ string, err error) { closeErr = err }
+
+	retained := false
+	req := pluginabi.ExecutorRequest{
+		StreamID: "s-malformed",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"edit this"}],"tools":[` + typedEditTool + `]}`),
+	}
+	runACPStream(
+		context.Background(),
+		req,
+		config.Default(),
+		agytypes.Options{HasTools: true},
+		true,
+		nil,
+		func(_ context.Context, onDelta, _ func(string) error, onPromptStart func(), _ func() bool) (agytypes.Result, *Conv, error) {
+			if onPromptStart != nil {
+				onPromptStart()
+			}
+			_ = onDelta("<function_calls>")
+			return agytypes.Result{Status: "SUCCESS", Response: malformedCall}, conv, nil
+		},
+		func(*Conv, string, string, []openai.ToolCall, bool) { retained = true },
+		nil,
+	)
+
+	if closeErr == nil || pluginabi.AsError(closeErr).Code != "invalid_tool_call" {
+		t.Fatalf("closeErr = %v, want invalid_tool_call", closeErr)
+	}
+	if emitted.Len() != 0 {
+		t.Fatalf("malformed tool call leaked stream chunks: %q", emitted.String())
+	}
+	if retained {
+		t.Fatal("malformed tool call must not retain session")
+	}
+	waitForClose(t, buf, "sess-malformed")
+}

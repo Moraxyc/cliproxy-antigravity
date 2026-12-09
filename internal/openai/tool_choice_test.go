@@ -87,10 +87,7 @@ func TestParseToolChoiceAndPrompts(t *testing.T) {
 	payloadAlpha, _ := json.Marshal(reqFunc)
 	resWrong := agytypes.Result{Status: "SUCCESS", Response: `<function_calls><invoke name="beta"></invoke></function_calls>`}
 	compWrong, err := MakeChatCompletionForPayload("agy/gemini-4-hydrogen", payloadAlpha, resWrong)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(compWrong), `"tool_calls"`) {
-		t.Fatalf("tool_choice=alpha must ignore unrequested beta call: %s", string(compWrong))
+	if err == nil || pluginabi.AsError(err).Code != "invalid_tool_call" || len(compWrong) != 0 {
+		t.Fatalf("tool_choice=alpha must reject unrequested beta call as invalid_tool_call, got err=%v payload=%s", err, string(compWrong))
 	}
 }

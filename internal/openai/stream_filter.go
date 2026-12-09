@@ -95,26 +95,30 @@ func (f *ToolStreamFilter) Feed(delta string) string {
 // deltas already delivered or held back as a potential tool-call block.
 // The final result may complete the held deltas or trim their outer whitespace,
 // but cannot change their content or replace delivered text.
-func (f *ToolStreamFilter) ReconcileTerminal(terminalResponse string, tools []json.RawMessage) (fullResponse string, toolCalls []ToolCall, isToolCall bool, pendingContent string) {
+func (f *ToolStreamFilter) ReconcileTerminal(terminalResponse string, tools []json.RawMessage) (fullResponse string, toolCalls []ToolCall, isToolCall bool, pendingContent string, err error) {
 	fullResponse = terminalResponse
 	if strings.TrimSpace(fullResponse) == "" {
 		fullResponse = f.Text()
 	}
 	if strings.TrimSpace(fullResponse) == "" {
-		return fullResponse, nil, false, ""
+		return fullResponse, nil, false, "", nil
 	}
 	if len(tools) > 0 && f.emitted == 0 {
 		final := strings.TrimSpace(fullResponse)
 		held := strings.TrimLeftFunc(f.Text(), unicode.IsSpace)
+		calls, valid, toolErr := DecodeToolReply(final, tools)
+		if toolErr != nil {
+			return fullResponse, nil, false, "", toolErr
+		}
 		if strings.HasPrefix(final, held) || final == strings.TrimRightFunc(held, unicode.IsSpace) {
-			toolCalls, isToolCall = ParseToolCalls(final, tools)
+			toolCalls, isToolCall = calls, valid
 		}
 	}
 	if isToolCall {
-		return fullResponse, toolCalls, true, ""
+		return fullResponse, toolCalls, true, "", nil
 	}
 	if pending, extends := strings.CutPrefix(fullResponse, f.EmittedText()); extends && pending != "" {
 		pendingContent = pending
 	}
-	return fullResponse, nil, false, pendingContent
+	return fullResponse, nil, false, pendingContent, nil
 }
