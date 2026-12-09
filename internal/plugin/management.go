@@ -78,7 +78,7 @@ func HandleManagement(req pluginabi.ManagementRequest) pluginabi.ManagementRespo
 	defer stopWatch()
 	if file := firstQueryValue(req.Query, "file"); file != "" {
 		limits, fetchedAt, status, err := agy.AccountLimitsContext(watchCtx, cfg, agy.CurrentAuthDir(), file, refresh)
-		if status == http.StatusBadRequest || status == http.StatusNotFound {
+		if status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusInternalServerError {
 			resp := jsonManagementResponse(status, map[string]string{"error": err.Error()})
 			resp.Headers.Set("Cache-Control", "no-store")
 			return resp

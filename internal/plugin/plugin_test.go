@@ -542,10 +542,31 @@ func TestAccountLimitsRoute(t *testing.T) {
 		t.Fatalf("refresh did not refetch: calls=%d", *calls)
 	}
 
-	for _, bad := range []string{"../secret.json", "sub/a.json", "note.txt", "missing.json", "codex-other.json"} {
-		if resp := limitsRoute(map[string][]string{"file": {bad}}); resp.StatusCode < 400 {
-			t.Fatalf("file %q accepted: status=%d body=%s", bad, resp.StatusCode, resp.Body)
+	// A directory with a .json name fails ReadFile even when running as root.
+	if err := os.Mkdir(filepath.Join(authDir, "directory.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for bad, want := range map[string]int{
+		"../secret.json":   http.StatusBadRequest,
+		"sub/a.json":       http.StatusBadRequest,
+		"note.txt":         http.StatusBadRequest,
+		"missing.json":     http.StatusNotFound,
+		"codex-other.json": http.StatusNotFound,
+		"directory.json":   http.StatusInternalServerError,
+	} {
+		if resp := limitsRoute(map[string][]string{"file": {bad}}); resp.StatusCode != want {
+			t.Errorf("file %q: status=%d, want %d; body=%s", bad, resp.StatusCode, want, resp.Body)
 		}
+	}
+
+	// An unsigned-in account returns 200 with an error without probing agy.
+	unsignedHome := t.TempDir()
+	unsignedRaw, _ := json.Marshal(map[string]any{"type": "agy", "email": "out@example.com", "home": unsignedHome})
+	_ = os.WriteFile(filepath.Join(authDir, "antigravity-out.json"), unsignedRaw, 0o600)
+	unsignedResp := limitsRoute(map[string][]string{"file": {"antigravity-out.json"}})
+	var unsignedReport LimitsReport
+	if err := json.Unmarshal(unsignedResp.Body, &unsignedReport); err != nil || unsignedResp.StatusCode != http.StatusOK || unsignedReport.Error == "" || *calls != 2 {
+		t.Fatalf("unsigned limits response = status %d report=%+v calls=%d err=%v", unsignedResp.StatusCode, unsignedReport, *calls, err)
 	}
 }
 

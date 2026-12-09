@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -139,15 +140,13 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 			if acc.Error != "" || !acc.SignedIn || acc.Disabled {
 				continue
 			}
-			accCfg, _ := config.WithAccount(cfg, map[string]any{"home": acc.Home})
-			if limits, fetchedAt, lastErr := PeekLimitsState(accCfg); IsQuotaVerificationError(lastErr) {
-				applyQuotaVerificationToAccount(acc, lastErr)
-			} else if limits != nil {
-				acc.Groups = limits.Groups
-				if !fetchedAt.IsZero() {
-					acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
-				}
+			accCfg, cfgErr := config.WithAccount(cfg, map[string]any{"home": acc.Home})
+			if cfgErr != nil {
+				acc.Error = cfgErr.Error()
+				continue
 			}
+			limits, fetchedAt, lastErr := PeekLimitsState(accCfg)
+			applyAccountLimits(acc, limits, fetchedAt, lastErr)
 		}
 		return report
 	}
@@ -156,6 +155,11 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 	for i := range report.Accounts {
 		acc := &report.Accounts[i]
 		if acc.Error != "" || !acc.SignedIn || acc.Disabled {
+			continue
+		}
+		accCfg, cfgErr := config.WithAccount(cfg, map[string]any{"home": acc.Home})
+		if cfgErr != nil {
+			acc.Error = cfgErr.Error()
 			continue
 		}
 		wg.Add(1)
@@ -168,28 +172,37 @@ func ListAccountsContext(ctx context.Context, cfg config.Config, authDir string,
 				acc.Error = ctx.Err().Error()
 				return
 			}
-			accCfg, _ := config.WithAccount(cfg, map[string]any{"home": acc.Home})
 			if refresh {
 				MarkAccountLimitsStale(accCfg)
 			}
 			limits, fetchedAt, err := CurrentLimitsContext(ctx, accCfg)
-			if IsQuotaVerificationError(err) {
-				applyQuotaVerificationToAccount(acc, err)
-				return
-			}
-			if limits != nil {
-				acc.Groups = limits.Groups
-			}
-			if !fetchedAt.IsZero() {
-				acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
-			}
-			if err != nil {
-				acc.Error = err.Error()
-			}
+			applyAccountLimits(acc, limits, fetchedAt, err)
 		}()
 	}
 	wg.Wait()
 	return report
+}
+
+// applyAccountLimits copies a limits result onto an account row. Cached and
+// fresh results both map a verification challenge to its code and sign-in link.
+func applyAccountLimits(acc *AccountReport, limits *Limits, fetchedAt time.Time, err error) {
+	if acc == nil {
+		return
+	}
+	if limits != nil {
+		acc.Groups = limits.Groups
+	}
+	if !fetchedAt.IsZero() {
+		acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+	}
+	if err == nil {
+		return
+	}
+	if IsQuotaVerificationError(err) {
+		applyQuotaVerificationToAccount(acc, err)
+		return
+	}
+	acc.Error = err.Error()
 }
 
 func applyQuotaVerificationToAccount(acc *AccountReport, err error) {
@@ -210,27 +223,55 @@ func AccountLimitsContext(ctx context.Context, cfg config.Config, authDir, file 
 	if trimmed == "" || name != trimmed || strings.ContainsAny(trimmed, "/\\") || !strings.HasSuffix(strings.ToLower(name), ".json") {
 		return nil, time.Time{}, http.StatusBadRequest, errors.New("invalid account file")
 	}
-	records, _, _ := listAgyAuthRecords(authDir)
-	var matched *agyAuthRecord
-	for i := range records {
-		rec := &records[i]
-		if rec.Name == name {
-			matched = rec
-			break
+	var meta map[string]any
+	if pluginabi.HasHostCaller() {
+		records, _, _ := listAgyAuthRecords(authDir)
+		var matched *agyAuthRecord
+		for i := range records {
+			rec := &records[i]
+			if rec.Name == name {
+				matched = rec
+				break
+			}
+			if matched == nil && strings.EqualFold(rec.Name, name) {
+				matched = rec
+			}
 		}
-		if matched == nil && strings.EqualFold(rec.Name, name) {
-			matched = rec
+		if matched == nil {
+			return nil, time.Time{}, http.StatusNotFound, errors.New("Antigravity account not found")
+		}
+		meta = map[string]any{"home": matched.Home}
+	} else {
+		if authDir == "" {
+			return nil, time.Time{}, http.StatusNotFound, errors.New("account file not found")
+		}
+		raw, err := os.ReadFile(filepath.Join(authDir, name))
+		if os.IsNotExist(err) {
+			return nil, time.Time{}, http.StatusNotFound, errors.New("account file not found")
+		}
+		if err != nil {
+			return nil, time.Time{}, http.StatusInternalServerError, errors.New("could not read account file")
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			return nil, time.Time{}, http.StatusBadRequest, errors.New("invalid account file")
+		}
+		if typ, _ := meta["type"].(string); !strings.EqualFold(typ, config.ProviderID) {
+			return nil, time.Time{}, http.StatusNotFound, errors.New("not an antigravity account")
 		}
 	}
-	if matched == nil {
-		return nil, time.Time{}, http.StatusNotFound, errors.New("Antigravity account not found")
-	}
-	accCfg, err := config.WithAccount(cfg, map[string]any{"home": matched.Home})
+	accCfg, err := config.WithAccount(cfg, meta)
 	if err != nil {
 		return nil, time.Time{}, http.StatusBadRequest, err
 	}
 	if !cfg.LimitsTracking {
 		return nil, time.Time{}, http.StatusOK, nil
+	}
+	home := accCfg.AccountHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if !AccountSignedIn(home) {
+		return nil, time.Time{}, http.StatusOK, errors.New("account is not signed in")
 	}
 	if refresh {
 		MarkAccountLimitsStale(accCfg)

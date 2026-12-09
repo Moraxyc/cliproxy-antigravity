@@ -567,3 +567,89 @@ test('surfaces quota verification challenge from Show limits without disconnecti
   assert.equal(findByTagAndLabel(getElementById('accounts'), 'a', 'Verify account'), null);
   assert.equal(findByTagAndLabel(getElementById('accounts'), 'a', 'Open verification link'), null);
 });
+
+test('filters accounts by email and hides search in privacy mode', async () => {
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    const attrs = new Map();
+    return {
+      tag, id, value: '', href: '', textContent: '', disabled: false, checked: false, open: false, className: '',
+      style: {}, children, attrs,
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (name, force) => (force === undefined ? (classes.has(name) ? classes.delete(name) : classes.add(name)) : (force ? classes.add(name) : classes.delete(name))),
+        contains: (name) => classes.has(name),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch: async (type, ev = { preventDefault() {} }) => {
+        for (const fn of listeners.get(type) || []) await fn(ev);
+      },
+      removeAttribute(attr) { attrs.delete(attr); if (attr === 'href') this.href = ''; },
+      setAttribute(k, v) { attrs.set(k, v); },
+      replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+      append(...nodes) { children.push(...nodes); },
+      focus() {}, select() {}, close() {},
+    };
+  };
+  const getElementById = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl('div', id));
+    return elements.get(id);
+  };
+  const collectText = (node) => {
+    if (typeof node === 'string') return node;
+    if (!node) return '';
+    return [node.textContent || '', ...(node.children || []).map(collectText)].filter(Boolean).join(' ');
+  };
+  const window = {};
+  window.parent = window;
+  runInNewContext(script, {
+    window, TextEncoder, TextDecoder, atob, URL, setTimeout, clearTimeout, Date,
+    document: { getElementById, createElement: (tag) => makeEl(tag), createTextNode: (text) => text },
+    location: { host, origin },
+    navigator: { userAgent },
+    localStorage: { getItem: (key) => (key === 'cli-proxy-auth' ? rememberedLogin(origin) : null) },
+    fetch: async (url) => {
+      if (url === '/v0/management/agy/accounts') {
+        return {
+          ok: true,
+          json: async () => ({
+            tracking: true,
+            accounts: [
+              { file: 'antigravity-alice.json', email: 'alice@example.com', signed_in: true, disabled: false, status: 'active', groups: [] },
+              { file: 'antigravity-bob.json', email: 'bob@example.com', signed_in: true, disabled: false, status: 'active', groups: [] },
+            ],
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  await new Promise(setImmediate);
+
+  assert.equal(getElementById('emailSearchRow').classList.contains('hidden'), false);
+  assert.match(collectText(getElementById('accounts')), /alice@example\.com/);
+  assert.match(collectText(getElementById('accounts')), /bob@example\.com/);
+
+  getElementById('emailSearch').value = 'BOB';
+  await getElementById('emailSearch').dispatch('input');
+  assert.doesNotMatch(collectText(getElementById('accounts')), /alice@example\.com/);
+  assert.match(collectText(getElementById('accounts')), /bob@example\.com/);
+
+  getElementById('emailSearch').value = 'nobody@example.com';
+  await getElementById('emailSearch').dispatch('input');
+  assert.match(collectText(getElementById('accounts')), /No accounts match that email\./);
+
+  getElementById('privacyToggle').checked = true;
+  await getElementById('privacyToggle').dispatch('change');
+  assert.equal(getElementById('emailSearchRow').classList.contains('hidden'), true);
+  assert.equal(getElementById('emailSearch').value, '');
+  assert.match(collectText(getElementById('accounts')), /Account 1/);
+  assert.match(collectText(getElementById('accounts')), /Account 2/);
+});
