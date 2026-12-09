@@ -304,10 +304,14 @@ func ConversationRoutingHeaders(body []byte) http.Header {
 	if len(body) == 0 {
 		return nil
 	}
-	if config.Current().IsACPFat() && acp.HasAffinity() {
+	cfg := config.Current()
+	if cfg.IsACPFat() && acp.HasAffinity() {
 		var chatReq openai.CompletionRequest
 		if json.Unmarshal(body, &chatReq) != nil {
 			return nil
+		}
+		if cfg.StripClientMetadata {
+			openai.StripClientMetadata(chatReq.Messages)
 		}
 		id := agytypes.RequestConversationID(chatReq.ConversationFields, nil, nil)
 		if strings.HasPrefix(id, conversationPrefix) {

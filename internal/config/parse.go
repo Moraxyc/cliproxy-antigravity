@@ -316,6 +316,12 @@ func Parse(raw []byte) (Config, error) {
 			}
 		case "conv_debug_file":
 			cfg.ConvDebugFile = ExpandHome(value)
+		case "strip_client_metadata":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: strip_client_metadata must be true or false", lineNo)
+			}
+			cfg.StripClientMetadata = parsed
 		case "acp_session_idle_ttl", "acp_oneshot_session_ttl":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < 10*time.Second || d > 7*24*time.Hour {

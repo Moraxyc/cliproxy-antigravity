@@ -132,7 +132,7 @@ func (p *thinPlan) Release() {
 }
 
 func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*thinPlan, error) {
-	chatReq, err := openai.DecodeExecutorRequest(req)
+	chatReq, err := openai.DecodeExecutorRequestWithOptions(req, cfg.StripClientMetadata)
 	if err != nil {
 		return nil, err
 	}

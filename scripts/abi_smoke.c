@@ -87,6 +87,7 @@ int main(int argc, char **argv) {
     require_substr(reg, "\"executor_model_scope\":\"oauth\"", "executor_model_scope");
     require_substr(reg, "\"auth_provider\":true", "auth_provider");
     require_substr(reg, "\"model_router\":false", "model_router");
+    require_substr(reg, "\"Name\":\"strip_client_metadata\"", "strip_client_metadata field");
 
     const char *expected_version = getenv("EXPECTED_PLUGIN_VERSION");
     if (expected_version != NULL && expected_version[0] != '\0') {

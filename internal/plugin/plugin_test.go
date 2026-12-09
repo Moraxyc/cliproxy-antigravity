@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
@@ -1125,5 +1127,72 @@ func TestPluginRegisterNegotiatesSchemaVersion(t *testing.T) {
 				t.Fatalf("request_interceptor_omit_body_after = %v, want %v", env.Result.Capabilities.RequestInterceptorOmitBodyAfter, tt.wantOmitBody)
 			}
 		})
+	}
+}
+
+func TestStripClientMetadataAcrossPrintCountTokensAndACP(t *testing.T) {
+	payload := []byte(`{
+		"model": "agy/default",
+		"messages": [
+			{"role": "system", "content": "You are a Claude agent.\nx-anthropic-billing-header: cc_version=1\nAnthropic-Version: 2023-06-01\nBe accurate."},
+			{"role": "developer", "content": [{"type": "text", "text": "anthropic-beta: prompt-caching-2024-07-31\nFollow repo conventions."}]},
+			{"role": "user", "content": "x-anthropic-billing-header: keep me\nhello"}
+		]
+	}`)
+	req := pluginabi.ExecutorRequest{Model: "agy/default", Payload: payload}
+
+	cfg := config.Default()
+	cfg.StripClientMetadata = true
+	SetConfig(cfg)
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	run, err := PrepareAgyExecutionWithOptions(req, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []string{"cc_version=1", "2023-06-01", "prompt-caching"} {
+		if strings.Contains(run.prompt, removed) {
+			t.Fatalf("print prompt kept %q: %q", removed, run.prompt)
+		}
+	}
+	if !strings.Contains(run.prompt, "x-anthropic-billing-header: keep me") {
+		t.Fatalf("print prompt lost user content: %q", run.prompt)
+	}
+	if got := PromptForTokenCount(req, run); got != run.prompt {
+		t.Fatalf("count_tokens prompt diverged from print prompt:\nwant: %q\ngot:  %q", run.prompt, got)
+	}
+
+	// Verify acp-fat PlanRequest and ConversationRoutingHeaders compute matching stripped affinity keys.
+	acp.ResetSessionIndexForTest(t.TempDir())
+	t.Cleanup(func() { acp.ResetSessionIndexForTest("") })
+	cfg.Mode = config.ModeACPFat
+	SetConfig(cfg)
+
+	plan, err := acp.PlanRequest(req, agytypes.Options{NativeModel: "default"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Release()
+
+	// Seed affinity with stripped prefix and confirm ConversationRoutingHeaders hits it even with raw billing headers in body.
+	followPayload := []byte(`{
+		"model": "agy/default",
+		"messages": [
+			{"role": "system", "content": "You are a Claude agent.\nx-anthropic-billing-header: cc_version=999\nBe accurate."},
+			{"role": "user", "content": "hello"},
+			{"role": "assistant", "content": "hi"},
+			{"role": "user", "content": "next"}
+		]
+	}`)
+	strippedFollow, err := openai.DecodeExecutorRequestWithOptions(pluginabi.ExecutorRequest{Payload: followPayload}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedKey := acp.TranscriptKey(strippedFollow.Tools, strippedFollow.Messages[:3])
+	acp.SaveAffinity(expectedKey, "home-hash-1")
+
+	headers := ConversationRoutingHeaders(followPayload)
+	if got := headers.Get(agytypes.ACPAffinityHeader); got != expectedKey {
+		t.Fatalf("ConversationRoutingHeaders affinity key = %q, want %q", got, expectedKey)
 	}
 }

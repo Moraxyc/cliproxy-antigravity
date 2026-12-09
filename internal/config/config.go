@@ -60,6 +60,7 @@ type Config struct {
 	StreamKeepaliveInterval   string
 	Mode                      string
 	ConvDebugFile             string
+	StripClientMetadata       bool
 	ACPSessionIdleTTL         time.Duration
 	ACPOneShotSessionTTL      time.Duration
 	ACPSessionCacheSize       int

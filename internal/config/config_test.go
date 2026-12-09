@@ -396,3 +396,16 @@ func TestParseMaxPromptActionTrim(t *testing.T) {
 		t.Fatal("unknown action accepted")
 	}
 }
+
+func TestParseStripClientMetadata(t *testing.T) {
+	if Default().StripClientMetadata {
+		t.Fatal("strip_client_metadata must default to false")
+	}
+	cfg, err := Parse([]byte("strip_client_metadata: true\n"))
+	if err != nil || !cfg.StripClientMetadata {
+		t.Fatalf("expected strip_client_metadata: true to parse, got cfg=%+v err=%v", cfg, err)
+	}
+	if _, err := Parse([]byte("strip_client_metadata: not-a-bool\n")); err == nil {
+		t.Fatal("expected error for invalid strip_client_metadata")
+	}
+}

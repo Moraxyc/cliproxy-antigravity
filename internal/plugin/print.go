@@ -64,7 +64,7 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 	}
 	opts.ConversationID = nativeID
 	session.NativeID = nativeID
-	chatReq, err := openai.DecodeExecutorRequest(req)
+	chatReq, err := openai.DecodeExecutorRequestWithOptions(req, cfg.StripClientMetadata)
 	if err != nil {
 		return AgyExecution{}, err
 	}

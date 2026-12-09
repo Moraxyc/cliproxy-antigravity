@@ -197,7 +197,7 @@ func (p *Plan) Release() {
 }
 
 func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg config.Config) (*Plan, error) {
-	chatReq, err := openai.DecodeExecutorRequest(req)
+	chatReq, err := openai.DecodeExecutorRequestWithOptions(req, cfg.StripClientMetadata)
 	if err != nil {
 		return nil, err
 	}

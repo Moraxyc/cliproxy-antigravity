@@ -539,6 +539,7 @@ func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 				{Name: "acp_oneshot_session_ttl", Type: pluginabi.ConfigFieldTypeString, Default: "30m", Description: "How long an idle ACP session of a tool-less turn stays cached for reuse (10s to 168h, default: 30m)."},
 				{Name: "acp_session_cache_size", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.ACPSessionCacheSize, Description: "Maximum in-memory ACP sessions kept for reuse before LRU eviction (16 to 10000, default: 256)."},
 				{Name: "acp_max_workers", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.ACPMaxWorkers, Description: "Optional soft cap on resident agy acp workers across accounts; idle workers are evicted least-recently-used first (0 = unlimited, default: 0)."},
+				{Name: "strip_client_metadata", Type: pluginabi.ConfigFieldTypeBoolean, Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: pluginabi.ConfigFieldTypeString, Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 			},
 		},
@@ -565,7 +566,7 @@ func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 // without staged handoff wrapping or native-resume history trimming.
 func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string {
 	if run.opts.ConversationID != "" {
-		if chatReq, err := openai.DecodeExecutorRequest(req); err == nil {
+		if chatReq, err := openai.DecodeExecutorRequestWithOptions(req, run.cfg.StripClientMetadata); err == nil {
 			if full, err := openai.BuildChatPromptWithAttachments(chatReq, "", run.cfg.Workdir, false, nil); err == nil {
 				return full
 			}
@@ -577,7 +578,7 @@ func PromptForTokenCount(req pluginabi.ExecutorRequest, run AgyExecution) string
 	if run.stagedBytes == 0 {
 		return run.prompt
 	}
-	chatReq, err := openai.DecodeExecutorRequest(req)
+	chatReq, err := openai.DecodeExecutorRequestWithOptions(req, run.cfg.StripClientMetadata)
 	if err != nil {
 		return run.prompt
 	}
