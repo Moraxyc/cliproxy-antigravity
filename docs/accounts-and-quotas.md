@@ -13,7 +13,8 @@ The plugin registers an **Antigravity accounts** sidebar page and an **Antigravi
 3. The plugin runs official `agy` sign-in inside a fresh home under `accounts_dir` (default `~/.agy-accounts`) and writes an auth JSON file in CLIProxyAPI's `auth-dir`.
 
 Panel notes:
-- **Hide email addresses** masks emails, auth filenames, and home paths in the browser view only.
+- The page lists accounts one page at a time (20/50/100 per page), supports filtering by email, and loads usage limits per account on demand (**Show limits**) instead of probing every account on page load.
+- **Hide email addresses** masks emails, auth filenames, and home paths in the browser view only and clears/hides the email search box.
 - **Disable** takes an account out of rotation and retires its `model.for_auth` registrations.
 - **Remove** deletes the auth file while keeping the signed-in home on disk, writing a `.cpa-auth-file-issued` marker so `accounts_dir` will not recreate a deleted auth file on restart.
 
@@ -61,6 +62,8 @@ With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quota
 ### Error Classification & Runtime Cooldowns
 
 - Client payload faults return `request_scoped` (`400`) without cooling down credentials; unrecognized models return `model_not_found` (`404`); pre-connection network/dial/TLS errors return `transient_transport` (`502`) so CLIProxyAPI retries without cooling credentials.
-- Server-side `503` / `MODEL_CAPACITY_EXHAUSTED` responses preserve HTTP `503` (`agy_service_unavailable`) without marking account quota caches stale.
-- Quota/rate-limit errors (`agy_rate_limit` / `agy_quota_exhausted`, HTTP `429`) extract `retry_after_seconds` from `AGY_ERROR` stderr payloads, reset phrases/timestamps, JSON `retry_delay` / `quota_reset_delay` fields, or ACP inline `⚠` warning banners, and record runtime group cooldowns so CLIProxyAPI rotates to another account.
+- Server-side `503` / `MODEL_CAPACITY_EXHAUSTED` / leading `⚠` capacity banners preserve HTTP `503` (`agy_service_unavailable`, defaulting to a 120s cooldown when `agy` omits a retry delay) without marking account quota caches stale.
+- Quota/rate-limit errors (`agy_rate_limit` / `agy_quota_exhausted`, HTTP `429`) extract `retry_after_seconds` from `AGY_ERROR` stderr payloads, reset phrases/timestamps, JSON `retry_delay` / `quota_reset_delay` fields, or inline `⚠` warning banners, and stay scoped to the affected model or quota group.
+- Account-wide plugin cooldowns (`agy_account_cooling`, HTTP `429`) apply only to retryable invalid-license rejections (`agy_license_unavailable`, 30s default) and retire that account's resident ACP worker. Resetting cooldown via the Accounts page or `quota.reset` clears both quota exhaustion and license cooldown entries.
+- Eligibility rejections (`agy_account_not_eligible` / `validation_required`) stay retryable HTTP `403` and never disable credentials. Terms of Service auto-disabling (`auto_disable_tos: true`) is opt-in, requires a structured upstream `TOS_VIOLATION` / `SERVICE_SUSPENDED` reason plus an explicit account `home`, persists via `host.auth.save`, and returns retryable HTTP `503` (`agy_tos_disabled`) for silent same-request failover once confirmed.
 - Streaming failures propagate structured `error_detail` via `host.stream.close` to preserve their HTTP status and `retry_after_seconds`.

@@ -4,19 +4,32 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
 ### Added
 
+- Negotiated plugin RPC schema version up to `v12` (`plugin.register` / `plugin.reconfigure`) for CLIProxyAPI `v8.1.19` while remaining backward-compatible with `v11` and earlier hosts.
+- Added opt-in `strip_client_metadata` config option to strip standalone `x-anthropic-billing-header:`, `anthropic-version:`, and `anthropic-beta:` lines from `system` and `developer` messages across `print`, `acp` / `acp-thin`, `acp-fat` (including transcript affinity fingerprints), and `count_tokens` (#75).
+- Added opt-in `auto_disable_tos` for host-owned credential disabling (`host.auth.save`) on structured `TOS_VIOLATION` / `SERVICE_SUSPENDED` rejections with silent retryable `503` (`agy_tos_disabled`) failover once confirmed, plus `auto_disable_invalid_license` and `model_api_max_retries` (`AGY_CLI_MODEL_API_MAX_RETRIES`) (#56, #61, #68).
+- Added license-scoped account cooldown (`agy_account_cooling`) that pauses only accounts with retryable invalid-license errors and retires their ACP workers while keeping quota errors model/group-scoped (#61, #68).
+- Added email search filtering, `reloadAfterLoad` login-completion guard, and persistent page-size selector to the Antigravity accounts page (#63).
 - Exposed `X-AGY-ACP-Session` (`reuse`, `resume`, or `replay`) and `agy_acp_session` metadata in `acp-fat`, along with `X-AGY-Prompt-Bytes`, `X-AGY-Prompt-Staged`, `agy_prompt_bytes`, and `agy_prompt_staged_bytes` on non-streaming and pre-stream SSE responses.
 - Added OpenAI `tool_choice` support (`auto`, `none`, `required`, and `{"type":"function","function":{"name":...}}`) with HTTP `400` validation, per-turn prompt directives that preserve `acp-fat` session reuse, and filtered tool-call extraction.
 - Added `HostLog` warnings when `acp` rejects `session/request_permission` requests, and returned `EmptyResponseErrorForStaged` diagnostics when staged ACP turns return empty output.
 
 ### Changed
 
+- Tightened `StreamGuard` across `print`, `acp` / `acp-thin`, and `acp-fat` to hold only unresolved prefixes of known `⚠` upstream banners (including split Unicode whitespace and partial UTF-8) while streaming ordinary warning-led answers immediately, and anchored capacity/license/eligibility/ToS banners to upstream wording (#56, #68, #79).
+- Distinguished missing (`404`), unreadable (`500`), invalid (`400`), and unsigned-in (`200` with error) auth files in `/v0/management/agy/limits?file=...` and unified lazy/eager account limit mapping via `applyAccountLimits` (#63).
+- Reserved ACP pool worker slots for concurrent startup waiters under `acpPool.Lock` and retired temporary startup clients in `RetireAccount` (#61, #68).
 - Coalesced `acp-sessions.json` and `acp-affinity.json` writes with a 1-second debounce (flushed on `CloseAll`, `RetireAll`, and `Drain`), removing repeated synchronous disk rewrites per turn.
 - Cached `systemPrompt.append` capability per resolved `agy` binary path, raised the `acpClient` `readLoop` scanner limit to 32 MB, enforced combined `systemPrompt.append` + user prompt size under `max_prompt_action: error`, and avoided double JSON decoding in `ConversationRoutingHeaders` when `acp-fat` affinity is active.
 
 ### Fixed
 
+- Always serialized `tool_calls[].index` (including `0`) in Chat Completions responses and SSE streams for strict OpenAI streaming clients (#78).
+- Returned HTTP `502` `invalid_tool_call` (without exposing raw argument contents or retaining ACP sessions) when a leading `<function_calls><invoke ...>` attempt fails parameter or schema validation, while leaving ordinary prose and closed examples as text (#81).
+- Prevented contradictory license/eligibility banners or plain-text ToS banners from triggering permanent credential disables (#68).
 - Preserved silent ACP stream retries when leading deltas were buffered by `StreamGuard` or `ToolStreamFilter` and no SSE chunk had been emitted yet, resetting stream filter state before retry.
 
 ## [0.10.0] - 2026-12-08

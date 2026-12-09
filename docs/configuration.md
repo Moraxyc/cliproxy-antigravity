@@ -20,10 +20,15 @@ plugins:
       limits_tracking: true
       limits_refresh_interval: "1m"  # minimum 10s
       enforce_limits: false
+      auto_disable_tos: false        # opt in for host-owned disable on structured TOS_VIOLATION / SERVICE_SUSPENDED
+      auto_disable_invalid_license: false # keep invalid-license banners retryable (30s cooldown) by default
+      # model_api_max_retries: 0     # explicit 0 disables agy internal retries; omit to inherit environment
       max_prompt_bytes: 150000       # 0 disables; otherwise >= 16384
       max_prompt_action: "stage"     # stage | error | trim
       stream_keepalive_interval: "15s" # minimum 15s, or 0s to disable
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
+      acp_max_workers: 0             # 0 = unlimited; > 0 soft-caps resident workers with LRU idle eviction
+      strip_client_metadata: false   # opt-in removal of Anthropic transport header lines from system/developer messages
       conv_debug_file: ""
       accounts_dir: "~/.agy-accounts"
       system_prompt_append: true     # acp-fat only: split leading system/developer + tools into _meta
@@ -50,6 +55,9 @@ plugins:
 | `limits_tracking` | `true` | Tracks Antigravity usage limits via `agy usage --json` (falling back to `/usage` on older CLI builds; consumes no tokens). |
 | `limits_refresh_interval` | `1m` | Cache TTL for `agy usage --json` results (minimum `10s`). Also refreshed after quota errors. |
 | `enforce_limits` | `false` | Rejects requests with retryable HTTP `429` (`agy_quota_exhausted`) when the model's quota group is known exhausted, without spawning `agy`. Off by default because paid plans may fall back to AI credits. |
+| `model_api_max_retries` | unset | Overrides `AGY_CLI_MODEL_API_MAX_RETRIES` when explicitly configured; otherwise inherits the process environment. Setting `0` disables `agy`'s internal retry loop so capacity errors fail over quickly. |
+| `auto_disable_tos` | `false` | On a structured `TOS_VIOLATION` / `SERVICE_SUSPENDED` rejection, asks the host to disable matching `agy` auth records for the explicit account `home` via `host.auth.save`. Returns retryable HTTP `503` (`agy_tos_disabled`) only after confirming at least one matching record exists and none remain enabled; otherwise falls back to HTTP `403` (`tos_violation`). Plain-text banners and eligibility rejections never disable credentials. |
+| `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns retryable HTTP `503` (`agy_license_unavailable`, 30s account cooldown) by default. Set `true` to return non-retryable HTTP `403` instead; neither result disables the credential. |
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
 | `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`), `error` (non-retryable HTTP `413` `request_scoped` in all modes), or `trim` (in ACP modes, drops the oldest middle messages and marks the gap, falling back to `stage` if it still cannot fit or attachments are present; `print` mode stages). |
 | `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `15s`; `0s` disables). |
@@ -58,7 +66,8 @@ plugins:
 | `acp_session_idle_ttl` | `30m` | Idle TTL for cached ACP sessions on requests declaring `tools[]` (`10s`–`168h`). Checked on both lookup and insertion. |
 | `acp_oneshot_session_ttl` | `30m` | Idle TTL for cached ACP sessions on tool-less turns (`10s`–`168h`). |
 | `acp_session_cache_size` | `256` | Maximum in-memory cached ACP sessions before LRU eviction (`16`–`10000`). Lowering it trims excess sessions immediately. |
-| `acp_max_workers` | `0` | Optional soft cap on resident `agy acp` processes across accounts (`0` = unlimited). |
+| `acp_max_workers` | `0` | Optional soft cap on resident `agy acp` processes across accounts; idle workers are evicted least-recently-used first while busy workers keep running (`0` = unlimited). |
+| `strip_client_metadata` | `false` | Opt-in removal of standalone `x-anthropic-billing-header:`, `anthropic-version:`, and `anthropic-beta:` lines from `system` and `developer` messages across `print`, `acp` / `acp-thin`, `acp-fat` (including affinity fingerprints), and `count_tokens`. User messages are never modified. |
 | `accounts_dir` | empty | Directory holding one `agy` home per account. Panel-added accounts go here (`~/.agy-accounts` when empty). |
 | `system_prompt_append` | `true` | In `mode: acp-fat`, passes bridge preamble, client tool instructions, and leading `system`/`developer` messages via `_meta.antigravity.systemPrompt.append` when supported by `agy`. Set `false` to fold everything inline. Ignored in `acp` / `acp-thin`. |
 | `sensitive_words` | empty | In `mode: acp-fat`, literal terms obfuscated in `systemPrompt.append` using Unicode combining grapheme joiner (`U+034F`) per subword. Ignored in `acp` / `acp-thin`. |

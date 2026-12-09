@@ -39,8 +39,8 @@ Google Antigravity
 
 ## Requirements
 
-- **CLIProxyAPI v8** with dynamic-library plugin support (tested against `v8.0.72`; Linux `no-plugin` builds cannot load dynamic plugins)
-- **Official Antigravity CLI** installed and reachable as `agy` (`agy.exe` on Windows), or configured via `binary_path`
+- **CLIProxyAPI v8** with dynamic-library plugin support (aligned with `v8.1.19`, negotiating plugin schema up to `v12`; Linux `no-plugin` builds cannot load dynamic plugins)
+- **Official Antigravity CLI** installed and reachable as `agy` (`agy.exe` on Windows), or configured via `binary_path` (banner and retry behavior aligned with `agy` `1.5.25`)
 - **At least one signed-in `agy` account** (see [Accounts & Quotas](docs/accounts-and-quotas.md))
 - Supported platforms: **Linux** (`amd64`, `arm64`), **macOS** (`amd64`, `arm64`), **Windows** (`amd64`, `arm64`)
 - **Docker deployments**: `agy` must be runnable inside the CLIProxyAPI container (installed in the image or mounted at `binary_path`), with the account home persisted in a volume so logins survive container recreation.
