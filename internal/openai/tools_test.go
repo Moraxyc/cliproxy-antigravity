@@ -9,6 +9,19 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
+func TestPriorToolCallsSynthesizeMissingIDsDeterministically(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"function","function":{"name":"read","arguments":"{}"}},{"type":"function","id":"given-2","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]`)
+	var b strings.Builder
+	writePriorToolCalls(&b, raw)
+	out := b.String()
+	if !strings.Contains(out, `<invoke name="read" id="call_1">`) {
+		t.Fatalf("missing id not synthesized: %q", out)
+	}
+	if !strings.Contains(out, `<invoke name="bash" id="given-2">`) {
+		t.Fatalf("declared id not preserved: %q", out)
+	}
+}
+
 func TestDeclaredToolsAndNames(t *testing.T) {
 	payload := []byte(`{"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"subagent"}}]}`)
 	got := ToolNamesFromSpecs(DeclaredTools(payload))

@@ -284,9 +284,13 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 			b.WriteString(" name=")
 			b.WriteString(msg.Name)
 		}
-		if msg.ToolCallID != "" {
+		callID := msg.ToolCallID
+		if callID == "" && i > 0 {
+			callID = precedingToolCallID(messages[:i])
+		}
+		if callID != "" {
 			b.WriteString(" tool_call_id=")
-			b.WriteString(msg.ToolCallID)
+			b.WriteString(callID)
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
@@ -421,9 +425,13 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 			userB.WriteString(" name=")
 			userB.WriteString(msg.Name)
 		}
-		if msg.ToolCallID != "" {
+		callID := msg.ToolCallID
+		if callID == "" && i > 0 {
+			callID = precedingToolCallID(remaining[:i])
+		}
+		if callID != "" {
 			userB.WriteString(" tool_call_id=")
-			userB.WriteString(msg.ToolCallID)
+			userB.WriteString(callID)
 		}
 		userB.WriteString(" ---\n")
 		if content != "" {
@@ -439,6 +447,34 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		userB.WriteString(directive)
 	}
 	return strings.TrimRight(sysB.String(), "\n"), userB.String(), nil
+}
+
+// precedingToolCallID resolves the id an id-less tool message answers: the
+// synthetic or declared id of the most recent prior tool call, in order.
+// Tool results arrive one per call in turn order, so the k-th id-less tool
+// message answers the k-th call of the preceding assistant turn.
+func precedingToolCallID(prior []Message) string {
+	toolOrdinal := 0
+	for _, m := range prior {
+		if CanonRole(m.Role) == "tool" && strings.TrimSpace(m.ToolCallID) == "" {
+			toolOrdinal++
+		}
+	}
+	for i := len(prior) - 1; i >= 0; i-- {
+		m := prior[i]
+		if CanonRole(m.Role) != "assistant" || len(m.ToolCalls) == 0 {
+			continue
+		}
+		var calls []ToolCall
+		if json.Unmarshal(m.ToolCalls, &calls) != nil {
+			return ""
+		}
+		if toolOrdinal < len(calls) {
+			return priorToolCallID(calls[toolOrdinal], toolOrdinal)
+		}
+		return ""
+	}
+	return ""
 }
 
 func BuildFollowUpPrompt(messages []Message, hasTools bool, workdir string, attachments *[]media.PromptBlock) (string, error) {
@@ -479,13 +515,18 @@ func BuildFollowUpPromptWithSearch(messages []Message, hasTools, webSearch bool,
 		if msg.Name != "" {
 			b.WriteString(" name=" + msg.Name)
 		}
-		if msg.ToolCallID != "" {
-			b.WriteString(" tool_call_id=" + msg.ToolCallID)
+		callID := msg.ToolCallID
+		if callID == "" && i > 0 {
+			callID = precedingToolCallID(messages[:i])
+		}
+		if callID != "" {
+			b.WriteString(" tool_call_id=" + callID)
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
 			b.WriteString(strings.TrimRight(content, "\n") + "\n")
 		}
+		writePriorToolCalls(&b, msg.ToolCalls)
 	}
 	if allowToolsThisTurn {
 		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.]\n")

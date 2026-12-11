@@ -62,6 +62,16 @@ func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
+// priorToolCallID returns the replay id for call i of a prior assistant turn:
+// the client's own id when present, otherwise a deterministic synthetic id
+// that the following tool message is matched against.
+func priorToolCallID(call ToolCall, i int) string {
+	if id := strings.TrimSpace(call.ID); id != "" {
+		return id
+	}
+	return fmt.Sprintf("call_%d", i+1)
+}
+
 func writePriorToolCalls(b *strings.Builder, raw json.RawMessage) {
 	if len(raw) == 0 || string(raw) == "null" || string(raw) == "[]" {
 		return
@@ -84,7 +94,7 @@ func writePriorToolCalls(b *strings.Builder, raw json.RawMessage) {
 	b.WriteString("<function_calls>\n")
 	for i, call := range calls {
 		args := argsByCall[i]
-		b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + call.ID + "\">\n")
+		b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + priorToolCallID(call, i) + "\">\n")
 		for _, key := range slices.Sorted(maps.Keys(args)) {
 			text := string(args[key])
 			_ = json.Unmarshal(args[key], &text)

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -461,6 +462,25 @@ func TestRemoveStagedPromptCleansActiveDirAfterOverrideChange(t *testing.T) {
 }
 
 // The handoff lists read_file ranges that cover every line once, each within agy's per-call limits.
+func TestFollowUpPromptReplaysPriorToolCallsAndSynthesizesIDs(t *testing.T) {
+	msgs := []Message{
+		{Role: "user", Content: json.RawMessage(`"look"`)},
+		{Role: "assistant", Content: json.RawMessage(`""`), ToolCalls: json.RawMessage(`[{"type":"function","function":{"name":"read","arguments":"{}"}}]`)},
+		{Role: "tool", Content: json.RawMessage(`"file body"`)},
+		{Role: "user", Content: json.RawMessage(`"and now?"`)},
+	}
+	out, err := BuildFollowUpPrompt(msgs, true, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `<invoke name="read" id="call_1">`) {
+		t.Fatalf("follow-up must replay prior tool calls with a synthesized id: %q", out)
+	}
+	if !strings.Contains(out, "tool_call_id=call_1") {
+		t.Fatalf("id-less tool result must carry the synthesized id: %q", out)
+	}
+}
+
 func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 	var b strings.Builder
 	for i := 0; i < 3000; i++ {

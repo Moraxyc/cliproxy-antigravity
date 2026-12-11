@@ -7,6 +7,7 @@ All notable changes to this project will be documented here.
 ### Changed
 
 - Negotiated plugin RPC schema version up to `v13` (`plugin.register` / `plugin.reconfigure`) for CLIProxyAPI `v8.1.21` and later, falling back to `v12` when the host reports no schema version so older hosts keep working.
+- Prior assistant tool calls without an `id` are replayed in the prompt transcript with a deterministic `call_N` id, and the following id-less tool result carries the same `tool_call_id`, in `print`, `acp` / `acp-thin`, and `acp-fat`. ACP follow-up prompts now replay prior tool calls like the full-prompt builders.
 
 ## [0.12.0] - 2026-12-09
 
