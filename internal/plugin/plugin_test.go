@@ -1121,11 +1121,12 @@ func TestPluginRegisterNegotiatesSchemaVersion(t *testing.T) {
 		wantSchema   uint32
 		wantOmitBody bool
 	}{
+		{name: "v13 host", hostSchema: 13, wantSchema: 13, wantOmitBody: true},
 		{name: "v12 host", hostSchema: 12, wantSchema: 12, wantOmitBody: true},
-		{name: "future host capped", hostSchema: 15, wantSchema: 12, wantOmitBody: true},
+		{name: "future host capped", hostSchema: 15, wantSchema: 13, wantOmitBody: true},
 		{name: "v11 host", hostSchema: 11, wantSchema: 11, wantOmitBody: true},
 		{name: "v6 host omits omit-body-after", hostSchema: 6, wantSchema: 6, wantOmitBody: false},
-		{name: "omitted host schema defaults to max", hostSchema: 0, wantSchema: 12, wantOmitBody: true},
+		{name: "omitted host schema falls back to floor", hostSchema: 0, wantSchema: 12, wantOmitBody: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

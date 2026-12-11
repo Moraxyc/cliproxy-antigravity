@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Negotiated plugin RPC schema version up to `v13` (`plugin.register` / `plugin.reconfigure`) for CLIProxyAPI `v8.1.21` and later, falling back to `v12` when the host reports no schema version so older hosts keep working.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added

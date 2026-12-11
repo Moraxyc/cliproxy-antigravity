@@ -81,8 +81,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char *reg = call_plugin(&api, "plugin.register", "{\"schema_version\":12}");
-    require_substr(reg, "\"schema_version\":12", "schema_version");
+    char *reg = call_plugin(&api, "plugin.register", "{\"schema_version\":13}");
+    require_substr(reg, "\"schema_version\":13", "schema_version");
     require_substr(reg, "\"request_interceptor_omit_body_after\":true", "request_interceptor_omit_body_after");
     require_substr(reg, "\"executor_model_scope\":\"oauth\"", "executor_model_scope");
     require_substr(reg, "\"auth_provider\":true", "auth_provider");

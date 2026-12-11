@@ -503,8 +503,15 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
+// schemaVersionFloor is declared when the host reports no schema version, so
+// old hosts that omit the field keep working against a permissive registration.
+const schemaVersionFloor = 12
+
 func negotiateSchemaVersion(hostSchema uint32) uint32 {
-	if hostSchema == 0 || hostSchema >= config.SchemaVersion {
+	if hostSchema == 0 {
+		return schemaVersionFloor
+	}
+	if hostSchema >= config.SchemaVersion {
 		return config.SchemaVersion
 	}
 	return hostSchema
