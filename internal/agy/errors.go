@@ -42,6 +42,8 @@ type StructuredError struct {
 	Reason     string `json:"reason"`
 }
 
+var nonValidationStrictPolicyReasonRe = regexp.MustCompile(`(?i)\b(?:ACCOUNT_SUSPENDED|USER_SUSPENDED|ACCOUNT_DISABLED|USER_DISABLED|AI_POLICY_REQUIRED|AI_POLICY_SOFT_BLOCK_BANNER|AI_POLICY_SOFT_BLOCK_CLI|UNSUPPORTED_CLIENT|SECURITY_POLICY_VIOLATED|MONETIZATION_DENIED|BILLING_DISABLED|SERVICE_DISABLED|PROJECT_DISABLED)\b`)
+
 var (
 	resetDurationTriggerRe = regexp.MustCompile(`(?i)\b(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+`)
 	resetAtPhraseRe        = regexp.MustCompile(`(?i)(?:resets?\s+at|reset[_ ]?time[:= ]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
@@ -286,6 +288,45 @@ func IsTOSViolationReason(reason string) bool {
 	}
 }
 
+// IsNonValidationStrictPolicyReason reports whether a reason denotes a terminal policy denial.
+func IsNonValidationStrictPolicyReason(reason string) bool {
+	reason = strings.ToUpper(strings.TrimSpace(reason))
+	match := nonValidationStrictPolicyReasonRe.FindStringIndex(reason)
+	return match != nil && match[0] == 0 && match[1] == len(reason)
+}
+
+func hasMixedNonValidationStrictPolicyDenial(msg string) bool {
+	if nonValidationStrictPolicyReasonRe.MatchString(msg) {
+		return true
+	}
+	type rpcError struct {
+		Details []struct{ Reason string }
+	}
+	for {
+		start := strings.IndexByte(msg, '{')
+		if start < 0 {
+			return false
+		}
+		var payload struct {
+			rpcError
+			Error rpcError
+		}
+		decoder := json.NewDecoder(strings.NewReader(msg[start:]))
+		if decoder.Decode(&payload) != nil {
+			msg = msg[start+1:]
+			continue
+		}
+		for _, rpc := range []rpcError{payload.rpcError, payload.Error} {
+			for _, detail := range rpc.Details {
+				if IsNonValidationStrictPolicyReason(detail.Reason) {
+					return true
+				}
+			}
+		}
+		msg = msg[start+int(decoder.InputOffset()):]
+	}
+}
+
 // IsTOSViolationMessage reports whether an agy error describes an account-level
 // Terms-of-Service suspension returned by Antigravity.
 func IsTOSViolationMessage(msg string) bool {
@@ -443,13 +484,28 @@ func IsQuotaExhaustionMessage(msg string) bool {
 
 const agyErrorPrefix = "AGY_ERROR:"
 
-// splitAgyStderr separates the last structured AGY_ERROR line from the human-readable stderr text.
+// splitAgyStderr keeps the last AGY_ERROR record for quota inspection.
 func splitAgyStderr(stderr string) (StructuredError, bool, string) {
-	structured, found, text, _ := readAgyStderr(stderr)
+	structured, found, text, _ := parseAgyStderr(stderr, false)
 	return structured, found, text
 }
 
-func readAgyStderr(stderr string) (structured StructuredError, found bool, text, entitlement string) {
+func readAgyStderr(stderr string) (StructuredError, bool, string, string) {
+	return parseAgyStderr(stderr, true)
+}
+
+func strictDenialPriority(reason string) int {
+	switch {
+	case IsTOSViolationReason(reason):
+		return 2
+	case IsNonValidationStrictPolicyReason(reason):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func parseAgyStderr(stderr string, preferStrictDenial bool) (structured StructuredError, found bool, text, entitlement string) {
 	var lines []string
 	remember := func(message string) {
 		if entitlement == "" && (IsLicenseUnavailableMessage(message) || IsAccountNotEligibleMessage(message)) {
@@ -461,7 +517,9 @@ func readAgyStderr(stderr string) (structured StructuredError, found bool, text,
 		if rest, ok := strings.CutPrefix(trimmed, agyErrorPrefix); ok {
 			var parsed StructuredError
 			if json.Unmarshal([]byte(strings.TrimSpace(rest)), &parsed) == nil {
-				structured = parsed
+				if !preferStrictDenial || strictDenialPriority(parsed.Reason) >= strictDenialPriority(structured.Reason) {
+					structured = parsed
+				}
 				found = true
 				remember(parsed.ShortError)
 			}
@@ -491,7 +549,9 @@ func PrintResultError(response, stderr string, errorFields ...string) error {
 			return err
 		}
 	}
-	if found && (IsTOSViolationReason(structured.Reason) || IsLicenseUnavailableMessage(structured.ShortError) || IsAccountNotEligibleMessage(structured.ShortError)) {
+	if found && (strictDenialPriority(structured.Reason) > 0 || IsLicenseUnavailableMessage(structured.ShortError) || IsAccountNotEligibleMessage(structured.ShortError) ||
+		(strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED") &&
+			(hasMixedNonValidationStrictPolicyDenial(structured.ShortError) || hasMixedNonValidationStrictPolicyDenial(text)))) {
 		return ClassifyFailure(errors.New(strings.TrimSpace(response)), structured, true, text)
 	}
 	if trimmed := strings.TrimSpace(response); strings.HasPrefix(trimmed, "⚠") && IsErrorBanner(trimmed) {
@@ -544,14 +604,6 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 				detail = msg
 			}
 			return classifyLicenseUnavailable(detail, config.Current().AutoDisableInvalidLicense)
-		case strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"):
-			return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
-		case IsAccountNotEligibleMessage(structured.ShortError) || IsAccountNotEligibleMessage(msg):
-			detail := agytypes.NonEmpty(structured.ShortError, msg)
-			if IsVerificationRequiredMessage(detail) || IsVerificationRequiredMessage(msg) {
-				return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
-			}
-			return AccountNotEligibleError(detail)
 		case IsTOSViolationReason(structured.Reason):
 			enabled := config.Current().AutoDisableTOS
 			classified := classifyTOSViolation(agytypes.NonEmpty(structured.ShortError, msg), enabled)
@@ -561,6 +613,19 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 			return classified
 		case IsTOSViolationMessage(structured.ShortError):
 			return classifyTOSViolation(structured.ShortError, false)
+		case IsNonValidationStrictPolicyReason(structured.Reason) || hasMixedNonValidationStrictPolicyDenial(msg) || hasMixedNonValidationStrictPolicyDenial(structured.ShortError):
+			if IsTOSViolationMessage(msg) {
+				return classifyTOSViolation(msg, false)
+			}
+			return classifyPermissionDenied(msg)
+		case strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"):
+			return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
+		case IsAccountNotEligibleMessage(structured.ShortError) || IsAccountNotEligibleMessage(msg):
+			detail := agytypes.NonEmpty(structured.ShortError, msg)
+			if IsVerificationRequiredMessage(detail) || IsVerificationRequiredMessage(msg) {
+				return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
+			}
+			return AccountNotEligibleError(detail)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason):
 			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
 			if r := ExtractRetryAfterSeconds(detail, time.Now()); r > retryAfter {
@@ -636,9 +701,16 @@ func classify403(msg string, structuredTOS, structuredValidation bool) *pluginab
 	if structuredTOS || IsTOSViolationMessage(msg) {
 		return classifyTOSViolation(msg, structuredTOS && config.Current().AutoDisableTOS)
 	}
+	if hasMixedNonValidationStrictPolicyDenial(msg) {
+		return classifyPermissionDenied(msg)
+	}
 	if structuredValidation || IsVerificationRequiredMessage(msg) {
 		return NewVerificationRequiredError(msg, ExtractVerificationURL(msg))
 	}
+	return classifyPermissionDenied(msg)
+}
+
+func classifyPermissionDenied(msg string) *pluginabi.Error {
 	return &pluginabi.Error{
 		Code:       "agy_permission_denied",
 		Message:    agytypes.NonEmpty(msg, "Antigravity denied the request"),

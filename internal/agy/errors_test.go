@@ -64,6 +64,81 @@ func TestClassifyErrorTOSViolationPrecedesQuotaAndAuthKeywords(t *testing.T) {
 	}
 }
 
+func TestClassifyValidationWithStrictPolicyDenial(t *testing.T) {
+	const validation = `{"short_error":"Verify your account to continue.","status":"PERMISSION_DENIED","error_code":403,"reason":"VALIDATION_REQUIRED"}`
+	const strict = `{"short_error":"Access denied.","status":"PERMISSION_DENIED","error_code":403,"reason":"ACCOUNT_SUSPENDED","retryable":true}`
+	const mixedShort = `{"short_error":"Verify your account to continue. ai_policy_required","error_code":403,"reason":"VALIDATION_REQUIRED"}`
+	for _, tc := range []struct {
+		name, message, stderr string
+		wantValidation        bool
+	}{
+		{"pure structured", "", "AGY_ERROR: " + validation, true},
+		{"reason token", "Denied (AI_POLICY_REQUIRED)", "AGY_ERROR: " + validation, false},
+		{"RPC details", `PERMISSION_DENIED: {"error":{"details":[{"reason":"VALIDATION_REQUIRED"},{"reason":"UNSUPPORTED_CLIENT"}]}}`, "AGY_ERROR: " + validation, false},
+		{"escaped RPC reason", `PERMISSION_DENIED: {"details":[{"reason":"ACCOUNT\u005fSUSPENDED"}]}`, "AGY_ERROR: " + validation, false},
+		{"structured short error", "CLI execution failed", "AGY_ERROR: " + mixedShort, false},
+		{"strict record before validation", "", "AGY_ERROR: " + strict + "\nAGY_ERROR: " + validation, false},
+		{"strict record after validation", "", "AGY_ERROR: " + validation + "\nAGY_ERROR: " + strict, false},
+		{"ACP policy banner", "⚠ Verify your account to continue: ai_policy_required", "", false},
+		{"ACP account banner", "⚠ Verify your account to continue (ACCOUNT_SUSPENDED)", "", false},
+		{"ACP prose and partial codes", "⚠ Verify your account to continue. Billing disabled? NOT_AI_POLICY_REQUIRED or ACCOUNT_SUSPENDED_EXTRA.", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.message != "" {
+				err = errors.New(tc.message)
+			}
+			got := pluginabi.AsError(ClassifyError(err, tc.stderr))
+			wantCode := "agy_permission_denied"
+			if tc.wantValidation {
+				wantCode = ErrorCodeVerificationRequired
+			}
+			if got.Code != wantCode || got.HTTPStatus != http.StatusForbidden || got.Retryable != tc.wantValidation || got.CredentialScoped != tc.wantValidation {
+				t.Fatalf("got %#v, want 403 %s, retryable and credential scoped: %v", got, wantCode, tc.wantValidation)
+			}
+		})
+	}
+}
+
+func TestPrintResultMixedValidationAndStrictPolicy(t *testing.T) {
+	stderr := `AGY_ERROR: {"reason":"VALIDATION_REQUIRED","short_error":"Verify your account to continue (UNSUPPORTED_CLIENT)"}`
+	err := PrintResultError("⚠ Verify your account to continue", stderr)
+	if err == nil {
+		t.Fatal("expected terminal policy denial")
+	}
+	got := pluginabi.AsError(err)
+	if got.Code != "agy_permission_denied" || got.HTTPStatus != http.StatusForbidden || got.Retryable || got.CredentialScoped {
+		t.Fatalf("got %#v, want terminal 403 agy_permission_denied", got)
+	}
+}
+
+func TestClassifyStructuredTOSBeforeLaterValidation(t *testing.T) {
+	previous := config.Current()
+	t.Cleanup(func() { config.Set(previous) })
+	stderr := `AGY_ERROR: {"short_error":"Access denied.","error_code":403,"reason":"TOS_VIOLATION"}
+AGY_ERROR: {"short_error":"Access denied.","error_code":403,"reason":"AI_POLICY_REQUIRED"}
+AGY_ERROR: {"short_error":"Verify your account to continue.","error_code":403,"reason":"VALIDATION_REQUIRED"}`
+	for _, enable := range []bool{true, false} {
+		cfg := config.Default()
+		cfg.AutoDisableTOS = enable
+		config.Set(cfg)
+		for _, err := range []error{ClassifyError(nil, stderr), PrintResultError("", stderr)} {
+			var marker *StructuredTOSError
+			if errors.As(err, &marker) != enable {
+				t.Fatalf("AutoDisableTOS=%v: unexpected structured ToS marker in %v", enable, err)
+			}
+			got := pluginabi.AsError(err)
+			wantCode := "agy_permission_denied"
+			if enable {
+				wantCode = ErrorCodeTOSViolation
+			}
+			if got.Code != wantCode || got.HTTPStatus != http.StatusForbidden || got.Retryable != enable || got.CredentialScoped != enable {
+				t.Fatalf("AutoDisableTOS=%v: got %#v, want 403 %s", enable, got, wantCode)
+			}
+		}
+	}
+}
+
 func TestExtractRetryAfterSecondsJSONFields(t *testing.T) {
 	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	cases := []struct {
