@@ -30,7 +30,7 @@ Google Antigravity
 > **Added in this fork:**
 > - **Split ACP profiles (`acp-thin` vs `acp-fat`)**: `mode: acp` (alias `acp-thin`) stays aligned with upstream (`agy acp` in-memory session reuse, private temp-file staging for oversized prompts, streaming `reasoning_content` from `agent_thought_chunk`, `<function_calls>` tool calls, no persistent disk state, plus the inline `⚠` quota guard). Opt into `mode: acp-fat` for fork extensions: `systemPrompt.append` split (`system_prompt_append`), system-prompt sanitization (`sensitive_*`), persistent `session/resume` (`acp-sessions.json`), soft transcript affinity (`acp-affinity.json` + `X-AGY-ACP-Transcript`), per-account workdir staging (`cpa-stage/`), non-streaming `reasoning_content`, and Magic Context tag stripping.
 > - **Tool-calling & stream reliability**: Verbatim `<function_calls>` (`<invoke>`/`<parameter>`) protocol across all modes with schema-aware scalar/container decoding, tag-format history replay, `tool_choice` enforcement, and terminal stream reconciliation.
-> - **Gemini Google Search (`search_web`)**: Detects `googleSearch` / `google_search` / `googleSearchRetrieval` in untranslated Gemini requests (`OriginalRequest`), allowing `agy`'s built-in `search_web` tool with inline URL citations while keeping filesystem/shell/editor/browser/URL-fetching restricted and isolating ACP sessions.
+> - **Web Search (`search_web`)**: Detects Gemini `googleSearch` / `google_search` / `googleSearchRetrieval` as well as OpenAI (`web_search` / `web_search_*`) and Anthropic (`web_search_20250305`) built-in search tools in `OriginalRequest`, respecting `tool_choice: none` and rejecting unenforceable domain/usage limits with HTTP `400`, while keeping filesystem/shell/editor/browser/URL-fetching restricted and isolating ACP sessions.
 > - **Quota & model metadata**: `X-Antigravity-Quota-{5h,1d,7d}-{Remaining-Fraction,Reset}` response headers, `Retry-After` extraction and runtime group cooldowns (including ACP inline `⚠` warning banners), and populated `ContextLength` / `MaxCompletionTokens` limits for `gemini-*`, `claude-*`, and `gpt-oss-*`.
 > - **Modular layout & Nix toolchain**: `cmd/plugin/` + `internal/` Go package layout, Nix Flake (`nix build`, `nix flake check`, Zig CC portable cross-builds), and Nix-based CI/Release workflows.
 
@@ -39,8 +39,8 @@ Google Antigravity
 
 ## Requirements
 
-- **CLIProxyAPI v8** with dynamic-library plugin support (aligned with `v8.1.19`, negotiating plugin schema up to `v12`; Linux `no-plugin` builds cannot load dynamic plugins)
-- **Official Antigravity CLI** installed and reachable as `agy` (`agy.exe` on Windows), or configured via `binary_path` (banner and retry behavior aligned with `agy` `1.5.25`)
+- **CLIProxyAPI v8** with dynamic-library plugin support (aligned with `v8.1.24`, negotiating plugin schema up to `v13` with `v12` fallback for versionless hosts; Linux `no-plugin` builds cannot load dynamic plugins)
+- **Official Antigravity CLI** installed and reachable as `agy` (`agy.exe` on Windows), or configured via `binary_path` (supports unified OAuth state from `agy` `1.5.30+` as well as legacy logins)
 - **At least one signed-in `agy` account** (see [Accounts & Quotas](docs/accounts-and-quotas.md))
 - Supported platforms: **Linux** (`amd64`, `arm64`), **macOS** (`amd64`, `arm64`), **Windows** (`amd64`, `arm64`)
 - **Docker deployments**: `agy` must be runnable inside the CLIProxyAPI container (installed in the image or mounted at `binary_path`), with the account home persisted in a volume so logins survive container recreation.
@@ -107,7 +107,7 @@ Requests can arrive via `/v1/chat/completions`, `/v1/messages`, or `/v1/response
 ## Documentation
 
 - [Configuration Reference](docs/configuration.md) — all `config.yaml` options, nested `antigravity:` sanitization rules, model aliases, and reasoning effort
-- [Execution Modes & Features](docs/modes-and-features.md) — `print` vs `acp` (`acp-thin`) vs `acp-fat`, oversized prompt staging, conversation resumption/handoff, client-side `tools[]`, Gemini Google Search (`search_web`), and multimodal attachments
+- [Execution Modes & Features](docs/modes-and-features.md) — `print` vs `acp` (`acp-thin`) vs `acp-fat`, oversized prompt staging, conversation resumption/handoff, client-side `tools[]`, web search (`search_web`), and multimodal attachments
 - [Accounts & Quotas](docs/accounts-and-quotas.md) — multi-account setup, routing, management API, quota headers, and runtime cooldowns
 - [Developer Guide](docs/development.md) — codebase layout, Nix & Go build/test commands, CI/Release workflows, and syncing with upstream
 - [Security Policy](SECURITY.md) — process group isolation, binary allowlist, and filesystem guardrails

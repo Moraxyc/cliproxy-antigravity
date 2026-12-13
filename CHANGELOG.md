@@ -4,10 +4,27 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-13
+
+### Added
+
+- OpenAI (`web_search`, `web_search_*`) and Anthropic (`web_search_20250305`) built-in web search tools now enable `agy`'s `search_web` alongside Gemini `googleSearch`, respecting string and object `tool_choice: none` opt-outs. Active search tools declaring `max_uses`, `allowed_domains`, `blocked_domains`, or nested `filters` limits return HTTP `400` `request_scoped` across `execute`, `execute_stream`, and `count_tokens` (#83).
+- Aligned print and ACP multimodal attachment handling (#82):
+  - Current-turn video (`video_url` / `input_video`, including tool-call continuations) routes to `print` mode; historical video before the last non-tool assistant reply stays on ACP.
+  - Print mode stages only current-turn audio, video, and file attachments (with `data:image/` and `https://` images staged in the shared ref-counted `.cliproxy_media` cache), lists staged paths explicitly under `Staged attachments:` and in oversized handoffs, and degrades failed current attachments or missing audio/video data to `[Attachment unavailable]` without dropping text or other attachments.
+  - Cold ACP replays (`acp-thin` and `acp-fat`, split and non-split) re-attach earlier inline (base64/data URL) audio, video, and file blocks, replace earlier remote URLs and undecodable historical inline attachments (including bad historical inline images) with `not reloaded` markers, and preserve the current-turn media boundary across `max_prompt_action: trim`.
+  - Preview builds and `executor.count_tokens` are side-effect-free (no media staging, remote downloads, or held cache refs).
+
 ### Changed
 
-- Negotiated plugin RPC schema version up to `v13` (`plugin.register` / `plugin.reconfigure`) for CLIProxyAPI `v8.1.21` and later, falling back to `v12` when the host reports no schema version so older hosts keep working.
+- Negotiated plugin RPC schema version up to `v13` (`plugin.register` / `plugin.reconfigure`) for CLIProxyAPI `v8.1.21`–`v8.1.24`, falling back to `v12` when the host reports no schema version so older hosts keep working.
 - Prior assistant tool calls without an `id` are replayed in the prompt transcript with a deterministic `call_N` id, and the following id-less tool result carries the same `tool_call_id`, in `print`, `acp` / `acp-thin`, and `acp-fat`. ACP follow-up prompts now replay prior tool calls like the full-prompt builders.
+
+### Fixed
+
+- Recognized accounts signed in with `agy` 1.5.30+ by preferring nonempty `antigravity-oauth-token-unified`, falling back to `antigravity-oauth-token`, ignoring the unified session sidecar, and falling back to `settings.json` rather than a stale legacy email when the unified token has no email (#85).
+- Recovered missing `</parameter>` end tags for complete JSON object/array client tool arguments matching container-only schema kinds, while still rejecting free text, truncated JSON, and unsafe delimiter cases atomically with HTTP `502` `invalid_tool_call` and reason-only logs (#84).
+- Kept mixed HTTP `403` policy denials (such as `AI_POLICY_REQUIRED`, `UNSUPPORTED_CLIENT`, `ACCOUNT_SUSPENDED`, or an earlier `TOS_VIOLATION` record) terminal instead of downgrading them into retryable `validation_required` failover, aligning with CLIProxyAPI `v8.1.24` (#9029).
 
 ## [0.12.0] - 2026-12-09
 
