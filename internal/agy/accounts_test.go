@@ -211,13 +211,56 @@ func TestEnabledAgyHomesUsesHostAuthList(t *testing.T) {
 	}
 }
 
+func TestAgyAccountTokenSelection(t *testing.T) {
+	home := t.TempDir()
+	dir := StateDir(home)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(signedIn bool, email string) {
+		t.Helper()
+		if got := AccountSignedIn(home); got != signedIn {
+			t.Errorf("AccountSignedIn = %v, want %v", got, signedIn)
+		}
+		if got := EmailFromHome(home); got != email {
+			t.Errorf("EmailFromHome = %q, want %q", got, email)
+		}
+	}
+
+	write("antigravity-oauth-token-unified-session", "{}")
+	write("antigravity-oauth-token-unified", "")
+	write("settings.json", `{"email":"settings@example.com"}`)
+	check(false, "settings@example.com")
+
+	signInAccount(t, home, "legacy@example.com")
+	check(true, "legacy@example.com")
+
+	write("antigravity-oauth-token-unified", `{"email":"current@example.com"}`)
+	check(true, "current@example.com")
+
+	write("antigravity-oauth-token-unified", "{}")
+	check(true, "settings@example.com")
+}
+
 func TestEnsureAuthFilesInDirSyncsAccountsDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // default home is not signed in
 	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	authDir := t.TempDir()
 	accountsDir := t.TempDir()
 	signInAccount(t, filepath.Join(accountsDir, "work"), "work@example.com")
-	signInAccount(t, filepath.Join(accountsDir, "personal"), "me@example.com")
+	manualHome := filepath.Join(accountsDir, "account-manual.test")
+	if err := os.MkdirAll(StateDir(manualHome), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(StateDir(manualHome), "antigravity-oauth-token-unified"), []byte(`{"id_token_email":"me@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.MkdirAll(filepath.Join(accountsDir, "not-signed-in"), 0o755)
 
 	cfg := config.Default()
@@ -231,6 +274,11 @@ func TestEnsureAuthFilesInDirSyncsAccountsDir(t *testing.T) {
 	work := files["antigravity-work@example.com.json"]
 	if work == nil || work["type"] != "agy" || work["home"] != filepath.Join(accountsDir, "work") {
 		t.Fatalf("work auth file = %#v", work)
+	}
+
+	manual := files["antigravity-me@example.com.json"]
+	if manual["email"] != "me@example.com" || manual["label"] != "me@example.com" || manual["home"] != manualHome {
+		t.Fatalf("antigravity-me@example.com.json = %#v", manual)
 	}
 
 	// A second sync must not duplicate accounts that already have an auth file.
