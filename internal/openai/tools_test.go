@@ -417,3 +417,76 @@ func TestToolStreamFilterReconcileMalformed(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const start = `<function_calls><invoke name="edit"><parameter name="change">`
+	const end = `</invoke></function_calls>`
+	large := `{"text":"` + strings.Repeat("a", 12*1024) + `"}`
+	for _, tc := range []struct{ name, next, want string }{
+		{"before invoke close", "", `{"change":` + large + `}`},
+		{"before next parameter", `<parameter name="note">ok</parameter>`, `{"change":` + large + `,"note":"ok"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := DecodeToolReply(start+large+"\n"+tc.next+end, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != tc.want {
+				t.Fatalf("expected one recovered call with unchanged arguments; ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+		})
+	}
+}
+
+func TestDecodeToolReplyMixedParameterClosures(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const call = `<invoke name="edit"><parameter name="change">`
+	response := `<function_calls>
+` + call + `{"order":1}</invoke>
+` + call + `{"order":2}</parameter><parameter name="note">  keep spaces  </parameter></invoke>
+` + call + `{"order":3}<parameter name="note">ok</parameter></invoke>
+` + call + `{"order":4}</invoke>
+` + call + `{"order":5}</invoke>
+</function_calls>`
+	want := []string{
+		`{"change":{"order":1}}`,
+		`{"change":{"order":2},"note":"  keep spaces  "}`,
+		`{"change":{"order":3},"note":"ok"}`,
+		`{"change":{"order":4}}`,
+		`{"change":{"order":5}}`,
+	}
+	calls, ok, err := DecodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != len(want) {
+		t.Fatalf("expected %d calls; ok=%v len=%d err=%v", len(want), ok, len(calls), err)
+	}
+	for i, call := range calls {
+		if call.Index != i || call.Function.Name != "edit" || call.Function.Arguments != want[i] {
+			t.Fatalf("call %d: index=%d name=%q args=%s; want edit %s", i, call.Index, call.Function.Name, call.Function.Arguments, want[i])
+		}
+	}
+}
+
+func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const start = `<function_calls><invoke name="edit">`
+	const end = `</invoke></function_calls>`
+	for _, tc := range []struct{ name, params, reason string }{
+		{"truncated large object", `<parameter name="change">{"text":"private` + strings.Repeat("a", 12*1024), "invalid_unclosed_parameter_value"},
+		{"wrong container kind", `<parameter name="change">[]`, "invalid_unclosed_parameter_value"},
+		{"raw text", `<parameter name="note">private`, "invalid_unclosed_parameter_value"},
+		{"duplicate after missing close", `<parameter name="change">{}<parameter name="change">{}</parameter>`, "duplicate_parameter"},
+		{"undeclared after missing close", `<parameter name="change">{}<parameter name="extra">private</parameter>`, "undeclared_parameter"},
+		{"parameter delimiter inside JSON string", `<parameter name="change">{"text":"private <parameter name=\"x\">"}`, "invalid_unclosed_parameter_value"},
+		{"invoke delimiter inside JSON string", `<parameter name="change">{"text":"private </invoke>"}`, "invalid_unclosed_parameter_value"},
+		{"invalid second invoke", `<parameter name="change">{}</invoke><invoke name="edit"><parameter name="change">{`, "invalid_unclosed_parameter_value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := start + tc.params + end
+			if calls, reason := parseToolCallsWithReason(response, tools, ToolNamesFromSpecs(tools)); len(calls) != 0 || reason != tc.reason {
+				t.Fatalf("len=%d reason=%q, want no calls and reason %q", len(calls), reason, tc.reason)
+			}
+			calls, ok, err := DecodeToolReply(response, tools)
+			if len(calls) != 0 || ok || err == nil || pluginabi.AsError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "private") {
+				t.Fatalf("expected sanitized rejection of the entire block; ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+		})
+	}
+}
