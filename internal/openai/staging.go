@@ -185,13 +185,7 @@ func RemoveStagedPrompt(path string) {
 // HandoffHostBoundary returns the trailing host-isolation sentence for staged
 // handoff prompts, keeping client-side tool calls allowed when tools are declared.
 func HandoffHostBoundary(hasTools bool) string {
-	return HandoffHostBoundaryFor(hasTools, false)
-}
-
-// HandoffHostBoundaryFor returns the trailing host-isolation sentence for staged
-// handoff prompts, optionally permitting attached media reads referenced inside the staged file.
-func HandoffHostBoundaryFor(hasTools, hasMedia bool) string {
-	return HandoffHostBoundaryWithSearch(hasTools, hasMedia, false)
+	return HandoffHostBoundaryWithSearch(hasTools, false, false)
 }
 
 // HandoffHostBoundaryWithSearch returns the trailing host-isolation sentence for staged
@@ -201,9 +195,9 @@ func HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch bool) string {
 	if webSearch {
 		if hasMedia {
 			if hasTools {
-				return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the media attachments referenced inside it (and using search_web when current or external information is needed); perform client tool tasks through the client-side tool-calling protocol.\n"
+				return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the paths in the allowed attachment list (and using search_web when current or external information is needed); perform client tool tasks through the client-side tool-calling protocol.\n"
 			}
-			return "Do not modify files, run local commands, or inspect the machine beyond reading that request file and the media attachments referenced inside it; you may use your search_web tool when current or external information is needed.\n"
+			return "Do not modify files, run local commands, or inspect the machine beyond reading that request file and the paths in the allowed attachment list; you may use your search_web tool when current or external information is needed.\n"
 		}
 		if hasTools {
 			return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that file (and using search_web when current or external information is needed); perform client tool tasks through the client-side tool-calling protocol.\n"
@@ -212,9 +206,9 @@ func HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch bool) string {
 	}
 	if hasMedia {
 		if hasTools {
-			return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the media attachments referenced inside it; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
+			return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that request file and the paths in the allowed attachment list; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
 		}
-		return "Do not modify files, run local commands, or inspect the machine beyond reading that request file and the media attachments referenced inside it.\n"
+		return "Do not modify files, run local commands, or inspect the machine beyond reading that request file and the paths in the allowed attachment list.\n"
 	}
 	if hasTools {
 		return "Do not use built-in tools to modify files, run local commands, or inspect this host beyond reading that file; perform all client tasks exclusively through the client-side tool-calling protocol.\n"
@@ -261,22 +255,32 @@ func stagedReadChunks(text string) []readChunk {
 	return chunks
 }
 
-// WriteReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
-func WriteReadPlan(b *strings.Builder, path, text string, hasMedia bool) {
+func WriteAttachmentPaths(b *strings.Builder, heading string, paths []string) {
+	b.WriteString(heading + "\n")
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if !seen[path] {
+			fmt.Fprintf(b, "- %q\n", path)
+			seen[path] = true
+		}
+	}
+}
+
+// WriteReadPlanWithMedia asks for all request-file reads at once.
+func WriteReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []string) {
 	chunks := stagedReadChunks(text)
+	hasMedia := len(mediaPaths) > 0
 	mediaTail := "Do not read any other file."
 	if hasMedia {
-		mediaTail = "You may also read any staged media attachments referenced inside it; do not read any other file."
+		mediaTail = "After reading the request file in full, read only the paths in the allowed attachment list as needed. Do not read any other file."
 	}
 	if len(chunks) > maxReadPlanCalls {
-		if hasMedia {
-			b.WriteString("Read that file in full before answering (use your file-reading tool with offset/limit until you have consumed every line), and you may also read any staged media attachments referenced inside it; do not read any other file.\n")
-		} else {
-			b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
-		}
+		b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. ")
+		b.WriteString(mediaTail)
+		b.WriteByte('\n')
 		return
 	}
-	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. ")
+	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response. If a read still reports a partial read, continue it with the ByteOffset it names. ")
 	b.WriteString(mediaTail)
 	b.WriteByte('\n')
 	for _, c := range chunks {
@@ -288,23 +292,15 @@ func WriteReadPlan(b *strings.Builder, path, text string, hasMedia bool) {
 	}
 }
 
-// FileHandoffPrompt is the short inline prompt sent when the request is staged.
-func FileHandoffPrompt(path, staged string, hasTools bool) string {
-	return FileHandoffPromptFor(path, staged, hasTools, false)
-}
-
-// FileHandoffPromptFor is the short inline prompt sent when the request is staged,
-// keeping outer read guidance aligned with attached media files when hasMedia is true.
-func FileHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
-	return FileHandoffPromptWithSearch(path, staged, hasTools, hasMedia, false)
-}
-
 // FileHandoffPromptWithSearch is the short inline prompt sent when the request is staged,
 // preserving media attachment and web-search guidance.
-func FileHandoffPromptWithSearch(path, staged string, hasTools, hasMedia, webSearch bool) string {
+func FileHandoffPromptWithSearch(path, staged string, hasTools, webSearch bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
-	WriteReadPlan(&b, path, staged, hasMedia)
+	WriteReadPlanWithMedia(&b, path, staged, mediaPaths)
+	if len(mediaPaths) > 0 {
+		WriteAttachmentPaths(&b, "Allowed attachment paths (and no others):", mediaPaths)
+	}
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
@@ -312,27 +308,22 @@ func FileHandoffPromptWithSearch(path, staged string, hasTools, hasMedia, webSea
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString(HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch))
+	b.WriteString(HandoffHostBoundaryWithSearch(hasTools, len(mediaPaths) > 0, webSearch))
 	return b.String()
 }
 
-func FileHandoffPromptSystemSplit(path, staged string, hasTools bool) string {
-	return FileHandoffPromptSystemSplitWithSearch(path, staged, hasTools, false, false)
-}
-
-func FileHandoffPromptSystemSplitFor(path, staged string, hasTools, hasMedia bool) string {
-	return FileHandoffPromptSystemSplitWithSearch(path, staged, hasTools, hasMedia, false)
-}
-
-func FileHandoffPromptSystemSplitWithSearch(path, staged string, hasTools, hasMedia, webSearch bool) string {
+func FileHandoffPromptSystemSplitWithSearch(path, staged string, hasTools, webSearch bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's conversation transcript and latest user request (%d bytes) is stored in the file %s .\n", len(staged), path)
-	WriteReadPlan(&b, path, staged, hasMedia)
+	WriteReadPlanWithMedia(&b, path, staged, mediaPaths)
+	if len(mediaPaths) > 0 {
+		WriteAttachmentPaths(&b, "Allowed attachment paths (and no others):", mediaPaths)
+	}
 	if hasTools {
 		b.WriteString("Follow the system instructions and client-side tool calling instructions already provided in your system prompt: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
 	} else {
 		b.WriteString("Follow the system instructions already provided in your system prompt and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString(HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch))
+	b.WriteString(HandoffHostBoundaryWithSearch(hasTools, len(mediaPaths) > 0, webSearch))
 	return b.String()
 }

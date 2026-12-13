@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -602,17 +603,31 @@ func TestOversizedPrintMediaStagesOnceAndReleasesRefs(t *testing.T) {
 	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
 	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"` + filler + `"},{"type":"video_url","video_url":{"url":"https://cdn.example.com/clip.mp4"}},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
 
-	run, err := PrepareAgyExecutionWithOptions(pluginabi.ExecutorRequest{Model: "agy/default", Payload: payload}, false, true)
+	request := pluginabi.ExecutorRequest{Model: "agy/default", Payload: payload}
+	preview, err := PrepareAgyExecutionWithOptions(request, false, false)
+	if err != nil || fetches != 0 || preview.cleanup != nil || media.ActiveMediaRefCount() != beforeRefs || !strings.Contains(preview.fullPrompt, filler) {
+		t.Fatalf("preview fetched %d times, refs=%d, err=%v", fetches, media.ActiveMediaRefCount(), err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, media.MediaDirName)); !os.IsNotExist(err) {
+		t.Fatalf("preview touched media cache: %v", err)
+	}
+
+	run, err := PrepareAgyExecutionWithOptions(request, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if run.cleanup != nil {
+			run.cleanup()
+		}
+	})
 	if fetches != 1 {
 		t.Fatalf("remote attachment fetched %d times, want 1 (must not re-render oversized prompt)", fetches)
 	}
 	if run.stagedBytes == 0 {
 		t.Fatal("expected oversized print media prompt to be staged")
 	}
-	if !strings.Contains(run.prompt, "staged media attachments referenced inside it") {
+	if !strings.Contains(run.prompt, "Allowed attachment paths (and no others):") {
 		t.Fatalf("outer handoff prompt must permit reading staged media attachments:\n%s", run.prompt)
 	}
 	if got := media.ActiveMediaRefCount(); got != beforeRefs+2 {
@@ -638,7 +653,17 @@ func TestOversizedPrintMediaStagesOnceAndReleasesRefs(t *testing.T) {
 		t.Fatalf("staged file missing media @path mentions:\n%s", stagedText)
 	}
 
+	allowed := "Allowed attachment paths (and no others):\n"
+	for _, line := range strings.Split(stagedText, "\n") {
+		if path, ok := strings.CutPrefix(line, "@"); ok {
+			allowed += fmt.Sprintf("- %q\n", path)
+		}
+	}
+	if !strings.Contains(run.prompt, allowed) || strings.Count(allowed, "\n") != 3 {
+		t.Fatalf("incorrect attachment allowlist: %s", run.prompt)
+	}
 	run.cleanup()
+	run.cleanup = nil
 	if got := media.ActiveMediaRefCount(); got != beforeRefs {
 		t.Fatalf("ActiveMediaRefCount after cleanup = %d, want %d", got, beforeRefs)
 	}

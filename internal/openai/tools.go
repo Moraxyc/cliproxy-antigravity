@@ -74,7 +74,7 @@ func priorToolCallID(call ToolCall, i int) string {
 }
 
 func writePriorToolCalls(b *strings.Builder, raw json.RawMessage) {
-	if len(raw) == 0 || string(raw) == "null" || string(raw) == "[]" {
+	if !HasToolCalls(raw) {
 		return
 	}
 	b.WriteString("Prior assistant tool calls:\n")

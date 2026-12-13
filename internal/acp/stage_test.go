@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -181,13 +182,69 @@ func TestACPStagedAndFollowUpHandoffScopeToolsBoundary(t *testing.T) {
 		t.Fatalf("non-split handoff missing tool-aware boundary:\n%s", handoff)
 	}
 
-	followNoTools := FollowUpHandoffPrompt(stagedPath, staged, false)
+	followNoTools := FollowUpHandoffPromptWithSearch(stagedPath, staged, false, false)
 	if !strings.Contains(followNoTools, openai.HandoffHostBoundary(false)) || strings.Contains(followNoTools, "<function_calls>") {
 		t.Fatalf("follow-up no-tools handoff unexpected:\n%s", followNoTools)
 	}
-	followWithTools := FollowUpHandoffPrompt(stagedPath, staged, true)
+	followWithTools := FollowUpHandoffPromptWithSearch(stagedPath, staged, true, false)
 	if !strings.Contains(followWithTools, openai.HandoffHostBoundary(true)) || strings.Contains(followWithTools, openai.HandoffHostBoundary(false)) || !strings.Contains(followWithTools, "<function_calls>") {
 		t.Fatalf("follow-up with-tools handoff has conflicting boundary or missing <function_calls>:\n%s", followWithTools)
+	}
+}
+
+func TestACPHandoffsListOnlyStagedResourcePaths(t *testing.T) {
+	refuseHistoricalFetches(t)
+	payload := []byte(`{"messages":[
+		{"role":"user","content":[{"type":"input_video","url":"https://example.com/expired.mp4"}]},
+		{"role":"assistant","content":"done"},
+		{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("x", 400) + `"},
+			{"type":"input_file","file_id":"unresolved"},
+			{"type":"image_url","url":"data:image/png;base64,AA=="},
+			{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]}
+	]}`)
+	for _, profile := range []string{"thin", "fat", "fat-split"} {
+		t.Run(profile, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Workdir, cfg.AccountHome = t.TempDir(), t.TempDir()
+			cfg.MaxPromptBytes, cfg.MaxPromptAction = 256, config.PromptActionStage
+			chatReq, err := openai.DecodeRequest(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var blocks []media.PromptBlock
+			var refs []string
+			var stagedPath string
+			if profile == "thin" {
+				cfg.Mode = config.ModeACPThin
+				prev := openai.SetStagingDirOverride(filepath.Join(t.TempDir(), "staging"))
+				defer openai.SetStagingDirOverride(prev)
+				plan := &thinPlan{cfg: cfg, chatReq: chatReq}
+				defer plan.Release()
+				blocks, err = plan.ensureFull()
+				refs = plan.mediaRefs
+				if len(plan.staged) == 1 {
+					stagedPath = plan.staged[0]
+				}
+			} else {
+				cfg.Mode = config.ModeACPFat
+				blocks, _, refs, stagedPath, err = BuildBlocksFor(chatReq, agytypes.Options{}, cfg, profile == "fat-split")
+				defer RemoveStagedPrompt(cfg, stagedPath)
+				defer media.ReleaseRefs(refs)
+			}
+			if err != nil || stagedPath == "" || len(refs) != 1 || len(blocks) != 3 {
+				t.Fatalf("staged=%q blocks=%v refs=%v err=%v", stagedPath, blocks, refs, err)
+			}
+			want := "Allowed attachment paths (and no others):\n- " + strconv.Quote(refs[0]) + "\n"
+			follow := FollowUpHandoffPromptWithSearch(stagedPath, "continued", true, true, refs[0], refs[0])
+			for _, handoff := range []string{blocks[0]["text"].(string), follow} {
+				if !strings.Contains(handoff, want) || strings.Count(handoff, strconv.Quote(refs[0])) != 1 || strings.Contains(handoff, "expired.mp4") {
+					t.Errorf("handoff does not list only the staged resource: %s", handoff)
+				}
+			}
+			if !strings.Contains(follow, "search_web") || !strings.Contains(follow, "<function_calls>") {
+				t.Errorf("follow-up lost tool or search guidance: %s", follow)
+			}
+		})
 	}
 }
 

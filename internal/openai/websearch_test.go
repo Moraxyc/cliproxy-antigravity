@@ -175,7 +175,7 @@ func TestStagedWebSearchPromptKeepsSearchAndSingleFileRead(t *testing.T) {
 			t.Fatalf("%s prompt must allow search_web and still limit reads to the staged file:\n%s", name, staged)
 		}
 	}
-	handoffTools := FileHandoffPromptWithSearch("/tmp/turn-1/prompt.txt", built, true, false, true)
+	handoffTools := FileHandoffPromptWithSearch("/tmp/turn-1/prompt.txt", built, true, true)
 	if !strings.Contains(handoffTools, "search_web") || strings.Contains(handoffTools, "exclusively") {
 		t.Fatalf("staged web-search handoff with client tools must allow search_web:\n%s", handoffTools)
 	}

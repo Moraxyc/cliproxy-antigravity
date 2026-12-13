@@ -14,6 +14,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
 )
@@ -397,10 +398,8 @@ func CachedNativeMapping(cfg config.Config) map[string]string {
 
 func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (agytypes.Options, string) {
 	var chatReq struct {
-		Model    string `json:"model"`
-		Messages []struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"messages,omitempty"`
+		Model           string            `json:"model"`
+		Messages        []openai.Message  `json:"messages,omitempty"`
 		Tools           []json.RawMessage `json:"tools,omitempty"`
 		ToolChoice      any               `json:"tool_choice,omitempty"`
 		ReasoningEffort string            `json:"reasoning_effort,omitempty"`
@@ -492,13 +491,11 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (ag
 	}, requestedModel
 }
 
-// messagesHaveVideo reports whether any message carries a video block.
+// messagesHaveVideo reports whether the current turn carries a video block.
 // agy acp's file tool extracts visual frames only (dropping audio tracks), while
 // print mode attaches @path mentions natively with full video+audio analysis.
-func messagesHaveVideo(messages []struct {
-	Content json.RawMessage `json:"content"`
-}) bool {
-	for _, msg := range messages {
+func messagesHaveVideo(messages []openai.Message) bool {
+	for _, msg := range messages[openai.CurrentTurnStart(messages):] {
 		var blocks []map[string]any
 		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
 			continue

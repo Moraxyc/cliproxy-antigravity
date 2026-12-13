@@ -74,7 +74,12 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 		}
 	}
 	var mediaRefs []string
-	prompt, err := openai.BuildChatPromptWithAttachmentsTracked(chatReq, nativeID, cfg.Workdir, false, nil, &mediaRefs)
+	var prompt string
+	if applyPromptLimit {
+		prompt, err = openai.BuildChatPromptWithAttachmentsTracked(chatReq, nativeID, cfg.Workdir, false, nil, &mediaRefs)
+	} else {
+		prompt, err = openai.BuildChatPromptWithAttachments(chatReq, nativeID, cfg.Workdir, false, nil)
+	}
 	if err != nil {
 		media.ReleaseRefs(mediaRefs)
 		return AgyExecution{}, err
@@ -97,7 +102,6 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 		}
 		// Reuse the already-rendered prompt so remote attachments are never fetched twice.
 		hasTools := opts.HasTools
-		hasMedia := len(mediaRefs) > 0 || openai.RequestHasMedia(chatReq)
 		staged := openai.SanitizeStagedPrompt(openai.WithStagedReadPolicy(prompt))
 		path, writeErr := openai.WritePromptFile(staged)
 		if writeErr != nil {
@@ -105,7 +109,7 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 			return AgyExecution{}, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		pluginabi.HostLog(req.HostCallbackID, "info", fmt.Sprintf("staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModePrint, "prompt_bytes": len(staged), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-		run.prompt = openai.FileHandoffPromptWithSearch(path, staged, hasTools, hasMedia, chatReq.WebSearch)
+		run.prompt = openai.FileHandoffPromptWithSearch(path, staged, hasTools, chatReq.WebSearch, mediaRefs...)
 		run.stagedBytes = len(staged)
 		cleanupSteps = append(cleanupSteps, func() { openai.RemoveStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= config.DefaultMaxPromptBytes {

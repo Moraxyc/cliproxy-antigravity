@@ -2,6 +2,11 @@ package openai
 
 import (
 	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,7 +23,9 @@ func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	}
 
 	// Print mode stages the attachment with @path and uses the media read policy.
-	prompt, err := BuildChatPromptWithAttachments(req, "", workdir, false, nil)
+	var refs []string
+	t.Cleanup(func() { media.ReleaseRefs(refs) })
+	prompt, err := BuildChatPromptWithAttachmentsTracked(req, "", workdir, false, nil, &refs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +73,9 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err := BuildChatPromptWithAttachments(singleReq, "conv-123", t.TempDir(), false, nil)
+	var refs []string
+	t.Cleanup(func() { media.ReleaseRefs(refs) })
+	prompt, err := BuildChatPromptWithAttachmentsTracked(singleReq, "conv-123", t.TempDir(), false, nil, &refs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +87,7 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err = BuildChatPromptWithAttachments(multiReq, "conv-123", t.TempDir(), false, nil)
+	prompt, err = BuildChatPromptWithAttachmentsTracked(multiReq, "conv-123", t.TempDir(), false, nil, &refs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,5 +151,114 @@ func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
 	}
 	if got := media.ActiveMediaRefCount(); got != before {
 		t.Fatalf("untracked build leaked refs: got %d, want %d", got, before)
+	}
+}
+
+type mediaRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f mediaRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPrintMediaPreviewAndSoftFailures(t *testing.T) {
+	workdir := t.TempDir()
+	local := filepath.Join(workdir, "private.png")
+	if err := os.WriteFile(local, []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	beforeRefs := media.ActiveMediaRefCount()
+	var fetches []string
+	previous := media.RemoteFetchClientOverride
+	media.RemoteFetchClientOverride = &http.Client{Transport: mediaRoundTripper(func(r *http.Request) (*http.Response, error) {
+		fetches = append(fetches, r.URL.Path)
+		if r.URL.Path != "/ok.png" {
+			return nil, fmt.Errorf("sensitive test error")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("\x89PNG\r\n\x1a\nimage"))}, nil
+	})}
+	t.Cleanup(func() { media.RemoteFetchClientOverride = previous })
+
+	req, err := DecodeRequest([]byte(fmt.Sprintf(`{"messages":[{"role":"user","content":[
+		{"type":"text","text":"keep this"},
+		{"type":"image_url","url":%q}, {"type":"image_url","url":%q},
+		{"type":"image_url","url":"http://example.com/plain.png"},
+		{"type":"image_url","url":"https://example.com/ok.png"},
+		{"type":"image_url","url":"https://example.com/bad.png?token=private"},
+		{"type":"image_url","url":"data:image/png;base64,AA=="},
+		{"type":"video_url","url":"https://example.com/bad.mp4?token=private"},
+		{"type":"input_video"}, {"type":"input_audio"},
+		{"type":"file","file_id":"f1"}, {"type":"input_file","file_id":"f2"}
+	]}]}`, filepath.ToSlash(local), "file://"+filepath.ToSlash(local))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := BuildChatPromptWithAttachments(req, "", workdir, false, nil)
+	if err != nil || strings.Count(preview, "[Attached image]") != 6 || len(fetches) != 0 || media.ActiveMediaRefCount() != beforeRefs {
+		t.Fatalf("preview=%q fetches=%v refs=%d err=%v", preview, fetches, media.ActiveMediaRefCount(), err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, media.MediaDirName)); !os.IsNotExist(err) {
+		t.Fatalf("preview touched media cache: %v", err)
+	}
+	var refs []string
+	defer func() { media.ReleaseRefs(refs) }()
+	prompt, err := BuildChatPromptWithAttachmentsTracked(req, "", workdir, false, nil, &refs)
+	if err != nil || len(refs) != 2 || strings.Join(fetches, ",") != "/ok.png,/bad.png,/bad.mp4" {
+		t.Fatalf("prompt=%q refs=%v fetches=%v err=%v", prompt, refs, fetches, err)
+	}
+	if !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "Staged attachments:\n") || strings.Count(prompt, "[Attachment unavailable]") != 7 || media.ActiveMediaRefCount() != beforeRefs+2 {
+		t.Fatalf("unexpected print prompt or cache state: %q", prompt)
+	}
+	for _, ref := range refs {
+		if filepath.Dir(ref) != filepath.Join(workdir, media.MediaDirName) || filepath.Ext(ref) != ".png" || !strings.Contains(prompt, fmt.Sprintf("- %q\n", ref)) {
+			t.Errorf("image not listed under the private cache: %q", ref)
+		}
+		if _, err := os.Stat(ref); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, secret := range []string{"private.png", "example.com", "sensitive test error", "token=private", "file_id"} {
+		if strings.Contains(prompt, secret) {
+			t.Errorf("print prompt leaked %q", secret)
+		}
+	}
+}
+
+func TestPrintMediaHistoryAndNativeToolContinuation(t *testing.T) {
+	workdir := t.TempDir()
+	previous := media.RemoteFetchClientOverride
+	media.RemoteFetchClientOverride = &http.Client{Transport: mediaRoundTripper(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected fetch: %s", r.URL)
+		return nil, fmt.Errorf("unexpected fetch")
+	})}
+	t.Cleanup(func() { media.RemoteFetchClientOverride = previous })
+	req, err := DecodeRequest([]byte(`{"messages":[
+		{"role":"user","content":[
+			{"type":"input_audio","input_audio":{"data":"AA==","format":"pcm16"}},
+			{"type":"file","file":{"file_url":"https://example.com/old.pdf"}},
+			{"type":"input_video","url":"https://example.com/old.mp4"},
+			{"type":"image_url","url":"https://example.com/old.png"},
+			{"type":"image_url","url":"data:image/png;base64,AA=="}]},
+		{"role":" Assistant ","tool_calls":[ ],"content":"noted"},
+		{"role":"user","content":[{"type":"input_video","input_video":{"data":"AA=="}}]},
+		{"role":"assistant","tool_calls":[{"id":"call1","type":"function","function":{"name":"look","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call1","content":"tool result"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refs []string
+	defer func() { media.ReleaseRefs(refs) }()
+	prompt, err := BuildChatPromptWithAttachmentsTracked(req, "", workdir, false, nil, &refs)
+	if err != nil || len(refs) != 2 {
+		t.Fatalf("refs=%v prompt=%q err=%v", refs, prompt, err)
+	}
+	for _, want := range []string{"[Earlier image not reloaded]", "[Earlier audio attachment not reloaded]", "[Earlier video attachment not reloaded]", "[Earlier file attachment not reloaded]", "[Attached image:", "[Attached video]\n@", "tool result"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q: %s", want, prompt)
+		}
+	}
+	var resumedRefs []string
+	defer func() { media.ReleaseRefs(resumedRefs) }()
+	resumed, err := BuildChatPromptWithAttachmentsTracked(req, "native-id", workdir, false, nil, &resumedRefs)
+	if err != nil || len(resumedRefs) != 0 || resumed != "--- message 1 role=tool tool_call_id=call1 ---\ntool result\n" {
+		t.Fatalf("resumed=%q refs=%v err=%v", resumed, resumedRefs, err)
 	}
 }

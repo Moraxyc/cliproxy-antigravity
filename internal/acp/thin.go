@@ -46,7 +46,7 @@ type thinPlan struct {
 }
 
 // applyPromptLimit rejects or stages text over max_prompt_bytes: agy acp drops the tail of long inline input.
-func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (string, int, error) {
+func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool, mediaPaths []string) (string, int, error) {
 	limit := p.cfg.MaxPromptBytes
 	if limit <= 0 || len(text) <= limit {
 		return text, 0, nil
@@ -60,7 +60,6 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 		return "", 0, openai.PromptTooLargeError(len(text), limit, messages, toolCount)
 	}
 	hasTools := toolCount > 0
-	hasMedia := openai.RequestHasMedia(p.chatReq)
 	if !followUp {
 		text = openai.WithStagedReadPolicy(text)
 	}
@@ -72,9 +71,9 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool) (s
 	p.staged = append(p.staged, path)
 	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
 	if followUp {
-		return FollowUpHandoffPromptWithSearch(path, staged, hasTools, hasMedia, p.chatReq.WebSearch), len(staged), nil
+		return FollowUpHandoffPromptWithSearch(path, staged, hasTools, p.chatReq.WebSearch, mediaPaths...), len(staged), nil
 	}
-	return openai.FileHandoffPromptWithSearch(path, staged, hasTools, hasMedia, p.chatReq.WebSearch), len(staged), nil
+	return openai.FileHandoffPromptWithSearch(path, staged, hasTools, p.chatReq.WebSearch, mediaPaths...), len(staged), nil
 }
 
 func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {
@@ -94,7 +93,7 @@ func buildThinBlocks(p *thinPlan) ([]media.PromptBlock, []string, int, error) {
 			prompt = trimmed
 		}
 	}
-	prompt, stagedBytes, err := p.applyPromptLimit(prompt, len(p.chatReq.Messages), false)
+	prompt, stagedBytes, err := p.applyPromptLimit(prompt, len(p.chatReq.Messages), false, media.PathsFromBlocks(attachments))
 	if err != nil {
 		media.ReleaseRefs(media.PathsFromBlocks(attachments))
 		return nil, nil, 0, err
@@ -197,7 +196,7 @@ func (p *thinPlan) planFollowUp(conv *Conv, last int, note string) error {
 	text, err := openai.BuildFollowUpPromptWithSearch(following, len(p.tools) > 0, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, openai.ToolChoiceDirective{})
 	stagedBytes := 0
 	if err == nil {
-		text, stagedBytes, err = p.applyPromptLimit(note+text, len(following), true)
+		text, stagedBytes, err = p.applyPromptLimit(note+text, len(following), true, media.PathsFromBlocks(attachments))
 	}
 	if err != nil {
 		media.ReleaseRefs(media.PathsFromBlocks(attachments))

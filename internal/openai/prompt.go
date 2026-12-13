@@ -1,14 +1,10 @@
 package openai
 
 import (
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
@@ -23,15 +19,15 @@ const (
 	BridgeReadPolicy            = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	BridgeReadPolicyStaged      = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
 	BridgeReadPolicyHybrid      = "You have no filesystem, shell, network, or editor tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Never leave the reply empty.\n\n"
-	BridgeReadPolicyMedia       = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
-	BridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. Answer from them, and never leave the reply empty.\n\n"
+	BridgeReadPolicyMedia       = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths listed under Staged attachments: or provided as linked attachments and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
+	BridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths listed under Staged attachments: or provided as linked attachments, and nothing else. Answer from them, and never leave the reply empty.\n\n"
 	BridgeReadPolicyHybridMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment, and do not read files except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. Never leave the reply empty.\n\n"
 
 	BridgeReadPolicyWithTools            = "You have no built-in filesystem, shell, network, or editor tools on this host: do not use built-in tools to read or modify files, run local commands, or inspect this host. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeReadPolicyStagedWithTools      = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeReadPolicyHybridWithTools      = "You have no built-in filesystem, shell, network, or editor tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
-	BridgeReadPolicyMediaWithTools       = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller attached one or more media files; use your built-in file-reading tool only for the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
-	BridgeReadPolicyStagedMediaWithTools = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and any attachment paths named inside it, and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeReadPolicyMediaWithTools       = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller attached one or more media files; use your built-in file-reading tool only for the attachment paths listed under Staged attachments: or provided as linked attachments and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeReadPolicyStagedMediaWithTools = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and any attachment paths listed under Staged attachments: or provided as linked attachments, and nothing else. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeReadPolicyHybridMediaWithTools = "You have no built-in shell, editor, or network tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. Perform all client tasks exclusively through the client-side tools declared below, and never leave the reply empty.\n\n"
 
 	WebSearchAllowance = "Web search is enabled: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on. "
@@ -40,15 +36,15 @@ const (
 	BridgeSearchPolicy            = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not read files, run commands, or inspect the environment. " + WebSearchAllowance + "Answer from the conversation text and those search results, and never leave the reply empty.\n\n"
 	BridgeSearchPolicyStaged      = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
 	BridgeSearchPolicyHybrid      = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment, and do not read files unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). " + WebSearchAllowance + "Never leave the reply empty.\n\n"
-	BridgeSearchPolicyMedia       = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
-	BridgeSearchPolicyStagedMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+	BridgeSearchPolicyMedia       = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths listed under Staged attachments: or provided as linked attachments and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
+	BridgeSearchPolicyStagedMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths listed under Staged attachments: or provided as linked attachments, and nothing else. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
 	BridgeSearchPolicyHybridMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment, and do not read files except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. " + WebSearchAllowance + "Never leave the reply empty.\n\n"
 
 	BridgeSearchPolicyWithTools            = "You have no built-in filesystem, shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to read or modify files, run local commands, or inspect this host. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeSearchPolicyStagedWithTools      = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeSearchPolicyHybridWithTools      = "You have no built-in filesystem, shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools unless a user turn explicitly names a single staged request file (read only that file in full and nothing else). " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
-	BridgeSearchPolicyMediaWithTools       = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller attached one or more media files; use your built-in file-reading tool only for the attachment paths named in the [Attached ...] markers or linked attachments and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
-	BridgeSearchPolicyStagedMediaWithTools = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and any attachment paths named inside it, and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyMediaWithTools       = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller attached one or more media files; use your built-in file-reading tool only for the attachment paths listed under Staged attachments: or provided as linked attachments and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
+	BridgeSearchPolicyStagedMediaWithTools = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host. The caller will name exactly one staged request file; use your built-in file-reading tool to read only that file in full and any attachment paths listed under Staged attachments: or provided as linked attachments, and nothing else. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
 	BridgeSearchPolicyHybridMediaWithTools = "You have no built-in shell, editor, browser, or URL-fetching tools on this host: do not use built-in tools to modify files, run local commands, or inspect this host, and do not use built-in file-reading tools except for the staged attachment paths attached to this conversation or a single staged request file named by a user turn. " + WebSearchAllowance + "Perform all client tool tasks through the client-side tools declared below, and never leave the reply empty.\n\n"
 )
 
@@ -172,42 +168,26 @@ func ApplyStagedReadPolicyFor(prompt string, hasTools, hasMedia bool) string {
 	return WithStagedReadPolicy(prompt)
 }
 
-func messageHasMediaBlocks(raw json.RawMessage) bool {
-	if len(raw) == 0 || raw[0] != '[' {
+func HasToolCalls(raw json.RawMessage) bool {
+	if len(raw) == 0 {
 		return false
 	}
-	var blocks []map[string]any
-	if json.Unmarshal(raw, &blocks) != nil {
-		return false
-	}
-	for _, block := range blocks {
-		kind, _ := block["type"].(string)
-		switch kind {
-		case "input_audio", "video_url", "input_video", "file", "input_file":
-			return true
-		}
-	}
-	return false
+	var calls []json.RawMessage
+	return json.Unmarshal(raw, &calls) != nil || len(calls) != 0
 }
 
-// MessagesHaveMedia reports whether any message carries an audio, video, or file block.
-func MessagesHaveMedia(messages []Message) bool {
-	for _, msg := range messages {
-		if messageHasMediaBlocks(msg.Content) {
-			return true
+func CurrentTurnStart(messages []Message) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") && !HasToolCalls(messages[i].ToolCalls) {
+			return i + 1
 		}
 	}
-	return false
-}
-
-// RequestHasMedia reports whether the request carries an audio, video, or file block.
-func RequestHasMedia(req CompletionRequest) bool {
-	return MessagesHaveMedia(req.Messages)
+	return 0
 }
 
 // BuildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
-// Auxiliary print-mode builds do not keep staged media refs pinned.
+// With nil attachments this is a preview: no media is fetched or staged.
 func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock) (string, error) {
 	return BuildChatPromptWithAttachmentsTracked(req, convID, workdir, staged, attachments, nil)
 }
@@ -216,27 +196,17 @@ func BuildChatPromptWithAttachments(req CompletionRequest, convID, workdir strin
 // attachments is nil (print mode) and mediaRefs is non-nil, records staged media
 // paths whose cache references remain held until the caller releases them.
 func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, mediaRefs *[]string) (string, error) {
+	return RenderChatPromptWithTurnStart(req, convID, workdir, staged, attachments, mediaRefs, CurrentTurnStart(req.Messages))
+}
+
+func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, mediaRefs *[]string, turnStart int) (string, error) {
 	messages := req.Messages
 	if convID != "" {
-		// When resuming an existing conversation, only include messages after the last
-		// assistant response to avoid duplicating history already stored in agy's session.
-		if lastAssistantIdx := LastAssistantIndex(messages); lastAssistantIdx >= 0 && lastAssistantIdx < len(messages)-1 {
-			messages = messages[lastAssistantIdx+1:]
+		// The native session already saw the last assistant message, even if it called tools.
+		if i := LastAssistantIndex(messages); i >= 0 && i+1 < len(messages) {
+			messages = messages[i+1:]
+			turnStart = max(0, turnStart-i-1)
 		}
-	}
-
-	hasMedia := MessagesHaveMedia(messages)
-
-	// For a single user message in a resumed conversation without tools or web search, pass the content directly.
-	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
-		content, err := messageContentWithMediaRefs(messages[0].Content, workdir, attachments, mediaRefs)
-		if err != nil {
-			return "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
-		}
-		if hasMedia {
-			content = ReadPolicyFor(staged, false, true) + content
-		}
-		return content, nil
 	}
 
 	tc, err := ParseToolChoice(req.ToolChoice, req.Tools)
@@ -248,17 +218,34 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 		tools = nil
 	}
 	hasTools := len(tools) > 0
-	var b strings.Builder
-	if convID == "" {
-		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
-		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		b.WriteString(ReadPolicyWithSearch(staged, hasTools, hasMedia, req.WebSearch))
-	} else if hasMedia {
-		// Override an earlier turn's no-read policy so agy can read newly attached media.
-		b.WriteString(ReadPolicyWithSearch(staged, hasTools, true, req.WebSearch))
-	} else if req.WebSearch {
-		b.WriteString(WebSearchTurnNote)
+	prefix := func() string {
+		var b strings.Builder
+		printPaths := attachments == nil && mediaRefs != nil && len(*mediaRefs) > 0
+		hasMedia := printPaths || hasResourceLinks(attachments)
+		if convID == "" {
+			b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
+			b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
+			b.WriteString(ReadPolicyWithSearch(staged, hasTools, hasMedia, req.WebSearch))
+		} else if hasMedia {
+			b.WriteString(ReadPolicyWithSearch(staged, hasTools, true, req.WebSearch))
+		} else if req.WebSearch {
+			b.WriteString(WebSearchTurnNote)
+		}
+		if printPaths {
+			WriteAttachmentPaths(&b, "Staged attachments:", *mediaRefs)
+			b.WriteByte('\n')
+		}
+		return b.String()
 	}
+	if convID != "" && len(messages) == 1 && CanonRole(messages[0].Role) == "user" && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && !HasToolCalls(messages[0].ToolCalls) {
+		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, true)
+		if err != nil {
+			return "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
+		}
+		return prefix() + content, nil
+	}
+
+	var b strings.Builder
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
@@ -271,7 +258,7 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 		if role == "" {
 			role = "user"
 		}
-		content, err := messageContentWithMediaRefs(msg.Content, workdir, attachments, mediaRefs)
+		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, i >= turnStart)
 		if err != nil {
 			return "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -306,7 +293,11 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 		b.WriteString(directive)
 	}
 
-	return b.String(), nil
+	return prefix() + b.String(), nil
+}
+
+func hasResourceLinks(attachments *[]media.PromptBlock) bool {
+	return attachments != nil && len(media.PathsFromBlocks(*attachments)) > 0
 }
 
 func messageHasAttachments(raw json.RawMessage) bool {
@@ -331,6 +322,10 @@ func messageHasAttachments(raw json.RawMessage) bool {
 // system/developer messages into systemPrompt (for ACP _meta.antigravity.systemPrompt.append)
 // while keeping the conversation transcript and attachments in userPrompt.
 func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]media.PromptBlock) (string, string, error) {
+	return RenderChatPromptSplitWithTurnStart(req, workdir, attachments, CurrentTurnStart(req.Messages))
+}
+
+func RenderChatPromptSplitWithTurnStart(req CompletionRequest, workdir string, attachments *[]media.PromptBlock, turnStart int) (string, string, error) {
 	splitIdx := 0
 	for splitIdx < len(req.Messages) {
 		msg := req.Messages[splitIdx]
@@ -338,7 +333,7 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		if role != "system" && role != "developer" {
 			break
 		}
-		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+		if HasToolCalls(msg.ToolCalls) {
 			break
 		}
 		if messageHasAttachments(msg.Content) {
@@ -359,16 +354,28 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		tools = nil
 	}
 	hasTools := len(tools) > 0
+	remaining := req.Messages[splitIdx:]
+	directive := ToolChoiceInstruction(tc, hasTools)
+	contents := make([]string, len(remaining))
+	for i, msg := range remaining {
+		content, err := messageContent(msg.Content, workdir, attachments, nil, splitIdx+i >= turnStart)
+		if err != nil {
+			return "", "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", splitIdx+i+1, err), http.StatusBadRequest)
+		}
+		contents[i] = content
+	}
+
 	var sysB strings.Builder
 	sysB.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
-	sysB.WriteString(HybridReadPolicyWithSearch(hasTools, RequestHasMedia(req), req.WebSearch))
+	sysB.WriteString(HybridReadPolicyWithSearch(hasTools, hasResourceLinks(attachments), req.WebSearch))
 	if hasTools {
 		WriteToolInstruction(&sysB, tools)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := MessageContent(msg.Content, workdir, nil)
 		if err != nil {
+			media.ReleaseAndClearAttachments(attachments)
 			return "", "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
 		if content == "" {
@@ -381,30 +388,12 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		sysB.WriteString("\n\n")
 	}
 
-	remaining := req.Messages[splitIdx:]
-	directive := ToolChoiceInstruction(tc, hasTools)
-	if len(remaining) == 1 && CanonRole(remaining[0].Role) == "user" && remaining[0].ToolCallID == "" && (len(remaining[0].ToolCalls) == 0 || string(remaining[0].ToolCalls) == "null" || string(remaining[0].ToolCalls) == "[]") {
-		content, err := MessageContent(remaining[0].Content, workdir, attachments)
-		if err != nil {
-			return "", "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", splitIdx+1, err), http.StatusBadRequest)
-		}
-		if !StartsWithSlash(content) {
-			if directive != "" {
-				content = strings.TrimRight(content, "\n") + "\n\n" + directive
-			}
-			return strings.TrimRight(sysB.String(), "\n"), content, nil
-		}
-		var wrapped strings.Builder
-		wrapped.WriteString("--- message 1 role=user ---\n")
-		wrapped.WriteString(content)
-		if !strings.HasSuffix(content, "\n") {
-			wrapped.WriteByte('\n')
-		}
+	if len(remaining) == 1 && CanonRole(remaining[0].Role) == "user" && remaining[0].ToolCallID == "" && !HasToolCalls(remaining[0].ToolCalls) && !StartsWithSlash(contents[0]) {
+		content := contents[0]
 		if directive != "" {
-			wrapped.WriteByte('\n')
-			wrapped.WriteString(directive)
+			content = strings.TrimRight(content, "\n") + "\n\n" + directive
 		}
-		return strings.TrimRight(sysB.String(), "\n"), wrapped.String(), nil
+		return strings.TrimRight(sysB.String(), "\n"), content, nil
 	}
 
 	var userB strings.Builder
@@ -413,10 +402,7 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 		if role == "" {
 			role = "user"
 		}
-		content, err := MessageContent(msg.Content, workdir, attachments)
-		if err != nil {
-			return "", "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", splitIdx+i+1, err), http.StatusBadRequest)
-		}
+		content := contents[i]
 		userB.WriteString("--- message ")
 		userB.WriteString(fmt.Sprintf("%d", i+1))
 		userB.WriteString(" role=")
@@ -488,28 +474,21 @@ func BuildFollowUpPromptWithChoice(messages []Message, hasTools bool, workdir st
 func BuildFollowUpPromptWithSearch(messages []Message, hasTools, webSearch bool, workdir string, attachments *[]media.PromptBlock, tc ToolChoiceDirective) (string, error) {
 	directive := ToolChoiceInstruction(tc, hasTools)
 	allowToolsThisTurn := hasTools && tc.Mode != "none"
-	hasMedia := MessagesHaveMedia(messages)
-	if !hasTools && directive == "" && len(messages) == 1 && CanonRole(messages[0].Role) == "user" {
-		content, err := MessageContent(messages[0].Content, workdir, attachments)
-		if err != nil {
-			return "", err
+	prefix := func() string {
+		if hasResourceLinks(attachments) {
+			return ReadPolicyWithSearch(false, allowToolsThisTurn, true, webSearch)
 		}
-		if hasMedia {
-			content = ReadPolicyWithSearch(false, false, true, webSearch) + content
-		}
-		// Never pass a bare "/" message to agy acp, which has no --disable-slash-commands flag.
-		if !StartsWithSlash(content) {
-			return content, nil
-		}
+		return ""
 	}
 	var b strings.Builder
-	if hasMedia {
-		b.WriteString(ReadPolicyWithSearch(false, allowToolsThisTurn, true, webSearch))
-	}
 	for i, msg := range messages {
 		content, err := MessageContent(msg.Content, workdir, attachments)
 		if err != nil {
 			return "", fmt.Errorf("message %d: %w", i+1, err)
+		}
+		// Never pass a bare slash command to agy ACP.
+		if !hasTools && directive == "" && len(messages) == 1 && CanonRole(msg.Role) == "user" && !StartsWithSlash(content) {
+			return prefix() + content, nil
 		}
 		b.WriteString("--- message role=" + CanonRole(msg.Role))
 		if msg.Name != "" {
@@ -537,73 +516,14 @@ func BuildFollowUpPromptWithSearch(messages []Message, hasTools, webSearch bool,
 		}
 		b.WriteString(directive)
 	}
-	return b.String(), nil
-}
-
-func stageImage(dataURLOrPath string, workdir string) (string, error) {
-	dataURLOrPath = strings.TrimSpace(dataURLOrPath)
-	if dataURLOrPath == "" {
-		return "", fmt.Errorf("empty image URL or path")
-	}
-	if strings.HasPrefix(dataURLOrPath, "file://") {
-		return strings.TrimPrefix(dataURLOrPath, "file://"), nil
-	}
-	if filepath.IsAbs(dataURLOrPath) {
-		if _, err := os.Stat(dataURLOrPath); err == nil {
-			return dataURLOrPath, nil
-		}
-	}
-
-	if strings.HasPrefix(dataURLOrPath, "data:image/") {
-		commaIdx := strings.IndexByte(dataURLOrPath, ',')
-		if commaIdx < 0 {
-			return "", fmt.Errorf("invalid data URL: missing comma")
-		}
-		header := dataURLOrPath[:commaIdx]
-		encodedData := dataURLOrPath[commaIdx+1:]
-
-		subtype := "png"
-		if strings.Contains(header, "image/jpeg") || strings.Contains(header, "image/jpg") {
-			subtype = "jpg"
-		} else if strings.Contains(header, "image/webp") {
-			subtype = "webp"
-		} else if strings.Contains(header, "image/gif") {
-			subtype = "gif"
-		}
-
-		rawBytes, err := base64.StdEncoding.DecodeString(encodedData)
-		if err != nil {
-			return "", fmt.Errorf("failed to decode base64 image: %w", err)
-		}
-
-		cacheDir := filepath.Join(os.TempDir(), "cliproxy_images")
-		if workdir != "" {
-			cacheDir = filepath.Join(workdir, ".cliproxy_cache", "images")
-		}
-		if err := os.MkdirAll(cacheDir, 0700); err != nil {
-			return "", fmt.Errorf("failed to create image cache directory: %w", err)
-		}
-
-		hash := sha256.Sum256(rawBytes)
-		filename := fmt.Sprintf("img_%s.%s", hex.EncodeToString(hash[:8]), subtype)
-		targetPath := filepath.Join(cacheDir, filename)
-
-		if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-			if err := os.WriteFile(targetPath, rawBytes, 0600); err != nil {
-				return "", fmt.Errorf("failed to write cached image: %w", err)
-			}
-		}
-		return targetPath, nil
-	}
-
-	return dataURLOrPath, nil
+	return prefix() + b.String(), nil
 }
 
 func MessageContent(raw json.RawMessage, workdir string, attachments *[]media.PromptBlock) (string, error) {
-	return messageContentWithMediaRefs(raw, workdir, attachments, nil)
+	return messageContent(raw, workdir, attachments, nil, true)
 }
 
-func messageContentWithMediaRefs(raw json.RawMessage, workdir string, attachments *[]media.PromptBlock, mediaRefs *[]string) (string, error) {
+func messageContent(raw json.RawMessage, workdir string, attachments *[]media.PromptBlock, mediaRefs *[]string, currentTurn bool) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
 	}
@@ -643,38 +563,70 @@ func messageContentWithMediaRefs(raw json.RawMessage, workdir string, attachment
 				imgURL = strURL
 			}
 
-			if imgURL != "" {
-				if attachments != nil {
-					imgBlock, err := media.ImageBlock(imgURL)
-					if err != nil {
-						media.ReleaseAndClearAttachments(attachments)
-						return "", err
+			imgURL = strings.TrimSpace(imgURL)
+			if imgURL == "" {
+				continue
+			}
+			const earlierImage = "[Earlier image not reloaded]"
+			if !currentTurn && !strings.HasPrefix(imgURL, "data:") {
+				parts = append(parts, earlierImage)
+				continue
+			}
+			if attachments != nil {
+				imgBlock, err := media.ImageBlock(imgURL)
+				if err != nil {
+					if !currentTurn {
+						parts = append(parts, earlierImage)
+						continue
 					}
-					*attachments = append(*attachments, imgBlock)
-					parts = append(parts, "[Attached image]")
+					media.ReleaseAndClearAttachments(attachments)
+					return "", err
+				}
+				*attachments = append(*attachments, imgBlock)
+				parts = append(parts, "[Attached image]")
+				continue
+			}
+			if mediaRefs == nil {
+				parts = append(parts, "[Attached image]")
+				continue
+			}
+			stagedPath, err := media.StagePrintImage(imgURL, workdir, keepPaths(*mediaRefs))
+			if err != nil {
+				parts = append(parts, "[Attachment unavailable]")
+				continue
+			}
+			*mediaRefs = append(*mediaRefs, stagedPath)
+			parts = append(parts, fmt.Sprintf("[Attached image: %s (inspect this image file to answer the request)]", stagedPath))
+		case "input_audio", "video_url", "input_video", "file", "input_file":
+			earlier := "[Earlier " + media.MediaKindLabel(kind) + " attachment not reloaded]"
+			if !currentTurn && (attachments == nil || !media.IsInlineMediaBlock(block)) {
+				parts = append(parts, earlier)
+				continue
+			}
+			if attachments == nil {
+				if mediaRefs == nil {
 					continue
 				}
-				stagedPath, err := stageImage(imgURL, workdir)
-				if err != nil {
-					return "", fmt.Errorf("staging image: %w", err)
-				}
-				parts = append(parts, fmt.Sprintf("[Attached image: %s (inspect this image file to answer the request)]", stagedPath))
-			}
-		case "input_audio", "video_url", "input_video", "file", "input_file":
-			if attachments == nil {
 				mention, label, err := media.PrintMediaMention(block, workdir, mediaRefs)
+				if errors.Is(err, media.ErrMissingData) && (kind == "file" || kind == "input_file") {
+					continue
+				}
 				if err != nil {
-					return "", fmt.Errorf("staging %s attachment: %w", kind, err)
+					parts = append(parts, "[Attachment unavailable]")
+					continue
 				}
 				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue
 			}
-			requestKeep := map[string]bool{}
-			for _, p := range media.PathsFromBlocks(*attachments) {
-				requestKeep[p] = true
+			link, label, err := media.MediaBlock(block, workdir, keepPaths(media.PathsFromBlocks(*attachments)))
+			if errors.Is(err, media.ErrMissingData) && (kind == "file" || kind == "input_file") {
+				continue
 			}
-			link, label, err := media.MediaBlock(block, workdir, requestKeep)
 			if err != nil {
+				if !currentTurn {
+					parts = append(parts, earlier)
+					continue
+				}
 				media.ReleaseAndClearAttachments(attachments)
 				return "", err
 			}
@@ -687,4 +639,12 @@ func messageContentWithMediaRefs(raw json.RawMessage, workdir string, attachment
 		}
 	}
 	return strings.Join(parts, "\n"), nil
+}
+
+func keepPaths(paths []string) map[string]bool {
+	keep := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		keep[path] = true
+	}
+	return keep
 }

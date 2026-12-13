@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -36,6 +37,8 @@ const (
 	TempEvictAfter = 10 * time.Minute
 	pcm16Rate      = 16000
 )
+
+var ErrMissingData = errors.New("attachment has no data")
 
 var (
 	mediaCacheMu   sync.Mutex
@@ -188,34 +191,29 @@ func stageMediaBlock(block map[string]any, workdir string, requestKeep map[strin
 		audio, _ := block["input_audio"].(map[string]any)
 		encoded, _ := audio["data"].(string)
 		format, _ := audio["format"].(string)
-		if data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(encoded)); err != nil {
-			return "", "", fmt.Errorf("invalid base64 audio: %w", err)
+		encoded = strings.TrimSpace(encoded)
+		if encoded == "" {
+			return "", "", ErrMissingData
 		}
-		mimeType = SniffMediaType(data, "audio/"+format)
+		if strings.HasPrefix(encoded, "data:") {
+			data, mimeType, err = decodeMediaRef(encoded, "audio/"+format)
+		} else {
+			data, err = base64.StdEncoding.DecodeString(encoded)
+			mimeType = SniffMediaType(data, "audio/"+format)
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("invalid audio attachment: %w", err)
+		}
 		if strings.EqualFold(format, "pcm16") && mimeType == "audio/pcm16" {
 			data, mimeType = wavFromPCM16(data), "audio/wav"
 		}
 	case "video_url", "input_video":
-		ref := nestedString(block, "video_url", "url")
-		if ref == "" {
-			ref, _ = block["url"].(string)
-		}
-		if ref == "" {
-			ref, _ = block["video_url"].(string)
-		}
-		if data, mimeType, err = decodeMediaRef(ref, "video/mp4"); err != nil {
+		if data, mimeType, err = decodeMediaRef(MediaBlockRef(block), "video/mp4"); err != nil {
 			return "", "", err
 		}
 	case "file", "input_file":
-		ref := nestedString(block, "file", "file_data")
-		if ref == "" {
-			ref, _ = block["file_data"].(string)
-		}
-		if ref == "" {
-			ref = nestedString(block, "file", "file_url")
-		}
 		name = nestedString(block, "file", "filename")
-		if data, mimeType, err = decodeMediaRef(ref, mimeFromName(name)); err != nil {
+		if data, mimeType, err = decodeMediaRef(MediaBlockRef(block), mimeFromName(name)); err != nil {
 			return "", "", err
 		}
 	default:
@@ -237,6 +235,70 @@ func stageMediaBlock(block map[string]any, workdir string, requestKeep map[strin
 	return path, mimeType, nil
 }
 
+func MediaBlockRef(block map[string]any) string {
+	kind, _ := block["type"].(string)
+	var refs []string
+	switch kind {
+	case "video_url", "input_video":
+		url, _ := block["url"].(string)
+		videoURL, _ := block["video_url"].(string)
+		refs = []string{nestedString(block, "video_url", "url"), nestedString(block, "input_video", "url"), nestedString(block, "input_video", "data"), url, videoURL}
+	case "file", "input_file":
+		data, _ := block["file_data"].(string)
+		refs = []string{nestedString(block, "file", "file_data"), data, nestedString(block, "file", "file_url")}
+	}
+	for _, ref := range refs {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			return ref
+		}
+	}
+	return ""
+}
+
+func IsInlineMediaBlock(block map[string]any) bool {
+	if block["type"] == "input_audio" {
+		return true
+	}
+	ref := strings.ToLower(MediaBlockRef(block))
+	return ref != "" && !strings.HasPrefix(ref, "http://") && !strings.HasPrefix(ref, "https://")
+}
+
+func MediaKindLabel(kind string) string {
+	switch kind {
+	case "input_audio":
+		return "audio"
+	case "video_url", "input_video":
+		return "video"
+	default:
+		return "file"
+	}
+}
+
+func StagePrintImage(ref, workdir string, requestKeep map[string]bool) (string, error) {
+	ref = strings.TrimSpace(ref)
+	var data []byte
+	var mimeType string
+	var err error
+	switch {
+	case strings.HasPrefix(ref, "data:image/"):
+		data, mimeType, err = decodeMediaRef(ref, "image/png")
+	case strings.HasPrefix(ref, "https://"):
+		data, mimeType, err = FetchRemoteAttachment(ref, ImageMaxBytes)
+		if err == nil && !strings.HasPrefix(mimeType, "image/") {
+			mimeType = http.DetectContentType(data)
+		}
+	default:
+		return "", fmt.Errorf("only data:image/ and https image URLs are accepted in print mode")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(mimeType, "image/") || len(data) == 0 || len(data) > ImageMaxBytes {
+		return "", fmt.Errorf("invalid image attachment")
+	}
+	return StageMedia(data, mimeType, "", workdir, requestKeep)
+}
+
 func nestedString(block map[string]any, outer, inner string) string {
 	m, _ := block[outer].(map[string]any)
 	s, _ := m[inner].(string)
@@ -247,7 +309,7 @@ func decodeMediaRef(ref, fallbackType string) ([]byte, string, error) {
 	ref = strings.TrimSpace(ref)
 	switch {
 	case ref == "":
-		return nil, "", fmt.Errorf("attachment has no data")
+		return nil, "", ErrMissingData
 	case strings.HasPrefix(ref, "data:"):
 		comma := strings.IndexByte(ref, ',')
 		if comma < 0 || !strings.Contains(ref[:comma], ";base64") {
@@ -324,6 +386,7 @@ func wavFromPCM16(pcm []byte) []byte {
 }
 
 var mediaExtensions = map[string]string{
+	"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif",
 	"audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/flac": ".flac", "audio/ogg": ".ogg",
 	"audio/mp4": ".m4a", "audio/webm": ".weba", "audio/aac": ".aac", "video/mp4": ".mp4",
 	"video/webm": ".webm", "video/quicktime": ".mov", "application/pdf": ".pdf", "text/plain": ".txt",
@@ -344,8 +407,10 @@ func mediaExtension(mimeType, name string) string {
 	if ext := mediaExtensions[strings.SplitN(mimeType, ";", 2)[0]]; ext != "" {
 		return ext
 	}
-	if ext := filepath.Ext(name); ext != "" && len(ext) <= 6 {
-		return strings.ToLower(ext)
+	if ext := strings.ToLower(filepath.Ext(name)); len(ext) > 1 && len(ext) <= 6 && strings.IndexFunc(ext[1:], func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) == -1 {
+		return ext
 	}
 	if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
 		return exts[0]

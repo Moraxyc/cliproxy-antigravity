@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 )
 
 func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (string, error) {
@@ -89,7 +91,13 @@ func TestBuildPromptStagesBase64Image(t *testing.T) {
       ]
     }`)
 
-	prompt, err := testChatPrompt(t, payload, "", tmpDir)
+	req, err := DecodeRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refs []string
+	defer func() { media.ReleaseRefs(refs) }()
+	prompt, err := BuildChatPromptWithAttachmentsTracked(req, "", tmpDir, false, nil, &refs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,11 +230,11 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 }
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
-	withoutTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false)
+	withoutTools := FileHandoffPromptWithSearch("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false, false)
 	if strings.Contains(withoutTools, "function_calls") {
 		t.Fatalf("did not expect function_calls instructions when hasTools=false: %s", withoutTools)
 	}
-	withTools := FileHandoffPrompt("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true)
+	withTools := FileHandoffPromptWithSearch("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true, false)
 	if !strings.Contains(withTools, "<function_calls>") {
 		t.Fatalf("expected <function_calls> instructions when hasTools=true: %s", withTools)
 	}
@@ -254,7 +262,7 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	handoff := FileHandoffPrompt(filepath.Join(PromptStagingDir(), "prompt_x.txt"), "hi\n", true)
+	handoff := FileHandoffPromptWithSearch(filepath.Join(PromptStagingDir(), "prompt_x.txt"), "hi\n", true, false)
 	if !strings.Contains(handoff, "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
@@ -311,12 +319,12 @@ func TestReadPolicyScopesByToolsAndMode(t *testing.T) {
 		t.Fatalf("split with-tools prompt used wrong read policy:\n%s", splitWithTools)
 	}
 
-	for _, fn := range []func(string, string, bool) string{FileHandoffPrompt, FileHandoffPromptSystemSplit} {
-		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), false)
+	for _, fn := range []func(string, string, bool, bool, ...string) string{FileHandoffPromptWithSearch, FileHandoffPromptSystemSplitWithSearch} {
+		noToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), false, false)
 		if !strings.Contains(noToolsHandoff, HandoffHostBoundary(false)) {
 			t.Fatalf("no-tools handoff missing strict boundary:\n%s", noToolsHandoff)
 		}
-		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), true)
+		withToolsHandoff := fn("/tmp/turn-1/prompt.txt", strings.Repeat("a", 100), true, false)
 		if !strings.Contains(withToolsHandoff, HandoffHostBoundary(true)) || strings.Contains(withToolsHandoff, HandoffHostBoundary(false)) {
 			t.Fatalf("with-tools handoff has conflicting boundary:\n%s", withToolsHandoff)
 		}
@@ -517,16 +525,16 @@ func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 	if next != len(lines)+1 || longParts != 3 {
 		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
 	}
-	handoff := FileHandoffPromptFor("/tmp/p.txt", text, true, false)
+	handoff := FileHandoffPromptWithSearch("/tmp/p.txt", text, true, false)
 	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
 		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
 	}
-	splitHandoff := FileHandoffPromptSystemSplitFor("/tmp/p.txt", text, true, true)
-	if !strings.Contains(splitHandoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(splitHandoff, "staged media attachments") {
+	splitHandoff := FileHandoffPromptSystemSplitWithSearch("/tmp/p.txt", text, true, false, "/tmp/media.pdf")
+	if !strings.Contains(splitHandoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(splitHandoff, "Allowed attachment paths (and no others):\n- \"/tmp/media.pdf\"") {
 		t.Fatalf("split media handoff misses explicit read plan or media allowance:\n%s", splitHandoff)
 	}
 	huge := strings.Repeat("\n", (maxReadPlanCalls+1)*agyReadMaxLines)
-	if handoff := FileHandoffPromptFor("/tmp/p.txt", huge, true, false); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
+	if handoff := FileHandoffPromptWithSearch("/tmp/p.txt", huge, true, false); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
 		t.Fatalf("oversized read plan was not replaced by the short instruction (%d bytes)", len(handoff))
 	}
 }

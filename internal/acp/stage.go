@@ -105,26 +105,19 @@ func RemoveStagedPrompt(cfg config.Config, path string) {
 	}
 }
 
-// FollowUpHandoffPrompt is sent on a continued session, whose opening prompt may have forbidden
-// file access, so it lifts that rule for exactly this file.
-func FollowUpHandoffPrompt(path, staged string, hasTools bool) string {
-	return FollowUpHandoffPromptWithSearch(path, staged, hasTools, false, false)
-}
-
-func FollowUpHandoffPromptFor(path, staged string, hasTools, hasMedia bool) string {
-	return FollowUpHandoffPromptWithSearch(path, staged, hasTools, hasMedia, false)
-}
-
-func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, hasMedia, webSearch bool) string {
+func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, webSearch bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", len(staged), path)
 	b.WriteString("For this turn only, the bridge wrote this file, overriding the earlier rule against reading files.\n")
-	openai.WriteReadPlan(&b, path, staged, hasMedia)
+	openai.WriteReadPlanWithMedia(&b, path, staged, mediaPaths)
+	if len(mediaPaths) > 0 {
+		openai.WriteAttachmentPaths(&b, "Allowed attachment paths (and no others):", mediaPaths)
+	}
 	b.WriteString("This file continues this conversation: treat its messages as if they had been sent inline, then answer the latest user request.\n")
 	if hasTools {
 		b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.\n")
 	}
-	b.WriteString(openai.HandoffHostBoundaryWithSearch(hasTools, hasMedia, webSearch))
+	b.WriteString(openai.HandoffHostBoundaryWithSearch(hasTools, len(mediaPaths) > 0, webSearch))
 	return b.String()
 }
 
@@ -134,6 +127,7 @@ func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, hasMedia, we
 // of dropping fits, so the caller can stage the untrimmed prompt instead.
 func trimMiddleForACP(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, limit int, splitSystem bool) (systemPrompt, userPrompt string, dropped int, err error) {
 	msgs := chatReq.Messages
+	turnStart := openai.CurrentTurnStart(msgs)
 	head := 0
 	for head < len(msgs) && openai.CanonRole(msgs[head].Role) == "system" {
 		head++
@@ -156,15 +150,21 @@ func trimMiddleForACP(chatReq openai.CompletionRequest, opts agytypes.Options, c
 		}
 		trimmed := chatReq
 		trimmed.Messages = append(append(append([]openai.Message(nil), msgs[:head]...), openai.Message{Role: "user", Content: note}), msgs[head+drop:]...)
+		// Keep the original media boundary if trimming drops the separating assistant reply.
+		trimmedTurnStart := turnStart
+		if turnStart > head {
+			trimmedTurnStart = head + 1 + max(0, turnStart-head-drop)
+		}
 		var none []media.PromptBlock
+		defer media.ReleaseAndClearAttachments(&none)
 		if splitSystem {
-			sysP, usrP, err := openai.BuildChatPromptSplit(trimmed, cfg.Workdir, &none)
+			sysP, usrP, err := openai.RenderChatPromptSplitWithTurnStart(trimmed, cfg.Workdir, &none, trimmedTurnStart)
 			if err == nil && sysP != "" {
 				sysP = cfg.SanitizeSystemPrompt(sysP)
 			}
 			return sysP, usrP, drop, err
 		}
-		text, err := openai.BuildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none)
+		text, err := openai.RenderChatPromptWithTurnStart(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart)
 		return "", text, drop, err
 	}
 	// Binary search for the fewest dropped messages that fit.

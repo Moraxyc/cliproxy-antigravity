@@ -205,3 +205,45 @@ func TestACPProtectedMediaCountLimit(t *testing.T) {
 		t.Fatalf("expected 413 RequestEntityTooLarge for >CacheMaxFiles protected files, got %v", err)
 	}
 }
+
+func TestMediaBlockAcceptsAudioDataURLAndNestedVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name, ext string
+		block     PromptBlock
+	}{
+		{"pcm16 data URL", ".wav", PromptBlock{"type": "input_audio", "input_audio": map[string]any{"data": " data:audio/pcm16;base64,AAA= ", "format": "pcm16"}}},
+		{"video URL", ".mp4", PromptBlock{"type": "input_video", "input_video": map[string]any{"url": "data:video/mp4;base64,AA=="}}},
+		{"video data", ".mp4", PromptBlock{"type": "input_video", "input_video": map[string]any{"data": "AA=="}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link, _, err := MediaBlock(tc.block, t.TempDir(), nil)
+			paths := PathsFromBlocks([]PromptBlock{link})
+			defer ReleaseRefs(paths)
+			if err != nil || len(paths) != 1 || filepath.Ext(paths[0]) != tc.ext {
+				t.Fatalf("paths=%v err=%v", paths, err)
+			}
+			if tc.ext == ".wav" {
+				data, err := os.ReadFile(paths[0])
+				if err != nil || len(data) != 46 || string(data[:4]) != "RIFF" {
+					t.Fatalf("PCM16 conversion: bytes=%q err=%v", data, err)
+				}
+			}
+		})
+	}
+	for _, kind := range []string{"input_audio", "input_video", "input_file"} {
+		if _, _, err := MediaBlock(PromptBlock{"type": kind}, t.TempDir(), nil); !errors.Is(err, ErrMissingData) {
+			t.Errorf("%s: expected ErrMissingData, got %v", kind, err)
+		}
+	}
+}
+
+func TestMediaExtensionFiltersUnsafeFilenameSuffixes(t *testing.T) {
+	for name, want := range map[string]string{
+		"name.A1": ".a1", "name.": ".bin", "name.a:b": ".bin", "name.a b": ".bin",
+		"name.a$": ".bin", "name.é": ".bin", "name.abcdef": ".bin",
+	} {
+		if got := mediaExtension("application/x-cliproxy-test-unknown", name); got != want {
+			t.Errorf("mediaExtension(%q) = %q, want %q", name, got, want)
+		}
+	}
+}

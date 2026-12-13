@@ -103,7 +103,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 	}
 	text := prompt
-	hasMedia := openai.RequestHasMedia(chatReq)
+	mediaPaths = media.PathsFromBlocks(attachments)
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
 		if !splitSystem {
@@ -116,13 +116,13 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 		stagedBytes = len(staged)
 		if splitSystem {
-			text = openai.FileHandoffPromptSystemSplitWithSearch(stagedPath, staged, hasTools, hasMedia, chatReq.WebSearch)
+			text = openai.FileHandoffPromptSystemSplitWithSearch(stagedPath, staged, hasTools, chatReq.WebSearch, mediaPaths...)
 		} else {
-			text = openai.FileHandoffPromptWithSearch(stagedPath, staged, hasTools, hasMedia, chatReq.WebSearch)
+			text = openai.FileHandoffPromptWithSearch(stagedPath, staged, hasTools, chatReq.WebSearch, mediaPaths...)
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
-	return append(blocks, attachments...), systemPrompt, media.PathsFromBlocks(attachments), stagedPath, promptBytes, stagedBytes, nil
+	return append(blocks, attachments...), systemPrompt, mediaPaths, stagedPath, promptBytes, stagedBytes, nil
 }
 
 // StagePrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
@@ -307,7 +307,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {
 			p.stagedPaths = append(p.stagedPaths, path)
 			stagedBytes = len(staged)
-			text = FollowUpHandoffPromptWithSearch(path, staged, allowToolsFollow, openai.MessagesHaveMedia(following), p.chatReq.WebSearch)
+			text = FollowUpHandoffPromptWithSearch(path, staged, allowToolsFollow, p.chatReq.WebSearch, media.PathsFromBlocks(attachments)...)
 		} else {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
 		}
