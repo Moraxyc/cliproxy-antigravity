@@ -488,7 +488,7 @@ func ParseExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) (ag
 		ReasoningEffort: effort,
 		HasTools:        hasTools,
 		HasVideo:        messagesHaveVideo(chatReq.Messages),
-		WebSearch:       agytypes.RequestsGoogleSearch(req.OriginalRequest),
+		WebSearch:       agytypes.ExecutorWebSearch(req),
 	}, requestedModel
 }
 

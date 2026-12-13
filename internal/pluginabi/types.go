@@ -279,20 +279,22 @@ type ModelInfo struct {
 func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 type ExecutorRequest struct {
-	AuthID          string
-	AuthProvider    string
-	AuthMetadata    map[string]any
-	Model           string
-	Format          string
-	Stream          bool
-	Alt             string
-	Headers         http.Header
-	OriginalRequest []byte
-	SourceFormat    string
-	Payload         []byte
-	Metadata        map[string]any
-	StreamID        string `json:"stream_id,omitempty"`
-	HostCallbackID  string `json:"host_callback_id,omitempty"`
+	AuthID            string
+	AuthProvider      string
+	AuthMetadata      map[string]any
+	Model             string
+	Format            string
+	Stream            bool
+	Alt               string
+	Headers           http.Header
+	OriginalRequest   []byte
+	SourceFormat      string
+	Payload           []byte
+	Metadata          map[string]any
+	StreamID          string `json:"stream_id,omitempty"`
+	HostCallbackID    string `json:"host_callback_id,omitempty"`
+	WebSearch         bool   `json:"-"`
+	WebSearchResolved bool   `json:"-"`
 }
 
 // ModelRouteRequest is the subset of pluginapi.ModelRouteRequest the router needs.

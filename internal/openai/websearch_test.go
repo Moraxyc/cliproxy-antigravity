@@ -13,7 +13,7 @@ const legacyNoReadPreamble = "You are answering a request forwarded through an O
 	"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
 	"You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 
-func TestRequestsGoogleSearch(t *testing.T) {
+func TestRequestsWebSearch(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  string
@@ -27,6 +27,25 @@ func TestRequestsGoogleSearch(t *testing.T) {
 		{"gemini-cli request envelope", `{"model":"m","request":{"contents":[],"tools":[{"googleSearch":{}}]}}`, true},
 		{"function declarations only", `{"tools":[{"functionDeclarations":[{"name":"googleSearch"}]}]}`, false},
 		{"openai function named googleSearch", `{"messages":[],"tools":[{"type":"function","function":{"name":"googleSearch"}}]}`, false},
+		{"openai responses web_search", `{"input":[],"tools":[{"type":"function","name":"f"},{"type":"web_search"}]}`, true},
+		{"openai responses web_search_preview", `{"input":[],"tools":[{"type":"web_search_preview","search_context_size":"low"}]}`, true},
+		{"anthropic web_search", `{"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, true},
+		{"search disabled", `{"tools":[{"type":"web_search"}],"tool_choice":"none"}`, false},
+		{"disabled in envelope", `{"request":{"tools":[{"type":"web_search_preview"}],"tool_choice":"none"}}`, false},
+		{"disabled outside envelope", `{"tool_choice":"none","request":{"tools":[{"type":"web_search"}]}}`, false},
+		{"disabled search needs no limits", `{"tool_choice":"none","tools":[{"type":"web_search_20250305","max_uses":1}]}`, false},
+		{"Anthropic opt-out", `{"tool_choice":{"type":"none"},"tools":[{"type":"web_search_20250305","max_uses":1}]}`, false},
+		{"Anthropic opt-out in envelope", `{"request":{"tool_choice":{"type":"none"},"tools":[{"type":"web_search_20250305"}]}}`, false},
+		{"Anthropic automatic search", `{"tool_choice":{"type":"auto"},"tools":[{"type":"web_search_20250305"}]}`, true},
+		{"null limits", `{"tools":[{"type":"web_search","filters":null,"allowed_domains":null,"blocked_domains":null,"max_uses":null}]}`, true},
+		{"null nested limits", `{"tools":[{"type":"web_search","filters":{"allowed_domains":null,"blocked_domains":null}}]}`, true},
+		{"empty domain filters", `{"tools":[{"type":"web_search","filters":{}}]}`, true},
+		{"automatic search", `{"tool_choice":"auto","tools":[{"type":"web_search"}]}`, true},
+		{"required search", `{"tool_choice":"required","tools":[{"type":"web_search"}]}`, true},
+		{"Gemini search unchanged", `{"tool_choice":"none","tools":[{"googleSearch":{}}]}`, true},
+		{"openai function named web_search", `{"input":[],"tools":[{"type":"function","name":"web_search"}]}`, false},
+		{"other built-in type", `{"input":[],"tools":[{"type":"web_searcher"}]}`, false},
+		{"type not a string", `{"input":[],"tools":[{"type":["web_search"]}]}`, false},
 		{"googleSearch null", `{"tools":[{"googleSearch":null}]}`, false},
 		{"no tools", `{"contents":[]}`, false},
 		{"tools null", `{"tools":null}`, false},
@@ -37,8 +56,8 @@ func TestRequestsGoogleSearch(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := RequestsGoogleSearch([]byte(tc.raw)); got != tc.want {
-				t.Fatalf("RequestsGoogleSearch(%s) = %v, want %v", tc.raw, got, tc.want)
+			if got, err := RequestsWebSearch([]byte(tc.raw)); err != nil || got != tc.want {
+				t.Fatalf("RequestsWebSearch(%s) = %v, %v, want %v, nil", tc.raw, got, err, tc.want)
 			}
 		})
 	}

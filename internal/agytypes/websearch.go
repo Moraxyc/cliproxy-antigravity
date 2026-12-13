@@ -1,43 +1,81 @@
 package agytypes
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
+)
 
 // geminiSearchToolKeys are the Gemini built-in tool keys that ask for Google Search
 // grounding, in both REST (camelCase) and SDK (snake_case) spellings.
 var geminiSearchToolKeys = []string{"googleSearch", "google_search", "googleSearchRetrieval", "google_search_retrieval"}
 
-// RequestsGoogleSearch reports whether a Gemini request body declares a Google Search tool,
-// directly or inside the {"request": {...}} envelope that Gemini CLI clients send.
-func RequestsGoogleSearch(raw []byte) bool {
-	if len(raw) == 0 {
-		return false
+// RequestsWebSearch checks the original request because CLIProxyAPI drops built-in tools during translation.
+func RequestsWebSearch(raw []byte) (bool, error) {
+	type searchFields struct {
+		Tools      []map[string]json.RawMessage `json:"tools"`
+		ToolChoice any                          `json:"tool_choice"`
 	}
 	var body struct {
-		Tools   json.RawMessage `json:"tools"`
-		Request *struct {
-			Tools json.RawMessage `json:"tools"`
-		} `json:"request"`
+		searchFields
+		Request searchFields `json:"request"`
 	}
-	if json.Unmarshal(raw, &body) != nil {
-		return false
+	if len(raw) == 0 || json.Unmarshal(raw, &body) != nil {
+		return false, nil
 	}
-	if declaresGoogleSearch(body.Tools) {
-		return true
-	}
-	return body.Request != nil && declaresGoogleSearch(body.Request.Tools)
-}
-
-func declaresGoogleSearch(rawTools json.RawMessage) bool {
-	var tools []map[string]json.RawMessage
-	if json.Unmarshal(rawTools, &tools) != nil {
-		return false
-	}
-	for _, tool := range tools {
+	disabled := toolsDisabled(body.ToolChoice) || toolsDisabled(body.Request.ToolChoice)
+	enabled := false
+	for _, tool := range append(body.Tools, body.Request.Tools...) {
 		for _, key := range geminiSearchToolKeys {
 			if value, ok := tool[key]; ok && len(value) > 0 && string(value) != "null" {
-				return true
+				enabled = true
 			}
 		}
+		var kind string
+		if disabled || json.Unmarshal(tool["type"], &kind) != nil {
+			continue
+		}
+		if kind != "web_search" && !strings.HasPrefix(kind, "web_search_") {
+			continue
+		}
+		if field := unsupportedSearchLimit(tool); field != "" {
+			return false, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "agy web search cannot enforce "+field, http.StatusBadRequest)
+		}
+		enabled = true
 	}
-	return false
+	return enabled, nil
+}
+
+func toolsDisabled(choice any) bool {
+	if obj, ok := choice.(map[string]any); ok {
+		choice = obj["type"]
+	}
+	return choice == "none"
+}
+
+func unsupportedSearchLimit(tool map[string]json.RawMessage) string {
+	for _, field := range []string{"allowed_domains", "blocked_domains", "max_uses"} {
+		if value, ok := tool[field]; ok && string(value) != "null" {
+			return field
+		}
+	}
+	var filters map[string]json.RawMessage
+	if raw, ok := tool["filters"]; ok && json.Unmarshal(raw, &filters) != nil {
+		return "filters"
+	}
+	for _, field := range []string{"allowed_domains", "blocked_domains"} {
+		if value, ok := filters[field]; ok && string(value) != "null" {
+			return "filters." + field
+		}
+	}
+	return ""
+}
+func ExecutorWebSearch(req pluginabi.ExecutorRequest) bool {
+	if req.WebSearchResolved {
+		return req.WebSearch
+	}
+	enabled, _ := RequestsWebSearch(req.OriginalRequest)
+	return enabled
 }

@@ -69,6 +69,20 @@ func ResolveExecutionOptionsForRequestContext(ctx context.Context, req pluginabi
 	return opts, isACP
 }
 
+func decodeExecutorRequest(raw []byte) (pluginabi.ExecutorRequest, error) {
+	var req pluginabi.ExecutorRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return req, pluginabi.NewError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+	}
+	ws, err := agytypes.RequestsWebSearch(req.OriginalRequest)
+	if err != nil {
+		return req, err
+	}
+	req.WebSearch = ws
+	req.WebSearchResolved = true
+	return req, nil
+}
+
 func validateExecutorAlt(alt string) error {
 	if strings.EqualFold(strings.TrimSpace(alt), "responses/compact") {
 		return pluginabi.NewError(
@@ -170,9 +184,9 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		return pluginabi.OKEnvelope(pluginabi.IdentifierResponse{Identifier: config.ProviderID})
 
 	case pluginabi.MethodExecutorExecute:
-		var req pluginabi.ExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pluginabi.NewError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		resp, err := ExecuteNonStream(req)
 		if err != nil {
@@ -181,9 +195,9 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		return pluginabi.OKEnvelope(resp)
 
 	case pluginabi.MethodExecutorExecuteStream:
-		var req pluginabi.ExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pluginabi.NewError("invalid_request", "could not decode streaming executor request: "+err.Error(), http.StatusBadRequest)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		if err := validateExecutorAlt(req.Alt); err != nil {
 			return nil, err
@@ -293,9 +307,9 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		})
 
 	case pluginabi.MethodExecutorCountTokens:
-		var req pluginabi.ExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pluginabi.NewError("invalid_request", "could not decode count-tokens request: "+err.Error(), http.StatusBadRequest)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
 		// clients call this specifically to measure oversized conversations before compacting.
