@@ -4,6 +4,20 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-14
+
+### Added
+
+- `acp_defer_stream_start` (default `false`): in ACP streams (`acp` / `acp-thin` and `acp-fat`), delays initial keepalives and buffers up to 64 KiB of initial reasoning until the first answer text or a validated tool call, letting CLIProxyAPI fail over on early capacity, quota, or malformed tool-call errors before any payload is sent. Above 64 KiB of reasoning, normal streaming resumes (#87).
+
+### Changed
+
+- Aligned `ModelLimits` and `ModelModalities` with CLIProxyAPI `v8.1.25`: separated Claude 3.x (`128k`/`8192`), 4.x (`200k`/`64k`, `claude-opus-4-1*` `32k`), and 5.x+ (`1M`/`128k`) limits, added `audio`/`video` input modalities for `gemini-*`, restricted `gpt-oss-*` input modalities to `text`, and handled `imagen-*` / `*-image*` models without assuming text-only output.
+
+### Fixed
+
+- Aligned Google `ErrorInfo` strict denial reasons (`CONSUMER_INVALID`, `ACCOUNT_STATE_INVALID`, `USER_PROJECT_DENIED`, `INELIGIBLE_ACCOUNT`, `INELIGIBLE_BYOM_DOWNGRADE`, `ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER`, `GEMINI_ENTERPRISE_LICENSE_*`), typed `service_suspended_enforcement_id` metadata ToS detection, and spend-cap/free-tier/enterprise credit exhaustion reasons (`*_SPEND_CAP_*`, `*_SPEND_LIMIT_*`, `FREE_TIER_LIMIT_*`, `GEMINI_ENTERPRISE_USER_QUOTA_*`) with CLIProxyAPI `v8.1.25`.
+
 ## [0.13.0] - 2026-12-13
 
 ### Added
