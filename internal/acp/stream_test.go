@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,7 +15,30 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
-func captureTestStream(t *testing.T) (*strings.Builder, *error) {
+type syncStreamBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncStreamBuffer) Write(p []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Write(p)
+}
+
+func (b *syncStreamBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *syncStreamBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureTestStream(t *testing.T) (*syncStreamBuffer, *error) {
 	t.Helper()
 	prevEmit, prevClose, prevInterval := openai.StreamEmitChunk, openai.StreamClose, config.StreamKeepaliveOverride
 	t.Cleanup(func() {
@@ -22,7 +46,7 @@ func captureTestStream(t *testing.T) (*strings.Builder, *error) {
 		openai.StreamClose = prevClose
 		config.StreamKeepaliveOverride = prevInterval
 	})
-	var stream strings.Builder
+	stream := &syncStreamBuffer{}
 	var closeErr error
 	openai.StreamEmitChunk = func(_ string, raw []byte) error {
 		stream.Write(raw)
@@ -31,7 +55,7 @@ func captureTestStream(t *testing.T) (*strings.Builder, *error) {
 	openai.StreamClose = func(_ string, err error) {
 		closeErr = err
 	}
-	return &stream, &closeErr
+	return stream, &closeErr
 }
 
 func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
