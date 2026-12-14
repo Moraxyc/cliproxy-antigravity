@@ -196,19 +196,60 @@ func DefaultEffortForModel(model string) string {
 	return ""
 }
 
+func isImageModelSlug(core string) bool {
+	return strings.HasPrefix(core, "imagen-") || strings.HasSuffix(core, "-image") || strings.Contains(core, "-image-")
+}
+
+func claudeModelLimits(core string) (int64, int64) {
+	switch {
+	case strings.HasPrefix(core, "claude-3-"):
+		return 128000, 8192
+	case strings.HasPrefix(core, "claude-opus-4-1"), strings.HasPrefix(core, "claude-opus-4-2025"), core == "claude-opus-4":
+		return 200000, 32000
+	case strings.Contains(core, "-4-") || strings.HasSuffix(core, "-4"):
+		return 200000, 64000
+	default:
+		return 1000000, 128000
+	}
+}
+
 // ModelLimits mirrors the antigravity entries of CLIProxyAPI's static registry. Without them the
 // host's Codex-format /v1/models falls back to a 272000-token template window for every agy model.
 func ModelLimits(id string) (contextLength, maxCompletionTokens int64) {
-	base := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(id), "agy/"), "antigravity/"))
+	core := StripEffortSuffix(canonicalModelKey(id))
 	switch {
-	case strings.HasPrefix(base, "gemini-"):
+	case isImageModelSlug(core):
+		return 0, 0
+	case strings.HasPrefix(core, "gemini-"):
+		if strings.HasSuffix(core, "-flash-lite") || strings.Contains(core, "-flash-lite-") {
+			return 1048576, 65535
+		}
 		return 1048576, 65536
-	case strings.HasPrefix(base, "claude-"):
-		return 1000000, 128000
-	case strings.HasPrefix(base, "gpt-oss-"):
+	case strings.HasPrefix(core, "claude-"):
+		return claudeModelLimits(core)
+	case strings.HasPrefix(core, "gpt-oss-"):
 		return 114000, 32768
 	}
 	return 0, 0
+}
+
+// ModelModalities mirrors CLIProxyAPI's static Antigravity modality declarations per model family.
+func ModelModalities(id string) (input, output []string) {
+	core := StripEffortSuffix(canonicalModelKey(id))
+	switch {
+	case strings.HasPrefix(core, "imagen-"):
+		return []string{"text"}, []string{"image"}
+	case isImageModelSlug(core):
+		return []string{"text", "image"}, []string{"text", "image"}
+	case strings.HasPrefix(core, "gemini-"):
+		return []string{"text", "image", "audio", "video"}, []string{"text"}
+	case strings.HasPrefix(core, "claude-"):
+		return []string{"text", "image"}, []string{"text"}
+	case strings.HasPrefix(core, "gpt-oss-"):
+		return []string{"text"}, []string{"text"}
+	default:
+		return []string{"text", "image"}, []string{"text"}
+	}
 }
 
 func LooksLikeModelSlug(s string) bool {
@@ -461,11 +502,12 @@ func EnrichModelInfo(m *pluginabi.ModelInfo) {
 	if m.OutputTokenLimit == 0 && m.MaxCompletionTokens > 0 {
 		m.OutputTokenLimit = m.MaxCompletionTokens
 	}
+	inputMods, outputMods := ModelModalities(m.ID)
 	if len(m.SupportedInputModalities) == 0 {
-		m.SupportedInputModalities = []string{"text", "image"}
+		m.SupportedInputModalities = inputMods
 	}
 	if len(m.SupportedOutputModalities) == 0 {
-		m.SupportedOutputModalities = []string{"text"}
+		m.SupportedOutputModalities = outputMods
 	}
 	if m.Thinking == nil && SupportsEffort(m.ID) && ExtractEffortSuffix(m.ID) == "" {
 		m.Thinking = &pluginabi.ThinkingSupport{

@@ -627,6 +627,10 @@ func TestEnrichModelInfoPopulatesThinkingAndModalities(t *testing.T) {
 		{ID: "agy/gemini-4-hydrogen"},
 		{ID: "agy/claude-sonnet-4-6"},
 		{ID: "agy/gemini-pro-orchestrator"},
+		{ID: "agy/claude-opus-5-5"},
+		{ID: "agy/gpt-oss-120b"},
+		{ID: "agy/gemini-3.1-flash-image"},
+		{ID: "agy/gemini-3.5-flash-lite"},
 	})
 	if models[0].InputTokenLimit != 1048576 || models[0].OutputTokenLimit != 65536 {
 		t.Fatalf("gemini token limits = (%d, %d)", models[0].InputTokenLimit, models[0].OutputTokenLimit)
@@ -634,14 +638,29 @@ func TestEnrichModelInfoPopulatesThinkingAndModalities(t *testing.T) {
 	if models[0].Thinking == nil || !reflect.DeepEqual(models[0].Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max"}) {
 		t.Fatalf("gemini thinking = %#v", models[0].Thinking)
 	}
-	if !reflect.DeepEqual(models[0].SupportedInputModalities, []string{"text", "image"}) {
-		t.Fatalf("modalities = %#v", models[0].SupportedInputModalities)
+	if !reflect.DeepEqual(models[0].SupportedInputModalities, []string{"text", "image", "audio", "video"}) || !reflect.DeepEqual(models[0].SupportedOutputModalities, []string{"text"}) {
+		t.Fatalf("gemini modalities = in:%#v out:%#v", models[0].SupportedInputModalities, models[0].SupportedOutputModalities)
 	}
-	if models[1].Thinking != nil || models[1].InputTokenLimit != 1000000 || models[1].OutputTokenLimit != 128000 {
-		t.Fatalf("claude model = %#v", models[1])
+	if models[1].Thinking != nil || models[1].InputTokenLimit != 200000 || models[1].OutputTokenLimit != 64000 {
+		t.Fatalf("claude 4.x model = %#v", models[1])
+	}
+	if !reflect.DeepEqual(models[1].SupportedInputModalities, []string{"text", "image"}) || !reflect.DeepEqual(models[1].SupportedOutputModalities, []string{"text"}) {
+		t.Fatalf("claude modalities = in:%#v out:%#v", models[1].SupportedInputModalities, models[1].SupportedOutputModalities)
 	}
 	if models[2].Thinking != nil {
 		t.Fatalf("orchestrator should not advertise effort levels: %#v", models[2].Thinking)
+	}
+	if models[3].Thinking == nil || models[3].InputTokenLimit != 1000000 || models[3].OutputTokenLimit != 128000 {
+		t.Fatalf("claude 5.x model = %#v", models[3])
+	}
+	if models[4].InputTokenLimit != 114000 || models[4].OutputTokenLimit != 32768 || !reflect.DeepEqual(models[4].SupportedInputModalities, []string{"text"}) || !reflect.DeepEqual(models[4].SupportedOutputModalities, []string{"text"}) {
+		t.Fatalf("gpt-oss model = %#v", models[4])
+	}
+	if models[5].InputTokenLimit != 0 || models[5].OutputTokenLimit != 0 || !reflect.DeepEqual(models[5].SupportedInputModalities, []string{"text", "image"}) || !reflect.DeepEqual(models[5].SupportedOutputModalities, []string{"text", "image"}) {
+		t.Fatalf("image model = %#v", models[5])
+	}
+	if models[6].InputTokenLimit != 1048576 || models[6].OutputTokenLimit != 65535 {
+		t.Fatalf("flash-lite limits = (%d, %d)", models[6].InputTokenLimit, models[6].OutputTokenLimit)
 	}
 
 	// Variant-derived effort levels: base models get only discovered variant efforts,

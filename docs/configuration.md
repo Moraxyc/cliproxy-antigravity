@@ -91,11 +91,15 @@ The plugin registers under provider key `agy` and accepts models prefixed with `
 - Dynamic discovery: `model.for_auth` runs `agy models` per enabled `agy` auth home (`oauth` scope), publishing both discovered IDs (`agy/<slug>`) and stripped base IDs when an effort suffix is present.
 - Built-in context and output token limits (`ModelLimits`) are populated automatically when `agy models` does not supply them:
 
-| Model prefix | `ContextLength` | `MaxCompletionTokens` |
-| --- | --- | --- |
-| `gemini-*` | `1048576` | `65536` |
-| `claude-*` | `1000000` | `128000` |
-| `gpt-oss-*` | `114000` | `32768` |
+| Model family / pattern | `ContextLength` | `MaxCompletionTokens` | Input / Output modalities |
+| --- | --- | --- | --- |
+| `gemini-*-image*` / `imagen-*` | `0` (omitted) | `0` (omitted) | `text,image` / `text,image` (`imagen-*`: `text` / `image`) |
+| `gemini-*-flash-lite*` | `1048576` | `65535` | `text,image,audio,video` / `text` |
+| `gemini-*` | `1048576` | `65536` | `text,image,audio,video` / `text` |
+| `claude-3-*` | `128000` | `8192` | `text,image` / `text` |
+| `claude-*-4-*` (`claude-opus-4-1*`: `32768` output) | `200000` | `64000` | `text,image` / `text` |
+| `claude-*` (5.x+) | `1000000` | `128000` | `text,image` / `text` |
+| `gpt-oss-*` | `114000` | `32768` | `text` / `text` |
 
 ### Reasoning Effort
 
