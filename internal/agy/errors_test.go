@@ -79,6 +79,9 @@ func TestClassifyValidationWithStrictPolicyDenial(t *testing.T) {
 		{"structured short error", "CLI execution failed", "AGY_ERROR: " + mixedShort, false},
 		{"strict record before validation", "", "AGY_ERROR: " + strict + "\nAGY_ERROR: " + validation, false},
 		{"strict record after validation", "", "AGY_ERROR: " + validation + "\nAGY_ERROR: " + strict, false},
+		{"ACCOUNT_STATE_INVALID paired with validation", `PERMISSION_DENIED: {"error":{"details":[{"reason":"VALIDATION_REQUIRED"},{"reason":"ACCOUNT_STATE_INVALID"}]}}`, "AGY_ERROR: " + validation, false},
+		{"USER_PROJECT_DENIED paired with validation", `PERMISSION_DENIED: {"error":{"details":[{"reason":"VALIDATION_REQUIRED"},{"reason":"USER_PROJECT_DENIED"}]}}`, "AGY_ERROR: " + validation, false},
+		{"CONSUMER_INVALID paired with validation", `PERMISSION_DENIED: {"response":{"error":{"details":[{"reason":"CONSUMER_INVALID"}]}}}`, "AGY_ERROR: " + validation, false},
 		{"ACP policy banner", "⚠ Verify your account to continue: ai_policy_required", "", false},
 		{"ACP account banner", "⚠ Verify your account to continue (ACCOUNT_SUSPENDED)", "", false},
 		{"ACP prose and partial codes", "⚠ Verify your account to continue. Billing disabled? NOT_AI_POLICY_REQUIRED or ACCOUNT_SUSPENDED_EXTRA.", "", true},
@@ -455,6 +458,18 @@ func TestClassifyAllCreditsBalanceExhaustionReasons(t *testing.T) {
 		"PREPAID_BALANCE_EXCEEDED",
 		"INSUFFICIENT_CREDITS",
 		"CREDITS_EXHAUSTED",
+		"USER_SPEND_CAP_EXCEEDED",
+		"USER_SPEND_CAP_EXHAUSTED",
+		"PROJECT_SPEND_CAP_EXCEEDED",
+		"PROJECT_SPEND_CAP_EXHAUSTED",
+		"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
+		"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
+		"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
+		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+		"FREE_TIER_LIMIT_EXCEEDED",
+		"FREE_TIER_LIMIT_EXHAUSTED",
+		"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
+		"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
 	}
 
 	for _, reason := range reasons {
@@ -498,6 +513,13 @@ func TestClassifyAllCreditsBalanceExhaustionReasons(t *testing.T) {
 	}
 	t.Cleanup(func() { FetchLimitsFunc = prevFetch })
 
+	// Even when a token word appears in prose, a typed ErrorInfo spend-cap detail still stays credential-scoped.
+	spendCapTokenMsg := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"token billing limit hit","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_SPEND_CAP_EXCEEDED"}]}}`
+	peSpend := pluginabi.AsError(ClassifyError(errors.New(spendCapTokenMsg), ""))
+	if peSpend.HTTPStatus != http.StatusTooManyRequests || !peSpend.CredentialScoped || !peSpend.Retryable {
+		t.Fatalf("spend-cap detail with token prose = %#v, want retryable credential-scoped 429", peSpend)
+	}
+
 	credErr := &pluginabi.Error{
 		Code:             "agy_rate_limit",
 		Message:          "Prepaid wallet empty",
@@ -508,5 +530,36 @@ func TestClassifyAllCreditsBalanceExhaustionReasons(t *testing.T) {
 	_ = HandleExecutionError(cfg, "gemini-4-hydrogen", credErr)
 	if fetchCalls != 0 {
 		t.Fatalf("credential-scoped 429 should not probe model-group usage buckets, got %d fetch calls", fetchCalls)
+	}
+}
+
+func TestClassifyServiceSuspendedEnforcementIDMetadata(t *testing.T) {
+	previous := config.Current()
+	t.Cleanup(func() { config.Set(previous) })
+
+	cfg := config.Default()
+	cfg.AutoDisableTOS = true
+	config.Set(cfg)
+
+	typedRPC := `PERMISSION_DENIED: {"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PERMISSION_DENIED","metadata":{"service_suspended_enforcement_id":"enf-123"}}]}}`
+	raw := ClassifyError(errors.New(typedRPC), "")
+	var marker *StructuredTOSError
+	if !errors.As(raw, &marker) {
+		t.Fatalf("expected *StructuredTOSError for typed service_suspended_enforcement_id, got %T (%v)", raw, raw)
+	}
+	pe := pluginabi.AsError(raw)
+	if pe.Code != ErrorCodeTOSViolation || pe.HTTPStatus != http.StatusForbidden || !pe.CredentialScoped || !pe.Retryable {
+		t.Fatalf("typed service_suspended_enforcement_id = %#v, want 403 tos_violation", pe)
+	}
+
+	untypedRPC := `PERMISSION_DENIED: {"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"PERMISSION_DENIED","metadata":{"service_suspended_enforcement_id":"enf-123"}}]}}`
+	rawUntyped := ClassifyError(errors.New(untypedRPC), "")
+	var untypedMarker *StructuredTOSError
+	if errors.As(rawUntyped, &untypedMarker) {
+		t.Fatalf("untyped metadata must not trigger *StructuredTOSError: %#v", rawUntyped)
+	}
+	peUntyped := pluginabi.AsError(rawUntyped)
+	if peUntyped.Code != "agy_permission_denied" || peUntyped.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("untyped service_suspended_enforcement_id = %#v, want agy_permission_denied", peUntyped)
 	}
 }

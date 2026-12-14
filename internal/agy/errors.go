@@ -42,7 +42,7 @@ type StructuredError struct {
 	Reason     string `json:"reason"`
 }
 
-var nonValidationStrictPolicyReasonRe = regexp.MustCompile(`(?i)\b(?:ACCOUNT_SUSPENDED|USER_SUSPENDED|ACCOUNT_DISABLED|USER_DISABLED|AI_POLICY_REQUIRED|AI_POLICY_SOFT_BLOCK_BANNER|AI_POLICY_SOFT_BLOCK_CLI|UNSUPPORTED_CLIENT|SECURITY_POLICY_VIOLATED|MONETIZATION_DENIED|BILLING_DISABLED|SERVICE_DISABLED|PROJECT_DISABLED)\b`)
+var nonValidationStrictPolicyReasonRe = regexp.MustCompile(`(?i)\b(?:ACCOUNT_SUSPENDED|USER_SUSPENDED|ACCOUNT_DISABLED|USER_DISABLED|AI_POLICY_REQUIRED|AI_POLICY_SOFT_BLOCK_BANNER|AI_POLICY_SOFT_BLOCK_CLI|UNSUPPORTED_CLIENT|SECURITY_POLICY_VIOLATED|MONETIZATION_DENIED|BILLING_DISABLED|SERVICE_DISABLED|PROJECT_DISABLED|CONSUMER_INVALID|ACCOUNT_STATE_INVALID|USER_PROJECT_DENIED|INELIGIBLE_ACCOUNT|INELIGIBLE_BYOM_DOWNGRADE|ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER|GEMINI_ENTERPRISE_LICENSE_NOT_VALID|GEMINI_ENTERPRISE_LICENSE_REQUIRED)\b`)
 
 var (
 	resetDurationTriggerRe = regexp.MustCompile(`(?i)\b(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+`)
@@ -217,14 +217,26 @@ func ExtractRetryAfterSeconds(msg string, now time.Time) int {
 }
 
 // IsCreditExhaustionReason reports whether a structured Google RPC / agy
-// ErrorInfo reason indicates account-level credits or prepaid balance exhaustion.
+// ErrorInfo reason indicates account-level credits, prepaid balance, or spend-cap exhaustion.
 func IsCreditExhaustionReason(reason string) bool {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
 	case "INSUFFICIENT_G1_CREDITS_BALANCE",
 		"PREPAID_BALANCE_EXHAUSTED",
 		"PREPAID_BALANCE_EXCEEDED",
 		"INSUFFICIENT_CREDITS",
-		"CREDITS_EXHAUSTED":
+		"CREDITS_EXHAUSTED",
+		"USER_SPEND_CAP_EXCEEDED",
+		"USER_SPEND_CAP_EXHAUSTED",
+		"PROJECT_SPEND_CAP_EXCEEDED",
+		"PROJECT_SPEND_CAP_EXHAUSTED",
+		"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
+		"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
+		"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
+		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+		"FREE_TIER_LIMIT_EXCEEDED",
+		"FREE_TIER_LIMIT_EXHAUSTED",
+		"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
+		"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED":
 		return true
 	default:
 		return false
@@ -232,7 +244,7 @@ func IsCreditExhaustionReason(reason string) bool {
 }
 
 // IsAccountCreditExhaustion reports whether an agy error message or embedded
-// RPC detail describes account-level credits or prepaid balance exhaustion.
+// RPC detail describes account-level credits, prepaid balance, or spend-cap exhaustion.
 func IsAccountCreditExhaustion(msg string) bool {
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "context") || strings.Contains(lower, "token") {
@@ -244,6 +256,18 @@ func IsAccountCreditExhaustion(msg string) bool {
 		"prepaid_balance_exceeded",
 		"insufficient_credits",
 		"credits_exhausted",
+		"user_spend_cap_exceeded",
+		"user_spend_cap_exhausted",
+		"project_spend_cap_exceeded",
+		"project_spend_cap_exhausted",
+		"billing_account_spend_cap_exceeded",
+		"billing_account_spend_cap_exhausted",
+		"billing_account_spend_limit_exceeded",
+		"billing_account_spend_limit_exhausted",
+		"free_tier_limit_exceeded",
+		"free_tier_limit_exhausted",
+		"gemini_enterprise_user_quota_exceeded",
+		"gemini_enterprise_user_quota_exhausted",
 		"credits balance",
 		"credit balance",
 		"spend cap",
@@ -295,36 +319,76 @@ func IsNonValidationStrictPolicyReason(reason string) bool {
 	return match != nil && match[0] == 0 && match[1] == len(reason)
 }
 
-func hasMixedNonValidationStrictPolicyDenial(msg string) bool {
-	if nonValidationStrictPolicyReasonRe.MatchString(msg) {
-		return true
-	}
+type googleRPCDetail struct {
+	Type     string         `json:"@type"`
+	Reason   string         `json:"reason"`
+	Metadata map[string]any `json:"metadata"`
+}
+
+func visitEmbeddedGoogleRPCErrorDetails(msg string, visit func(googleRPCDetail)) {
 	type rpcError struct {
-		Details []struct{ Reason string }
+		Details []googleRPCDetail
 	}
 	for {
 		start := strings.IndexByte(msg, '{')
 		if start < 0 {
-			return false
+			return
 		}
 		var payload struct {
 			rpcError
-			Error rpcError
+			Error    rpcError
+			Response struct {
+				Error rpcError
+			}
 		}
 		decoder := json.NewDecoder(strings.NewReader(msg[start:]))
 		if decoder.Decode(&payload) != nil {
 			msg = msg[start+1:]
 			continue
 		}
-		for _, rpc := range []rpcError{payload.rpcError, payload.Error} {
+		for _, rpc := range []rpcError{payload.rpcError, payload.Error, payload.Response.Error} {
 			for _, detail := range rpc.Details {
-				if IsNonValidationStrictPolicyReason(detail.Reason) {
-					return true
-				}
+				visit(detail)
 			}
 		}
 		msg = msg[start+int(decoder.InputOffset()):]
 	}
+}
+
+func hasEmbeddedServiceSuspendedEnforcementID(msg string) bool {
+	found := false
+	visitEmbeddedGoogleRPCErrorDetails(msg, func(detail googleRPCDetail) {
+		if detail.Type != "type.googleapis.com/google.rpc.ErrorInfo" || len(detail.Metadata) == 0 {
+			return
+		}
+		if id, _ := detail.Metadata["service_suspended_enforcement_id"].(string); strings.TrimSpace(id) != "" {
+			found = true
+		}
+	})
+	return found
+}
+
+func hasStructuredCreditExhaustionDetail(msg string) bool {
+	found := false
+	visitEmbeddedGoogleRPCErrorDetails(msg, func(detail googleRPCDetail) {
+		if IsCreditExhaustionReason(detail.Reason) {
+			found = true
+		}
+	})
+	return found
+}
+
+func hasMixedNonValidationStrictPolicyDenial(msg string) bool {
+	if nonValidationStrictPolicyReasonRe.MatchString(msg) {
+		return true
+	}
+	found := false
+	visitEmbeddedGoogleRPCErrorDetails(msg, func(detail googleRPCDetail) {
+		if IsNonValidationStrictPolicyReason(detail.Reason) {
+			found = true
+		}
+	})
+	return found
 }
 
 // IsTOSViolationMessage reports whether an agy error describes an account-level
@@ -550,6 +614,7 @@ func PrintResultError(response, stderr string, errorFields ...string) error {
 		}
 	}
 	if found && (strictDenialPriority(structured.Reason) > 0 || IsLicenseUnavailableMessage(structured.ShortError) || IsAccountNotEligibleMessage(structured.ShortError) ||
+		hasEmbeddedServiceSuspendedEnforcementID(structured.ShortError) || hasEmbeddedServiceSuspendedEnforcementID(text) ||
 		(strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED") &&
 			(hasMixedNonValidationStrictPolicyDenial(structured.ShortError) || hasMixedNonValidationStrictPolicyDenial(text)))) {
 		return ClassifyFailure(errors.New(strings.TrimSpace(response)), structured, true, text)
@@ -604,7 +669,7 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 				detail = msg
 			}
 			return classifyLicenseUnavailable(detail, config.Current().AutoDisableInvalidLicense)
-		case IsTOSViolationReason(structured.Reason):
+		case IsTOSViolationReason(structured.Reason) || hasEmbeddedServiceSuspendedEnforcementID(msg):
 			enabled := config.Current().AutoDisableTOS
 			classified := classifyTOSViolation(agytypes.NonEmpty(structured.ShortError, msg), enabled)
 			if enabled {
@@ -626,12 +691,13 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 				return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
 			}
 			return AccountNotEligibleError(detail)
-		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason):
+		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason) || hasStructuredCreditExhaustionDetail(msg):
 			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
 			if r := ExtractRetryAfterSeconds(detail, time.Now()); r > retryAfter {
 				retryAfter = r
 			}
-			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable || retryAfter > 0, retryAfter, IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError))
+			credScoped := IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError) || hasStructuredCreditExhaustionDetail(msg)
+			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable || retryAfter > 0 || credScoped, retryAfter, credScoped)
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
@@ -656,10 +722,17 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 		return classify403(msg, false, true)
 	case !hasStructured && IsAccountNotEligibleMessage(msg):
 		return AccountNotEligibleError(msg)
+	case !hasStructured && hasEmbeddedServiceSuspendedEnforcementID(msg):
+		enabled := config.Current().AutoDisableTOS
+		classified := classifyTOSViolation(msg, enabled)
+		if enabled {
+			return &StructuredTOSError{Err: classified}
+		}
+		return classified
 	case !hasStructured && IsTOSViolationMessage(msg):
 		return classifyTOSViolation(msg, false)
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"), (IsQuotaExhaustionMessage(msg) && !IsServerCapacityMessage(msg)), (strings.Contains(lower, "exhausted") && retryAfter > 0 && !IsServerCapacityMessage(msg)):
-		return classify429(msg, lower, false, true, retryAfter, false)
+	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"), hasStructuredCreditExhaustionDetail(msg), (IsQuotaExhaustionMessage(msg) && !IsServerCapacityMessage(msg)), (strings.Contains(lower, "exhausted") && retryAfter > 0 && !IsServerCapacityMessage(msg)):
+		return classify429(msg, lower, false, true, retryAfter, hasStructuredCreditExhaustionDetail(msg))
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agytypes.NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):
