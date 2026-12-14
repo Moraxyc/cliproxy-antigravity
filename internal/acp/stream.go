@@ -42,11 +42,36 @@ func runACPStream(
 		effectiveTools = nil
 	}
 	allowTools := len(effectiveTools) > 0
+	acpCtx, acpCancel := context.WithCancel(parentCtx)
+	defer acpCancel()
+	startKeepalive := func() {
+		out.StartKeepalive(keepaliveInterval, func(error) { acpCancel() })
+	}
+	// CLIProxyAPI stops failing over once any payload reaches the client, even a
+	// role-only chunk, an empty keepalive, or an initial reasoning update.
+	deferred := cfg.ACPDeferStreamStart
+	var thoughts strings.Builder
+	flushThoughts := func() error {
+		deferred = false
+		if thoughts.Len() == 0 {
+			return nil
+		}
+		err := out.Emit(map[string]any{"reasoning_content": thoughts.String()}, nil, nil)
+		thoughts.Reset()
+		return err
+	}
+
 	guard := &StreamGuard{}
 	filter := openai.NewToolStreamFilter(allowTools)
 	onDelta := func(delta string) error {
 		if ready := guard.Feed(delta); ready != "" {
 			if pending := filter.Feed(ready); pending != "" {
+				if deferred {
+					if err := flushThoughts(); err != nil {
+						return err
+					}
+					startKeepalive()
+				}
 				return out.Emit(map[string]any{"content": pending}, nil, nil)
 			}
 		}
@@ -55,12 +80,21 @@ func runACPStream(
 	var onThought func(string) error
 	if forwardThought {
 		onThought = func(thought string) error {
+			if deferred {
+				const maxDeferredThoughtBytes = 64 << 10
+				if len(thought) <= maxDeferredThoughtBytes-thoughts.Len() {
+					thoughts.WriteString(thought)
+					return nil
+				}
+				if err := flushThoughts(); err != nil {
+					return err
+				}
+				startKeepalive()
+			}
 			return out.Emit(map[string]any{"reasoning_content": thought}, nil, nil)
 		}
 	}
 
-	acpCtx, acpCancel := context.WithCancel(parentCtx)
-	defer acpCancel()
 	result, conv, err := run(
 		acpCtx,
 		onDelta,
@@ -69,8 +103,14 @@ func runACPStream(
 			if !out.HasSent() {
 				guard = &StreamGuard{}
 				filter = openai.NewToolStreamFilter(allowTools)
+				if cfg.ACPDeferStreamStart {
+					deferred = true
+					thoughts.Reset()
+				}
 			}
-			out.StartKeepalive(keepaliveInterval, func(error) { acpCancel() })
+			if !deferred {
+				startKeepalive()
+			}
 		},
 		func() bool { return !out.HasSent() },
 	)
@@ -130,6 +170,12 @@ func runACPStream(
 	}
 	if rem := guard.Flush(); rem != "" {
 		if pending := filter.Feed(rem); pending != "" {
+			if deferred {
+				if err := flushThoughts(); err != nil {
+					out.CloseError(err)
+					return
+				}
+			}
 			if err := out.Emit(map[string]any{"content": pending}, nil, nil); err != nil {
 				out.CloseError(err)
 				return
@@ -141,6 +187,12 @@ func runACPStream(
 		closeConvSession(conv)
 		out.CloseError(toolErr)
 		return
+	}
+	if deferred {
+		if err := flushThoughts(); err != nil {
+			out.CloseError(err)
+			return
+		}
 	}
 	var retainedContent string
 	if isToolCall {

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/acp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -483,6 +484,130 @@ done
 				t.Fatalf("got %#v, want %s/502", pe, pluginabi.ErrorCodeStreamTruncated)
 			}
 		})
+	}
+}
+
+func TestACPDeferredStreamStartAcrossProfiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	const delayedScript = `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  if [ "$1" = "models" ]; then
+    printf 'gemini-4-hydrogen\tGemini 4 Hydrogen\n'
+    exit 0
+  fi
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    session/new)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-defer"}}\n' "$id"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
+      sleep 0.06
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    session/close)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	const malformedEditCall = `<function_calls><invoke name="edit"><parameter name="change">not-json</parameter></invoke></function_calls>`
+	const validEditCall = `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	const typedEditTool = `{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`
+
+	for _, mode := range []string{config.ModeACPThin, config.ModeACPFat} {
+		for _, tc := range []struct {
+			name, reply, code string
+			status            int
+		}{
+			{"capacity", "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model test on the server)", "agy_service_unavailable", 503},
+			{"quota", "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 30m.", "agy_rate_limit", 429},
+			{"malformed", malformedEditCall, "invalid_tool_call", 502},
+			{"text", "answer", "", 0},
+			{"tool", validEditCall, "", 0},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				bin := filepath.Join(dir, "agy")
+				if err := os.WriteFile(bin, []byte(delayedScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				reply, _ := json.Marshal(tc.reply)
+				t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+				useTempModelCache(t)
+				cfg := config.Default()
+				cfg.BinaryPath = bin
+				cfg.Mode = mode
+				cfg.Workdir = dir
+				cfg.ACPDeferStreamStart = true
+				acp.ResetSessionIndexForTest(t.TempDir())
+				acp.ResetQuiesceForTest()
+				SetConfig(cfg)
+				t.Cleanup(func() {
+					acp.CloseAll()
+					acp.DropAllConvs()
+					SetConfig(config.Default())
+				})
+
+				prevEmit, prevClose, prevInterval := openai.StreamEmitChunk, openai.StreamClose, config.StreamKeepaliveOverride
+				t.Cleanup(func() {
+					openai.StreamEmitChunk = prevEmit
+					openai.StreamClose = prevClose
+					config.StreamKeepaliveOverride = prevInterval
+				})
+				config.StreamKeepaliveOverride = 5 * time.Millisecond
+				var stream strings.Builder
+				openai.StreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+				var closeErr error
+				openai.StreamClose = func(_ string, err error) { closeErr = err }
+
+				acctHome := t.TempDir()
+				signInAccount(t, acctHome, "defer@example.com")
+				streamReq := pluginabi.ExecutorRequest{
+					StreamID:     "defer-" + mode + "-" + tc.name,
+					Model:        "agy/default",
+					AuthMetadata: map[string]any{"type": config.ProviderID, "home": acctHome},
+					Payload:      []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hello"}],"tools":[` + typedEditTool + `]}`),
+				}
+				opts, _ := ResolveExecutionOptionsForRequest(streamReq, cfg)
+				acp.ExecuteStream(streamReq, cfg, opts)
+
+				if tc.code != "" {
+					pe := pluginabi.AsError(closeErr)
+					if pe.Code != tc.code || pe.HTTPStatus != tc.status || stream.Len() != 0 {
+						t.Fatalf("want %s/%d before any payload, got %s/%d after %d bytes", tc.code, tc.status, pe.Code, pe.HTTPStatus, stream.Len())
+					}
+					if tc.status == 429 && pe.RetryAfterSeconds != 1800 {
+						t.Fatalf("lost quota reset: %+v", pe)
+					}
+					return
+				}
+				want := `"content":"answer"`
+				if tc.name == "tool" {
+					want = `"tool_calls":[`
+				}
+				text := stream.String()
+				thought := `"reasoning_content":"planning"`
+				before, _, _ := strings.Cut(text, thought)
+				if closeErr != nil || strings.Count(text, thought) != 1 || strings.Count(text, want) != 1 || strings.Index(text, thought) > strings.Index(text, want) || strings.Contains(before, `"content":""`) {
+					t.Fatalf("unexpected response: err=%v stream=%.400s", closeErr, text)
+				}
+			})
+		}
 	}
 }
 

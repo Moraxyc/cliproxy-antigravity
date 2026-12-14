@@ -62,6 +62,7 @@ type Config struct {
 	MaxPromptBytes            int
 	MaxPromptAction           string
 	StreamKeepaliveInterval   string
+	ACPDeferStreamStart       bool
 	Mode                      string
 	ConvDebugFile             string
 	StripClientMetadata       bool

@@ -26,6 +26,7 @@ plugins:
       max_prompt_bytes: 150000       # 0 disables; otherwise >= 16384
       max_prompt_action: "stage"     # stage | error | trim
       stream_keepalive_interval: "15s" # minimum 15s, or 0s to disable
+      acp_defer_stream_start: false  # hold initial ACP keepalives & <=64 KiB thoughts for early failover
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
       acp_max_workers: 0             # 0 = unlimited; > 0 soft-caps resident workers with LRU idle eviction
       strip_client_metadata: false   # opt-in removal of Anthropic transport header lines from system/developer messages
@@ -61,6 +62,7 @@ plugins:
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
 | `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`), `error` (non-retryable HTTP `413` `request_scoped` in all modes), or `trim` (in ACP modes, drops the oldest middle messages and marks the gap, falling back to `stage` if it still cannot fit or attachments are present; `print` mode stages). |
 | `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `15s`; `0s` disables). |
+| `acp_defer_stream_start` | `false` | In ACP streams (`acp` / `acp-thin` and `acp-fat`), delays keepalives and buffers up to 64 KiB of initial reasoning until the first answer text or a validated tool call so CLIProxyAPI can fail over on early errors (quota, capacity, malformed tool calls). Above 64 KiB, normal streaming resumes. No plugin-side retries are added; ensure client/proxy idle timeouts allow a silent first turn and host retries. |
 | `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse and streaming `reasoning_content`), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, and non-streaming/streaming `reasoning_content`). Requests with `conversation_id` always use `print`. |
 | `conv_debug_file` | empty | Optional JSONL file path logging ACP session lookup/store fingerprints (contains message excerpts; enable only for short debugging). |
 | `acp_session_idle_ttl` | `30m` | Idle TTL for cached ACP sessions on requests declaring `tools[]` (`10s`–`168h`). Checked on both lookup and insertion. |

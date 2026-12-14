@@ -40,6 +40,7 @@
 - **`max_prompt_action: error`**: rejects oversized turns with non-retryable HTTP `413` (`request_scoped`) in both `print` and `acp` modes so clients compact before retrying.
 - **`executor.count_tokens`**: always measures the full un-staged conversation without writing temp files or rejecting under `max_prompt_action: error`.
 - **`stream_keepalive_interval`**: emits no-op streaming content deltas (`""`) every `15s` (default) after turn initialization so proxies do not drop long staged turns.
+- **`acp_defer_stream_start`** (default `false`): delays initial ACP keepalives and buffers up to 64 KiB of leading `agent_thought_chunk` reasoning across `acp` / `acp-thin` and `acp-fat` until answer text or a validated tool call is ready, preserving CLIProxyAPI's early-failover window on quota, capacity, or malformed-tool errors.
 
 ## Conversation Resumption & Handoff (`print` Mode)
 

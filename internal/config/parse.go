@@ -325,6 +325,12 @@ func Parse(raw []byte) (Config, error) {
 			} else {
 				cfg.StreamKeepaliveInterval = value
 			}
+		case "acp_defer_stream_start":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: acp_defer_stream_start must be true or false", lineNo)
+			}
+			cfg.ACPDeferStreamStart = parsed
 		case "mode":
 			mode := strings.ToLower(value)
 			switch mode {
