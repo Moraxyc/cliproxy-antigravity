@@ -1218,3 +1218,48 @@ func TestStripClientMetadataAcrossPrintCountTokensAndACP(t *testing.T) {
 		t.Fatalf("ConversationRoutingHeaders affinity key = %q, want %q", got, expectedKey)
 	}
 }
+
+func TestManagementRoutingAndPanelV8Contract(t *testing.T) {
+	raw, err := HandleMethod(pluginabi.MethodManagementRegister, nil)
+	if err != nil {
+		t.Fatalf("MethodManagementRegister: %v", err)
+	}
+	var regEnv struct {
+		Result pluginabi.ManagementRegistrationResponse
+	}
+	if err := json.Unmarshal(raw, &regEnv); err != nil {
+		t.Fatalf("unmarshal registration: %v", err)
+	}
+	if len(regEnv.Result.Routes) != 3 || len(regEnv.Result.Resources) != 1 {
+		t.Fatalf("unexpected management registration: %#v", regEnv.Result)
+	}
+
+	// CPA host delivers full /v0/management/* and /v0/resource/plugins/<id>/* paths to plugins
+	// even after announcing built-in /v0/management retirement (plugin routes stay unaffected).
+	if resp := HandleManagement(pluginabi.ManagementRequest{Method: http.MethodGet, Path: "/v8/management/agy/limits"}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /v8/management/agy/limits status = %d, want 404", resp.StatusCode)
+	}
+	if resp := HandleManagement(pluginabi.ManagementRequest{Method: http.MethodGet, Path: "/v8/resource/plugins/" + config.PluginID + agy.AccountsResourcePath}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /v8/resource/plugins/... status = %d, want 404", resp.StatusCode)
+	}
+	page := HandleManagement(pluginabi.ManagementRequest{Method: http.MethodGet, Path: "/v0/resource/plugins/" + config.PluginID + agy.AccountsResourcePath})
+	if page.StatusCode != http.StatusOK {
+		t.Fatalf("GET accounts resource status = %d, want 200", page.StatusCode)
+	}
+	html := string(page.Body)
+	for _, want := range []string{
+		"/v0/management/agy/accounts",
+		"/v0/management/agy/limits",
+		"/v0/management/agy/accounts/reset-cooldown",
+		"/v8/management/credentials/status",
+		"/v8/management/credentials",
+		"/v8/management/oauth/auth-url",
+		"/v8/management/oauth/callback",
+		"/v8/management/oauth/status",
+		"/v8/management/oauth/session",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("accounts page missing expected endpoint %q", want)
+		}
+	}
+}
