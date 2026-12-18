@@ -60,6 +60,7 @@ func WriteToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
 	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
+	b.WriteString("Stop at </function_calls>. Never simulate tool results, subsequent user turns, or client messages.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -218,32 +219,67 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	return nil, ""
 }
 
+// A model can continue a valid call with a simulated bridge transcript. Match
+// only the start of the suffix, never markers in arguments or explanatory prose.
+var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
+
+func simulatedToolTurn(suffix string) bool {
+	suffix = strings.TrimSpace(suffix)
+	// Some models emit a localized speaker label before the request envelope.
+	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
+		suffix = strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
+		suffix = strings.TrimSpace(rest)
+	}
+	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
+}
+
 // DecodeToolReply separates rejected tool attempts from ordinary text without
 // exposing arguments in either logs or the client error.
 func DecodeToolReply(response string, tools []json.RawMessage) ([]ToolCall, bool, error) {
+	var reason string
+	calls, ok, err := decodeToolReplyReason(response, tools, &reason)
+	return calls, ok, err
+}
+
+func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]ToolCall, bool, error) {
 	names := ToolNamesFromSpecs(tools)
 	calls, reason := parseToolCallsWithReason(response, tools, names)
+	setReason := func() {
+		if rejection != nil {
+			*rejection = reason
+		}
+	}
 	if len(calls) > 0 || len(names) == 0 {
+		setReason()
 		return calls, len(calls) > 0, nil
 	}
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if body, leading := strings.CutPrefix(text, wrapper.open); leading {
-			// A closed example followed by prose still belongs in the text channel.
+			// A closed example followed by prose still belongs in the text channel,
+			// unless the suffix simulates a follow-up client turn.
 			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
 				if _, example := ParseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					return nil, false, nil
+					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
+						setReason()
+						return nil, false, nil
+					}
+					reason = "simulated_tool_turn"
 				}
 			}
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				setReason()
 				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
 				return nil, false, pluginabi.NewError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
 			}
 			break
 		}
 	}
+	setReason()
 	return nil, false, nil
 }
 
