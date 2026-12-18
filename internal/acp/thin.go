@@ -25,6 +25,7 @@ import (
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
 type thinPlan struct {
+	canRepair         func() bool // Streaming only: false after answer text is sent.
 	full              []media.PromptBlock
 	hasFull           bool
 	follow            []media.PromptBlock
@@ -257,6 +258,22 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
+	if canRetry != nil {
+		plan.canRepair = canRetry
+	}
+	var held *acpClient
+	var holdForRepair func(*acpClient)
+	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+		holdForRepair = func(c *acpClient) {
+			c.busy.Add(1)
+			held = c
+		}
+		defer func() {
+			if held != nil {
+				releaseFunc(held)()
+			}
+		}()
+	}
 	hasStreamCallbacks := onDelta != nil || onThought != nil
 	emitted := false
 	wrappedDelta := func(text string) error {
@@ -284,11 +301,17 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	} else {
 		plan.activeStagedBytes = plan.fullStagedBytes
 	}
-	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse)
+	result, conv, err, retryable := runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, plan.reuse, holdForRepair)
 	var violation *agy.StructuredTOSError
 	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || (plan.reuse != nil && sessionGone(err))) {
-		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil)
+		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, holdForRepair)
+	}
+	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+			next, session, err, _ := runThinOnce(ctx, cfg, opts, plan, nil, nil, onPromptStart, blocks, conv, nil)
+			return next, session, err
+		})
 	}
 	if err != nil {
 		return agytypes.Result{}, nil, agy.HandleTOSFailover(cfg.AccountHome, err)
@@ -297,12 +320,15 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	return result, conv, nil
 }
 
-func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv) (agytypes.Result, *Conv, error, bool) {
+func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *thinPlan, onDelta, onThought func(string) error, onPromptStart func(), blocksOverride []media.PromptBlock, reuse *Conv, holdForRepair func(*acpClient)) (agytypes.Result, *Conv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var blocks []media.PromptBlock
 	if reuse != nil {
 		blocks = plan.follow
+		if len(blocksOverride) > 0 {
+			blocks = blocksOverride
+		}
 		c, sessionID = reuse.client, reuse.sessionID
 		release, ok := reserveClient(c)
 		if !ok {
@@ -343,6 +369,9 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 		return result, nil, err, retryable
 	}
 	c.unregister(sessionID)
+	if holdForRepair != nil {
+		holdForRepair(c)
+	}
 	return result, &Conv{client: c, sessionID: sessionID}, nil, false
 }
 

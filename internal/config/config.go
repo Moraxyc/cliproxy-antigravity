@@ -69,6 +69,7 @@ type Config struct {
 	ACPSessionIdleTTL         time.Duration
 	ACPOneShotSessionTTL      time.Duration
 	ACPSessionCacheSize       int
+	ToolCallRepairAttempts    int
 	ACPMaxWorkers             int
 	DisableSystemPromptAppend bool
 	SensitiveWords            []string
@@ -94,6 +95,7 @@ func Default() Config {
 		ACPSessionIdleTTL:       DefaultACPSessionIdleTTL,
 		ACPOneShotSessionTTL:    DefaultACPSessionIdleTTL,
 		ACPSessionCacheSize:     DefaultACPSessionCacheSize,
+		ToolCallRepairAttempts:  2,
 	}
 }
 

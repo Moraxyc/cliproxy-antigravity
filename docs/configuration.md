@@ -27,6 +27,7 @@ plugins:
       max_prompt_action: "stage"     # stage | error | trim
       stream_keepalive_interval: "15s" # minimum 15s, or 0s to disable
       acp_defer_stream_start: false  # hold initial ACP keepalives & <=64 KiB thoughts for early failover
+      tool_call_repair_attempts: 2   # ACP only; same-session correction turns for rejected tool calls (0-5)
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
       acp_max_workers: 0             # 0 = unlimited; > 0 soft-caps resident workers with LRU idle eviction
       strip_client_metadata: false   # opt-in removal of Anthropic transport header lines from system/developer messages
@@ -68,6 +69,7 @@ plugins:
 | `acp_session_idle_ttl` | `30m` | Idle TTL for cached ACP sessions on requests declaring `tools[]` (`10s`–`168h`). Checked on both lookup and insertion. |
 | `acp_oneshot_session_ttl` | `30m` | Idle TTL for cached ACP sessions on tool-less turns (`10s`–`168h`). |
 | `acp_session_cache_size` | `256` | Maximum in-memory cached ACP sessions before LRU eviction (`16`–`10000`). Lowering it trims excess sessions immediately. |
+| `tool_call_repair_attempts` | `2` | ACP only (0–5). Extra same-session turns for rejected tool calls before any answer text or calls have been sent; uses the original request timeout. Only a parsed tool call can replace the rejected reply, and additional turns can incur token charges. `0` disables repair. |
 | `acp_max_workers` | `0` | Optional soft cap on resident `agy acp` processes across accounts; idle workers are evicted least-recently-used first while busy workers keep running (`0` = unlimited). |
 | `strip_client_metadata` | `false` | Opt-in removal of standalone `x-anthropic-billing-header:`, `anthropic-version:`, and `anthropic-beta:` lines from `system` and `developer` messages across `print`, `acp` / `acp-thin`, `acp-fat` (including affinity fingerprints), and `count_tokens`. User messages are never modified. |
 | `accounts_dir` | empty | Directory holding one `agy` home per account. Panel-added accounts go here (`~/.agy-accounts` when empty). |

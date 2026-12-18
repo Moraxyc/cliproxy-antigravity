@@ -243,6 +243,12 @@ func DecodeToolReply(response string, tools []json.RawMessage) ([]ToolCall, bool
 	return calls, ok, err
 }
 
+// DecodeToolReplyReason mirrors DecodeToolReply and stores the rejection reason
+// in rejection when non-nil, for ACP repair prompts and logs.
+func DecodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]ToolCall, bool, error) {
+	return decodeToolReplyReason(response, tools, rejection)
+}
+
 func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]ToolCall, bool, error) {
 	names := ToolNamesFromSpecs(tools)
 	calls, reason := parseToolCallsWithReason(response, tools, names)

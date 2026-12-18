@@ -41,6 +41,7 @@
 - **`executor.count_tokens`**: always measures the full un-staged conversation without writing temp files or rejecting under `max_prompt_action: error`.
 - **`stream_keepalive_interval`**: emits no-op streaming content deltas (`""`) every `15s` (default) after turn initialization so proxies do not drop long staged turns.
 - **`acp_defer_stream_start`** (default `false`): delays initial ACP keepalives and buffers up to 64 KiB of leading `agent_thought_chunk` reasoning across `acp` / `acp-thin` and `acp-fat` until answer text or a validated tool call is ready, preserving CLIProxyAPI's early-failover window on quota, capacity, or malformed-tool errors.
+- **`tool_call_repair_attempts`** (default `2`, range `0`–`5`, ACP only): when a tool reply is rejected before any answer text or calls are sent, the same ACP session receives a bounded correction turn that names only the rejection reason, never the raw arguments. Correction output is fully buffered, usage from all attempts is summed, and only a parsed tool call can replace the rejection; `0` disables repair.
 
 ## Conversation Resumption & Handoff (`print` Mode)
 

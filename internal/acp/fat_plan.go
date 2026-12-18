@@ -24,6 +24,7 @@ import (
 // Plan carries the prompts for an acp-fat request: when a stored session matches the history,
 // only follow is built up front so historical attachment URLs are only fetched on a miss/replay.
 type Plan struct {
+	canRepair         func() bool // Streaming only: false after answer text is sent.
 	full              []media.PromptBlock
 	systemPrompt      string
 	fullMode          int // 0=unset, 1=inline, 2=split

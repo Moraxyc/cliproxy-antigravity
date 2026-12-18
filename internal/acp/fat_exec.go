@@ -24,6 +24,22 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
+	if canRetry != nil {
+		plan.canRepair = canRetry
+	}
+	var held *acpClient
+	var holdForRepair func(*acpClient)
+	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+		holdForRepair = func(c *acpClient) {
+			c.busy.Add(1)
+			held = c
+		}
+		defer func() {
+			if held != nil {
+				releaseFunc(held)()
+			}
+		}()
+	}
 	hasStreamCallbacks := onDelta != nil || onThought != nil
 	emitted := false
 	wrappedDelta := func(text string) error {
@@ -47,7 +63,7 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		return !hasStreamCallbacks || !emitted
 	}
 	plan.executed = plan.plannedSessionPath()
-	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, plan.reuse, plan.resumeID)
+	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, plan.reuse, plan.resumeID, holdForRepair)
 	// A reused session that is gone (agy restarted, session evicted) or a saved one that cannot be
 	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
 	// chunk reached the client.
@@ -56,7 +72,13 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
 		plan.executed = "replay"
-		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, "")
+		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, "", holdForRepair)
+	}
+	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+			next, session, err, _ := runFatOnce(ctx, cfg, opts, plan, nil, nil, onPromptStart, blocks, conv, "", nil)
+			return next, session, err
+		})
 	}
 	if err != nil {
 		return agytypes.Result{}, nil, agy.HandleTOSFailover(cfg.AccountHome, err)
@@ -65,12 +87,15 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	return result, conv, nil
 }
 
-func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), reuse *Conv, resumeID string) (agytypes.Result, *Conv, error, bool) {
+func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), blocksOverride []media.PromptBlock, reuse *Conv, resumeID string, holdForRepair func(*acpClient)) (agytypes.Result, *Conv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var blocks []media.PromptBlock
 	if reuse != nil {
 		blocks = plan.follow
+		if len(blocksOverride) > 0 {
+			blocks = blocksOverride
+		}
 		c, sessionID = reuse.client, reuse.sessionID
 		release, ok := reserveClient(c)
 		if !ok {
@@ -126,6 +151,9 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 		return result, nil, err, retryable
 	}
 	c.unregister(sessionID)
+	if holdForRepair != nil {
+		holdForRepair(c)
+	}
 	return result, &Conv{client: c, sessionID: sessionID}, nil, false
 }
 

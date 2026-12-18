@@ -372,6 +372,30 @@ func TestParseACPSessionSettings(t *testing.T) {
 	}
 }
 
+func TestParseToolCallRepairAttempts(t *testing.T) {
+	if def := Default(); def.ToolCallRepairAttempts != 2 {
+		t.Fatalf("default ToolCallRepairAttempts = %d, want 2", def.ToolCallRepairAttempts)
+	}
+	for _, value := range []string{"0", "5"} {
+		cfg, err := Parse([]byte("tool_call_repair_attempts: " + value))
+		if err != nil {
+			t.Fatalf("Parse(%s): %v", value, err)
+		}
+		want := 0
+		if value == "5" {
+			want = 5
+		}
+		if cfg.ToolCallRepairAttempts != want {
+			t.Fatalf("Parse(%s) = %d, want %d", value, cfg.ToolCallRepairAttempts, want)
+		}
+	}
+	for _, value := range []string{"-1", "6", "x"} {
+		if _, err := Parse([]byte("tool_call_repair_attempts: " + value)); err == nil {
+			t.Errorf("accepted %q", value)
+		}
+	}
+}
+
 func TestParseACPMaxWorkers(t *testing.T) {
 	if def := Default(); def.ACPMaxWorkers != 0 {
 		t.Fatalf("default ACPMaxWorkers = %d, want 0", def.ACPMaxWorkers)
