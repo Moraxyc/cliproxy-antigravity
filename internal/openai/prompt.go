@@ -219,9 +219,17 @@ func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string
 	}
 	hasTools := len(tools) > 0
 	prefix := func() string {
+		// Print mode stages media into mediaRefs; ACP mode links it as resource_link
+		// attachments. Either way the model must be allowed to read those files.
+		var mediaPaths []string
+		if mediaRefs != nil {
+			mediaPaths = append(mediaPaths, *mediaRefs...)
+		}
+		if attachments != nil {
+			mediaPaths = append(mediaPaths, media.PathsFromBlocks(*attachments)...)
+		}
+		hasMedia := len(mediaPaths) > 0
 		var b strings.Builder
-		printPaths := attachments == nil && mediaRefs != nil && len(*mediaRefs) > 0
-		hasMedia := printPaths || hasResourceLinks(attachments)
 		if convID == "" {
 			b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 			b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
@@ -231,8 +239,8 @@ func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string
 		} else if req.WebSearch {
 			b.WriteString(WebSearchTurnNote)
 		}
-		if printPaths {
-			WriteAttachmentPaths(&b, "Staged attachments:", *mediaRefs)
+		if hasMedia {
+			WriteAttachmentPaths(&b, "Staged attachments:", mediaPaths)
 			b.WriteByte('\n')
 		}
 		return b.String()
@@ -475,10 +483,14 @@ func BuildFollowUpPromptWithSearch(messages []Message, hasTools, webSearch bool,
 	directive := ToolChoiceInstruction(tc, hasTools)
 	allowToolsThisTurn := hasTools && tc.Mode != "none"
 	prefix := func() string {
-		if hasResourceLinks(attachments) {
-			return ReadPolicyWithSearch(false, allowToolsThisTurn, true, webSearch)
+		if !hasResourceLinks(attachments) {
+			return ""
 		}
-		return ""
+		var b strings.Builder
+		b.WriteString(ReadPolicyWithSearch(false, allowToolsThisTurn, true, webSearch))
+		WriteAttachmentPaths(&b, "Staged attachments:", media.PathsFromBlocks(*attachments))
+		b.WriteByte('\n')
+		return b.String()
 	}
 	var b strings.Builder
 	for i, msg := range messages {

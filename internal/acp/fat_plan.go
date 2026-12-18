@@ -302,6 +302,9 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 	promptBytes := len(text)
 	stagedBytes := 0
 	if err == nil && p.cfg.MaxPromptBytes > 0 && len(text) > p.cfg.MaxPromptBytes {
+		if len(media.PathsFromBlocks(attachments)) > 0 {
+			text = openai.WithStagedReadPolicy(text)
+		}
 		staged := openai.SanitizeStagedPrompt(text)
 		var path string
 		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {

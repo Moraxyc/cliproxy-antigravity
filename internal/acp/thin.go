@@ -60,7 +60,7 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool, me
 		return "", 0, openai.PromptTooLargeError(len(text), limit, messages, toolCount)
 	}
 	hasTools := toolCount > 0
-	if !followUp {
+	if !followUp || len(mediaPaths) > 0 {
 		text = openai.WithStagedReadPolicy(text)
 	}
 	staged := openai.SanitizeStagedPrompt(text)

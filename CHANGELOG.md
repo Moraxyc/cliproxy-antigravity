@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- ACP reused and resumed sessions now grant read access to staged audio and document `resource_link` attachments: follow-up prompts list the staged attachment paths under `Staged attachments:`, oversized follow-up handoffs keep the same attachment scope, and the staged read policy is applied when attachments are present (#95).
+
 ### Changed
 
 - Aligned error classification, model resolution, and the documented host baseline with CLIProxyAPI `v8.1.31`:
