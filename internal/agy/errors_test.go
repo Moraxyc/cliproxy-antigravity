@@ -564,6 +564,26 @@ func TestClassifyServiceSuspendedEnforcementIDMetadata(t *testing.T) {
 	}
 }
 
+func TestClassifyNotFoundBanner(t *testing.T) {
+	for _, text := range []string{"⚠ NOT_FOUND (code 404): Requested entity was not found.", "\n⚠️ not_found (code 404): requested entity was not found.\n"} {
+		pe := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), text))
+		if pe.Code != "agy_upstream_not_found" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable {
+			t.Fatalf("ClassifyError(%q) = %#v, want retryable 502 agy_upstream_not_found", text, pe)
+		}
+	}
+	for _, text := range []string{
+		"The API returned ⚠ NOT_FOUND (code 404): Requested entity was not found.",
+		"⚠ Your app returned a 404.",
+		"NOT_FOUND (code 404): Requested entity was not found.",
+		"⚠ NOT_FOUND (code 404): Requested entity was not found.\nThis is an example.",
+		"⚠ NOT_FOUND (code 404): Another message.",
+	} {
+		if IsErrorBanner(text) {
+			t.Errorf("IsErrorBanner(%q) = true, want false", text)
+		}
+	}
+}
+
 func TestClassifyUntypedStrictDenials(t *testing.T) {
 	// Untyped hard-billing detail (no @type) terminates as credential-scoped 429.
 	billing := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"limit reached","details":[{"reason":"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED"}]}}`

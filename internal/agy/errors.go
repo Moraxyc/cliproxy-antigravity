@@ -27,6 +27,8 @@ const (
 	AgyEligibilityPrefix = "eligibility check failed"
 	AgyTOSBannerPrefix   = "this service has been disabled in this account"
 	AgyWeeklyLimitPrefix = "antigravity weekly limit for "
+	// AgyNotFoundBanner matches only the complete CLI warning, not prose that mentions a 404.
+	AgyNotFoundBanner = "not_found (code 404): requested entity was not found."
 
 	defaultCapacityCooldownSeconds    = 120
 	licenseUnavailableCooldownSeconds = 30
@@ -593,8 +595,23 @@ func IsErrorBanner(msg string) bool {
 	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
 		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
 		(strings.HasPrefix(body, AgyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
-	return IsCapacityBanner(body) || quotaBanner || IsAccountNotEligibleMessage(body) ||
+	return body == AgyNotFoundBanner || IsCapacityBanner(body) || quotaBanner || IsAccountNotEligibleMessage(body) ||
 		IsVerificationRequiredMessage(body) || IsTOSViolationMessage(body) || IsLicenseUnavailableMessage(body)
+}
+
+// hasNotFoundBannerLine reports whether msg contains the exact standalone
+// NOT_FOUND warning as its own line.
+func hasNotFoundBannerLine(msg string) bool {
+	for _, line := range strings.Split(msg, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || !strings.HasPrefix(trimmed, "⚠") {
+			continue
+		}
+		if WarningBody(trimmed) == AgyNotFoundBanner {
+			return true
+		}
+	}
+	return false
 }
 
 func isTransientTransportError(err error, lower string) bool {
@@ -745,6 +762,9 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pluginabi.NewRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
+	}
+	if hasNotFoundBannerLine(msg) {
+		return pluginabi.NewRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)
 	}
 
 	retryAfter := ExtractRetryAfterSeconds(msg, time.Now())

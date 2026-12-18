@@ -81,6 +81,14 @@ func streamHeldForLeadingBanner(streamed string) bool {
 // streamCouldBeErrorBanner reports whether the normalized text after a leading ⚠
 // is still compatible with any known upstream error banner starter.
 func streamCouldBeErrorBanner(lower string) bool {
+	// NOT_FOUND is classified only as an exact standalone banner, so release
+	// the hold as soon as non-space text follows it.
+	if strings.HasPrefix(agy.AgyNotFoundBanner, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, agy.AgyNotFoundBanner); ok {
+		return strings.TrimSpace(after) == ""
+	}
 	for _, prefix := range [...]string{
 		"no capacity available for model ",
 		"our servers are experiencing high traffic",
@@ -140,6 +148,14 @@ func classifyACPBanner(banner string, strict bool) error {
 		return nil
 	}
 	lower := strings.ToLower(banner)
+	// NOT_FOUND is classified only as the exact standalone leading banner; a
+	// trailing or multi-line explanation is ordinary reply text.
+	if agy.WarningBody(banner) == agy.AgyNotFoundBanner {
+		if strict {
+			return nil
+		}
+		return pluginabi.NewRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)
+	}
 	if strings.Contains(lower, "agent execution terminated due to error") {
 		return pluginabi.NewRetryableError("agy_execution_error", banner, http.StatusBadGateway)
 	}

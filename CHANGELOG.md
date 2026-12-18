@@ -6,6 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
+- The standalone `⚠ NOT_FOUND (code 404): Requested entity was not found.` ACP/print warning banner is now classified as retryable `502` `agy_upstream_not_found`, while ACP streams release the banner hold as soon as non-space reply text follows it and prose mentioning a 404 stays an ordinary reply (#92).
 - ACP reused and resumed sessions now grant read access to staged audio and document `resource_link` attachments: follow-up prompts list the staged attachment paths under `Staged attachments:`, oversized follow-up handoffs keep the same attachment scope, and the staged read policy is applied when attachments are present (#95).
 
 ### Changed
