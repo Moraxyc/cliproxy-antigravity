@@ -6,6 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
+- `enforce_limits` now checks the shared quota before generation on a cold or invalidated cache, waiting up to 750 ms for a single usage probe while an aged snapshot is served and refreshed in the background. Group matching uses only the explicit `Models within this group:` list with effort and thinking suffixes ignored, so ambiguous or prefix-only matches and unconfirmed buckets are never blocked, and a generation rate-limit error invalidates only its account (#93).
 - With `auto_disable_tos` enabled, a Terms-of-Service banner without a structured suspension reason still never disables an account. It now returns an error noting that the account was left enabled for manual review and logs the account home; a stderr banner beside a reasonless `AGY_ERROR` is flagged the same way, and with the option off it no longer replaces a structured quota error (#91).
 - The standalone `⚠ NOT_FOUND (code 404): Requested entity was not found.` ACP/print warning banner is now classified as retryable `502` `agy_upstream_not_found`, while ACP streams release the banner hold as soon as non-space reply text follows it and prose mentioning a 404 stays an ordinary reply (#92).
 - ACP reused and resumed sessions now grant read access to staged audio and document `resource_link` attachments: follow-up prompts list the staged attachment paths under `Staged attachments:`, oversized follow-up handoffs keep the same attachment scope, and the staged read policy is applied when attachments are present (#95).

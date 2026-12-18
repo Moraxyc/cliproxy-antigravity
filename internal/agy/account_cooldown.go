@@ -148,7 +148,14 @@ func NoteAccountCooldownFromError(home string, err error) bool {
 		return false
 	}
 	var pe *pluginabi.Error
-	if !errors.As(err, &pe) || !pe.Retryable {
+	if !errors.As(err, &pe) {
+		return false
+	}
+	if pe.Code == "agy_rate_limit" {
+		markRateLimitLimitsStale(home)
+		return false
+	}
+	if !pe.Retryable {
 		return false
 	}
 	switch pe.Code {
@@ -162,4 +169,22 @@ func NoteAccountCooldownFromError(home string, err error) bool {
 	}
 	AccountCooldowns.Set(home, d, pe.Code)
 	return true
+}
+
+// markRateLimitLimitsStale refreshes only the account that reported the quota
+// error. Explicit HOME can isolate the keyring, so both views of the process
+// home are invalidated without sharing their credentials or snapshots.
+func markRateLimitLimitsStale(home string) {
+	cfg := config.Default()
+	cfg.AccountHome = home
+	MarkAccountLimitsStale(cfg)
+	if processHome, err := os.UserHomeDir(); err == nil && processHome != "" {
+		if home == "" {
+			c := config.Default()
+			c.AccountHome = filepath.Clean(processHome)
+			MarkAccountLimitsStale(c)
+		} else if filepath.Clean(home) == filepath.Clean(processHome) {
+			MarkAccountLimitsStale(config.Default())
+		}
+	}
 }

@@ -57,13 +57,11 @@ type UsageCommandOutput struct {
 
 // Exhausted reports whether an enabled bucket has no quota left and has not reset yet.
 func (b LimitBucket) Exhausted(now time.Time) bool {
-	if b.Disabled || b.RemainingFraction == nil || *b.RemainingFraction > 0 {
+	if b.Disabled || b.RemainingFraction == nil || *b.RemainingFraction != 0 {
 		return false
 	}
-	if reset, ok := b.ResetAt(); ok && !reset.After(now) {
-		return false
-	}
-	return true
+	reset, ok := b.ResetAt()
+	return ok && reset.After(now)
 }
 
 func (b LimitBucket) ResetAt() (time.Time, bool) {
@@ -74,42 +72,39 @@ func (b LimitBucket) ResetAt() (time.Time, bool) {
 	return t, err == nil
 }
 
-// ModelSlugs returns slugified model names from "Models within this group: A, B, C".
-func (g LimitGroup) ModelSlugs() []string {
-	desc := g.Description
-	if idx := strings.IndexByte(desc, ':'); idx >= 0 {
-		desc = desc[idx+1:]
-	}
-	var slugs []string
-	for _, name := range strings.Split(desc, ",") {
-		if slug := SlugifyModelLabel(StripEffortLabel(name)); slug != "" {
-			slugs = append(slugs, slug)
-		}
-	}
-	return slugs
+func quotaModelSlug(model string) string {
+	slug := SlugifyModelLabel(model)
+	return strings.TrimSuffix(StripEffortSuffix(slug), "-thinking")
 }
 
-// GroupForModel finds the limit group whose model list matches the native agy model,
-// e.g. "claude-opus-4-6-thinking" belongs to the group listing "Claude Opus 4.6".
+// GroupForModel finds the limit group whose explicit "Models within this group"
+// list names the native agy model, e.g. "claude-opus-4-6-thinking" belongs to
+// the group listing "Claude Opus 4.6". Only an explicit, unambiguous usage list
+// establishes shared quota; a prefix-only match may belong to another group.
 func (l *Limits) GroupForModel(nativeModel string) *LimitGroup {
-	if l == nil {
+	slug := quotaModelSlug(nativeModel)
+	if l == nil || slug == "" || slug == "default" {
 		return nil
 	}
-	slug := SlugifyModelLabel(nativeModel)
-	if slug == "" {
-		return nil
-	}
-	var best *LimitGroup
-	bestLen := 0
+	var match *LimitGroup
 	for i := range l.Groups {
-		for _, candidate := range l.Groups[i].ModelSlugs() {
-			if (slug == candidate || strings.HasPrefix(slug, candidate+"-")) && len(candidate) > bestLen {
-				best = &l.Groups[i]
-				bestLen = len(candidate)
+		group := &l.Groups[i]
+		label, names, ok := strings.Cut(group.Description, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(label), "Models within this group") {
+			continue
+		}
+		for _, name := range strings.Split(names, ",") {
+			if quotaModelSlug(name) != slug {
+				continue
 			}
+			if match != nil {
+				return nil
+			}
+			match = group
+			break
 		}
 	}
-	return best
+	return match
 }
 
 func ParseUsageOutput(raw []byte) (Limits, error) {
@@ -223,12 +218,16 @@ type limitsFetchResult struct {
 
 type limitsCache struct {
 	sync.Mutex
-	sessionHome      string
-	limits           *Limits
-	fetchedAt        time.Time
-	binaryPath       string
-	lastErr          error
-	stale            bool
+	sessionHome string
+	limits      *Limits
+	fetchedAt   time.Time
+	binaryPath  string
+	lastErr     error
+	stale       bool
+	// invalidated stays set from MarkAccountLimitsStale until a probe that
+	// started afterwards finishes, so enforcement keeps waiting for it.
+	invalidated      bool
+	invalidationSeq  uint64
 	flight           singleflight.Group
 	runtimeExhausted map[string]time.Time
 }
@@ -315,6 +314,8 @@ func MarkLimitsStale() {
 	for _, c := range limitsState.byHome {
 		c.Lock()
 		c.stale = true
+		c.invalidated = true
+		c.invalidationSeq++
 		c.Unlock()
 	}
 }
@@ -323,15 +324,17 @@ func MarkAccountLimitsStale(cfg config.Config) {
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	c.stale = true
+	c.invalidated = true
+	c.invalidationSeq++
 	c.Unlock()
 }
 
 func (c *limitsCache) needsRefreshLocked(cfg config.Config) bool {
-	return c.stale || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)
+	return c.stale || c.invalidated || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)
 }
 
 func (c *limitsCache) hasFreshLimitsLocked(cfg config.Config, now time.Time) bool {
-	return c.limits != nil && c.lastErr == nil && !c.stale && !c.fetchedAt.IsZero() &&
+	return c.limits != nil && c.lastErr == nil && !c.stale && !c.invalidated && !c.fetchedAt.IsZero() &&
 		c.binaryPath == cfg.BinaryPath && now.Sub(c.fetchedAt) < limitsRefreshInterval(cfg)
 }
 
@@ -358,12 +361,24 @@ func (c *limitsCache) store(cfg config.Config, limits Limits, err error) {
 
 func (c *limitsCache) startFlight(ctx context.Context, cfg config.Config) <-chan singleflight.Result {
 	return c.flight.DoChan(cfg.BinaryPath, func() (any, error) {
+		c.Lock()
+		probeSeq := c.invalidationSeq
+		// Consume the stale flag at launch, not completion: a generation error
+		// during the probe requires another snapshot.
+		c.stale = false
+		c.Unlock()
 		limits, err := fetchLimitsWithContext(ctx, cfg)
 		if err != nil && pluginabi.ContextErr(ctx) != nil {
 			// Preserve cached/stale state when the caller canceled rather than caching a failure.
+			c.Lock()
+			c.stale = true
+			c.Unlock()
 			return limitsFetchResult{err: err, canceled: true}, nil
 		}
 		c.store(cfg, limits, err)
+		c.Lock()
+		c.invalidated = c.invalidationSeq != probeSeq
+		c.Unlock()
 		return limitsFetchResult{err: err}, nil
 	})
 }
@@ -425,6 +440,43 @@ func CachedLimits(cfg config.Config) *Limits {
 		_ = c.startFlight(context.Background(), cfg)
 	}
 	return cached
+}
+
+// lookupLimits waits up to wait for a shared probe. Management waits via the
+// context-aware path, headers never wait, and enforcement has one time budget
+// even when a concurrent invalidation requires a second probe.
+func lookupLimits(cfg config.Config, wait time.Duration) (*Limits, time.Time, error) {
+	c := limitsCacheFor(cfg)
+	var timeout <-chan time.Time
+	c.Lock()
+	defer c.Unlock()
+	// Only a cold or invalidated cache is worth blocking for. A snapshot that
+	// merely aged past the refresh interval is served while it refreshes.
+	if wait > 0 && c.limits != nil && !c.stale && !c.invalidated && c.binaryPath == cfg.BinaryPath {
+		wait = 0
+	}
+refresh:
+	for attempts := 0; attempts < 2 && (c.stale || c.invalidated || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)); attempts++ {
+		done := c.startFlight(context.Background(), cfg)
+		if wait == 0 {
+			break
+		}
+		if timeout == nil {
+			timeout = time.After(wait)
+		}
+		c.Unlock()
+		select {
+		case <-done:
+			c.Lock()
+		case <-timeout:
+			c.Lock()
+			break refresh
+		}
+	}
+	if c.binaryPath != cfg.BinaryPath {
+		return nil, time.Time{}, nil
+	}
+	return c.limits, c.fetchedAt, c.lastErr
 }
 
 const staleLimitsWait = 2 * time.Second

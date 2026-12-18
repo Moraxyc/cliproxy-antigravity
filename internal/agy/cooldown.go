@@ -14,17 +14,6 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
-func limitsForCheck(cfg config.Config) *Limits {
-	c := limitsCacheFor(cfg)
-	c.Lock()
-	stale := c.stale
-	c.Unlock()
-	if stale {
-		return refreshLimitsBounded(cfg, staleLimitsWait)
-	}
-	return CachedLimits(cfg)
-}
-
 func runtimeLimitKey(limits *Limits, nativeModel string) string {
 	if group := limits.GroupForModel(nativeModel); group != nil && strings.TrimSpace(group.Name) != "" {
 		return "group:" + group.Name
@@ -224,7 +213,10 @@ func CheckModelLimits(cfg config.Config, nativeModel string) error {
 	if !cfg.LimitsTracking || !cfg.EnforceLimits {
 		return nil
 	}
-	limits := limitsForCheck(cfg)
+	if strings.TrimSpace(nativeModel) == "" {
+		return nil
+	}
+	limits, _, _ := lookupLimits(cfg, 750*time.Millisecond)
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	defer c.Unlock()
