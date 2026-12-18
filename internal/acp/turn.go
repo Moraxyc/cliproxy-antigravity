@@ -44,6 +44,15 @@ func acpModelChoice(opts agytypes.Options, models acpModelSet) string {
 			}
 		}
 	}
+	// A bare Gemini family ID that the session does not offer directly resolves to
+	// a concrete variant in CLIProxyAPI's default variant order.
+	if !models.has(native) && agy.IsBareGeminiFamilyID(native) {
+		for _, suffix := range agy.DefaultBareGeminiVariantSuffixes() {
+			if candidate := native + "-" + suffix; models.has(candidate) {
+				return candidate
+			}
+		}
+	}
 	return native
 }
 

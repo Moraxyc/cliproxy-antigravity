@@ -355,10 +355,98 @@ func visitEmbeddedGoogleRPCErrorDetails(msg string, visit func(googleRPCDetail))
 	}
 }
 
+const googleRPCErrorInfoType = "type.googleapis.com/google.rpc.ErrorInfo"
+
+// IsStrictDenialReason mirrors CLIProxyAPI's IsStrictAICodeDenialReason: every
+// reason that must terminate immediately, including hard-billing reasons.
+func IsStrictDenialReason(reason string) bool {
+	reason = strings.ToUpper(strings.TrimSpace(reason))
+	if reason == "" {
+		return false
+	}
+	if IsTOSViolationReason(reason) || IsNonValidationStrictPolicyReason(reason) || IsCreditExhaustionReason(reason) {
+		return true
+	}
+	switch reason {
+	case "VALIDATION_REQUIRED",
+		"API_KEY_INVALID",
+		"INVALID_API_KEY",
+		"ACCESS_TOKEN_EXPIRED",
+		"AUTH_FAILED",
+		"UNAUTHENTICATED":
+		return true
+	default:
+		return false
+	}
+}
+
+// denialPriority mirrors CLIProxyAPI's GoogleRPCErrorInfo.DenialPriority so the
+// most important strict denial wins when several details are present.
+func denialPriority(reason string) int {
+	reason = strings.ToUpper(strings.TrimSpace(reason))
+	if IsTOSViolationReason(reason) {
+		return 30
+	}
+	switch reason {
+	case "AI_POLICY_REQUIRED", "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI", "VALIDATION_REQUIRED", "SECURITY_POLICY_VIOLATED",
+		"ACCOUNT_SUSPENDED", "SERVICE_SUSPENDED", "USER_SUSPENDED", "USER_DISABLED", "ACCOUNT_DISABLED":
+		return 20
+	case "PROJECT_DISABLED":
+		return 15
+	case "CONSUMER_INVALID", "AUTH_FAILED", "UNAUTHENTICATED":
+		return 5
+	case "ACCESS_TOKEN_EXPIRED":
+		return 0
+	default:
+		return 10
+	}
+}
+
+// UntypedDenialReason returns the highest-priority strict denial reason carried
+// by an embedded Google RPC detail that omits "@type". CLIProxyAPI treats those
+// as untyped denials instead of ignoring them.
+func UntypedDenialReason(msg string) (string, bool) {
+	best, bestPriority := "", -1
+	visitEmbeddedGoogleRPCErrorDetails(msg, func(detail googleRPCDetail) {
+		if strings.TrimSpace(detail.Type) != "" {
+			return
+		}
+		reason := strings.ToUpper(strings.TrimSpace(detail.Reason))
+		if reason == "" || !IsStrictDenialReason(reason) {
+			return
+		}
+		if priority := denialPriority(reason); priority > bestPriority {
+			best, bestPriority = reason, priority
+		}
+	})
+	return best, best != ""
+}
+
+// PolicyApprovalID extracts the AI_POLICY_REQUIRED pa_id/paId metadata value
+// from embedded Google RPC ErrorInfo details.
+func PolicyApprovalID(msg string) string {
+	found := ""
+	visitEmbeddedGoogleRPCErrorDetails(msg, func(detail googleRPCDetail) {
+		if found != "" || detail.Type != googleRPCErrorInfoType {
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(detail.Reason), "AI_POLICY_REQUIRED") {
+			return
+		}
+		for _, key := range []string{"pa_id", "paId"} {
+			if value, _ := detail.Metadata[key].(string); strings.TrimSpace(value) != "" {
+				found = strings.TrimSpace(value)
+				return
+			}
+		}
+	})
+	return found
+}
+
 func hasEmbeddedServiceSuspendedEnforcementID(msg string) bool {
 	found := false
 	visitEmbeddedGoogleRPCErrorDetails(msg, func(detail googleRPCDetail) {
-		if detail.Type != "type.googleapis.com/google.rpc.ErrorInfo" || len(detail.Metadata) == 0 {
+		if detail.Type != googleRPCErrorInfoType || len(detail.Metadata) == 0 {
 			return
 		}
 		if id, _ := detail.Metadata["service_suspended_enforcement_id"].(string); strings.TrimSpace(id) != "" {
@@ -661,6 +749,13 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 
 	retryAfter := ExtractRetryAfterSeconds(msg, time.Now())
 
+	untypedReason, hasUntyped := UntypedDenialReason(msg)
+	if reason, ok := UntypedDenialReason(structured.ShortError); ok && (!hasUntyped || denialPriority(reason) > denialPriority(untypedReason)) {
+		untypedReason, hasUntyped = reason, true
+	}
+	untypedAuth := hasUntyped && (untypedReason == "UNAUTHENTICATED" || untypedReason == "API_KEY_INVALID" ||
+		untypedReason == "INVALID_API_KEY" || untypedReason == "AUTH_FAILED" || untypedReason == "ACCESS_TOKEN_EXPIRED")
+
 	if hasStructured {
 		switch {
 		case IsLicenseUnavailableMessage(structured.ShortError) || IsLicenseUnavailableMessage(msg):
@@ -669,7 +764,7 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 				detail = msg
 			}
 			return classifyLicenseUnavailable(detail, config.Current().AutoDisableInvalidLicense)
-		case IsTOSViolationReason(structured.Reason) || hasEmbeddedServiceSuspendedEnforcementID(msg):
+		case IsTOSViolationReason(structured.Reason) || hasEmbeddedServiceSuspendedEnforcementID(msg) || (hasUntyped && IsTOSViolationReason(untypedReason)):
 			enabled := config.Current().AutoDisableTOS
 			classified := classifyTOSViolation(agytypes.NonEmpty(structured.ShortError, msg), enabled)
 			if enabled {
@@ -678,25 +773,27 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 			return classified
 		case IsTOSViolationMessage(structured.ShortError):
 			return classifyTOSViolation(structured.ShortError, false)
-		case IsNonValidationStrictPolicyReason(structured.Reason) || hasMixedNonValidationStrictPolicyDenial(msg) || hasMixedNonValidationStrictPolicyDenial(structured.ShortError):
+		case IsNonValidationStrictPolicyReason(structured.Reason) || hasMixedNonValidationStrictPolicyDenial(msg) || hasMixedNonValidationStrictPolicyDenial(structured.ShortError) || (hasUntyped && IsNonValidationStrictPolicyReason(untypedReason)):
 			if IsTOSViolationMessage(msg) {
 				return classifyTOSViolation(msg, false)
 			}
 			return classifyPermissionDenied(msg)
-		case strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED"):
+		case strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED") || (hasUntyped && untypedReason == "VALIDATION_REQUIRED"):
 			return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
+		case untypedAuth:
+			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case IsAccountNotEligibleMessage(structured.ShortError) || IsAccountNotEligibleMessage(msg):
 			detail := agytypes.NonEmpty(structured.ShortError, msg)
 			if IsVerificationRequiredMessage(detail) || IsVerificationRequiredMessage(msg) {
 				return classify403(agytypes.NonEmpty(msg, structured.ShortError), false, true)
 			}
 			return AccountNotEligibleError(detail)
-		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason) || hasStructuredCreditExhaustionDetail(msg):
+		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests || IsCreditExhaustionReason(structured.Reason) || hasStructuredCreditExhaustionDetail(msg) || (hasUntyped && IsCreditExhaustionReason(untypedReason)):
 			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
 			if r := ExtractRetryAfterSeconds(detail, time.Now()); r > retryAfter {
 				retryAfter = r
 			}
-			credScoped := IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError) || hasStructuredCreditExhaustionDetail(msg)
+			credScoped := IsCreditExhaustionReason(structured.Reason) || IsAccountCreditExhaustion(structured.ShortError) || hasStructuredCreditExhaustionDetail(msg) || (hasUntyped && IsCreditExhaustionReason(untypedReason))
 			return classify429(msg, lower, structured.Status == "RESOURCE_EXHAUSTED", structured.Retryable || retryAfter > 0 || credScoped, retryAfter, credScoped)
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
@@ -722,7 +819,7 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 		return classify403(msg, false, true)
 	case !hasStructured && IsAccountNotEligibleMessage(msg):
 		return AccountNotEligibleError(msg)
-	case !hasStructured && hasEmbeddedServiceSuspendedEnforcementID(msg):
+	case !hasStructured && (hasEmbeddedServiceSuspendedEnforcementID(msg) || (hasUntyped && IsTOSViolationReason(untypedReason))):
 		enabled := config.Current().AutoDisableTOS
 		classified := classifyTOSViolation(msg, enabled)
 		if enabled {
@@ -731,8 +828,14 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 		return classified
 	case !hasStructured && IsTOSViolationMessage(msg):
 		return classifyTOSViolation(msg, false)
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"), hasStructuredCreditExhaustionDetail(msg), (IsQuotaExhaustionMessage(msg) && !IsServerCapacityMessage(msg)), (strings.Contains(lower, "exhausted") && retryAfter > 0 && !IsServerCapacityMessage(msg)):
-		return classify429(msg, lower, false, true, retryAfter, hasStructuredCreditExhaustionDetail(msg))
+	case !hasStructured && (hasMixedNonValidationStrictPolicyDenial(msg) || (hasUntyped && IsNonValidationStrictPolicyReason(untypedReason))):
+		return classifyPermissionDenied(msg)
+	case !hasStructured && hasUntyped && untypedReason == "VALIDATION_REQUIRED":
+		return classify403(msg, false, true)
+	case !hasStructured && untypedAuth:
+		return pluginabi.NewError("agy_authentication_error", agytypes.NonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"), hasStructuredCreditExhaustionDetail(msg), (hasUntyped && IsCreditExhaustionReason(untypedReason)), (IsQuotaExhaustionMessage(msg) && !IsServerCapacityMessage(msg)), (strings.Contains(lower, "exhausted") && retryAfter > 0 && !IsServerCapacityMessage(msg)):
+		return classify429(msg, lower, false, true, retryAfter, hasStructuredCreditExhaustionDetail(msg) || (hasUntyped && IsCreditExhaustionReason(untypedReason)))
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, agytypes.NonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):
@@ -784,6 +887,9 @@ func classify403(msg string, structuredTOS, structuredValidation bool) *pluginab
 }
 
 func classifyPermissionDenied(msg string) *pluginabi.Error {
+	if id := PolicyApprovalID(msg); id != "" {
+		msg = strings.TrimSpace(msg) + " (policy approval id: " + id + ")"
+	}
 	return &pluginabi.Error{
 		Code:       "agy_permission_denied",
 		Message:    agytypes.NonEmpty(msg, "Antigravity denied the request"),

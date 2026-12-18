@@ -323,24 +323,15 @@ func DiscoverCatalogWithDiscovererContext(parentCtx context.Context, cfg config.
 	return models, nativeByID, discoveryComplete
 }
 
-// MergeDiscoveredNativeMap records direct and base-slug mappings deterministically.
+// MergeDiscoveredNativeMap records direct mappings deterministically. Base slugs
+// synthesized from suffixed variants are intentionally not mapped: they have no
+// native agy model ID and are resolved to a concrete variant on demand.
 func MergeDiscoveredNativeMap(nativeByID, mapping map[string]string) {
-	// Pass 1: record direct mappings. Pass 2: normalize derived base slugs so
-	// map iteration order never lets a display label overwrite a clean base slug.
 	for id, native := range mapping {
 		nativeByID[id] = native
 		slug := strings.TrimPrefix(id, "agy/")
 		nativeByID[slug] = native
 		nativeByID["antigravity/"+slug] = native
-	}
-	for id := range mapping {
-		slug := strings.TrimPrefix(id, "agy/")
-		baseSlug := StripEffortSuffix(slug)
-		if baseSlug != slug {
-			nativeByID[baseSlug] = baseSlug
-			nativeByID["agy/"+baseSlug] = baseSlug
-			nativeByID["antigravity/"+baseSlug] = baseSlug
-		}
 	}
 }
 
@@ -353,28 +344,69 @@ func ResolveNativeModelWithContext(ctx context.Context, model string, cfg config
 }
 
 func ResolveNativeModelWithDiscovererContext(ctx context.Context, model string, cfg config.Config, discover bool, discoverer CatalogDiscoverFunc) string {
+	native, _ := resolveNativeModelForEffort(ctx, model, "", cfg, discover, discoverer)
+	return native
+}
+
+// ResolveNativeModelForEffort resolves the native agy model ID together with the
+// reasoning effort that matches it. A bare Gemini family ID that the account
+// catalog only exposes through suffixed variants resolves to a concrete variant
+// (requested thinking level first, then CLIProxyAPI's default variant order).
+func ResolveNativeModelForEffort(ctx context.Context, model, effort string, cfg config.Config, discover bool) (string, string) {
+	return resolveNativeModelForEffort(ctx, model, effort, cfg, discover, nil)
+}
+
+func resolveNativeModelForEffort(ctx context.Context, model, effort string, cfg config.Config, discover bool, discoverer CatalogDiscoverFunc) (string, string) {
 	cleanModel := strings.TrimSpace(model)
 	cleanModel = strings.TrimPrefix(cleanModel, "antigravity/")
 	cleanModel = strings.TrimPrefix(cleanModel, "agy/")
 
 	if cleanModel == "" || cleanModel == "default" {
-		return ""
+		return "", effort
 	}
 
+	var models []pluginabi.ModelInfo
 	var nativeByID map[string]string
 	if discover {
-		_, nativeByID, _ = LoadCatalogWithDiscovererContext(ctx, cfg, discoverer)
+		models, nativeByID, _ = LoadCatalogWithDiscovererContext(ctx, cfg, discoverer)
 	} else {
-		nativeByID = CachedNativeMapping(cfg)
+		models, nativeByID = CachedCatalog(cfg)
 	}
 
-	if native, ok := nativeByID[cleanModel]; ok && native != "" {
-		return native
+	for _, key := range []string{cleanModel, "agy/" + cleanModel, "antigravity/" + cleanModel} {
+		if native := nativeByID[key]; native != "" {
+			return native, effort
+		}
 	}
-	if native, ok := nativeByID["agy/"+cleanModel]; ok && native != "" {
-		return native
+	if variant, level, ok := ResolveBareGeminiVariant(cleanModel, effort, models); ok {
+		if level != "" {
+			effort = level
+		}
+		return variant, effort
 	}
-	return cleanModel
+	return cleanModel, effort
+}
+
+// CachedCatalog returns the cached model list and native mapping without
+// triggering discovery.
+func CachedCatalog(cfg config.Config) ([]pluginabi.ModelInfo, map[string]string) {
+	nativeByID := CachedNativeMapping(cfg)
+	key := CatalogKey(cfg)
+	modelCatalog.Lock()
+	entry := modelCatalog.entries[key]
+	var models []pluginabi.ModelInfo
+	if entry != nil && len(entry.models) > 0 {
+		models = entry.models
+	}
+	modelCatalog.Unlock()
+	if len(models) > 0 {
+		return models, nativeByID
+	}
+	if cached, _ := ReadModelCatalogCache(cfg); len(cached) > 0 {
+		return NormalizeCachedModelNames(cached), nativeByID
+	}
+	builtinModels, _ := BuiltinCatalog()
+	return builtinModels, nativeByID
 }
 
 func CachedNativeMapping(cfg config.Config) map[string]string {
@@ -516,6 +548,6 @@ func ResolveExecutionOptions(req pluginabi.ExecutorRequest, cfg config.Config) a
 
 func ResolveExecutionOptionsWithContext(ctx context.Context, req pluginabi.ExecutorRequest, cfg config.Config, discover bool) agytypes.Options {
 	opts, requestedModel := ParseExecutionOptions(req, cfg)
-	opts.NativeModel = ResolveNativeModelWithContext(ctx, requestedModel, cfg, discover)
+	opts.NativeModel, opts.ReasoningEffort = ResolveNativeModelForEffort(ctx, requestedModel, opts.ReasoningEffort, cfg, discover)
 	return opts
 }

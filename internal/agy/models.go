@@ -340,27 +340,37 @@ func ParseModelLines(output string) ([]pluginabi.ModelInfo, map[string]string) {
 			nativeByID[name] = native
 		}
 
+	}
+
+	// Synthesize bare family entries only after every directly listed model is
+	// recorded, so a directly listed base model always wins over its variants.
+	directIDs := make([]string, 0, len(byID))
+	for id := range byID {
+		directIDs = append(directIDs, id)
+	}
+	for _, id := range directIDs {
+		slug := strings.TrimPrefix(id, "agy/")
 		baseSlug := StripEffortSuffix(slug)
-		if baseSlug != slug {
-			baseID := "agy/" + baseSlug
-			baseName := StripEffortLabel(name)
-			if baseName == "" || baseName == baseSlug || LooksLikeModelSlug(baseName) {
-				baseName = HumanizeModelName(baseSlug)
-			}
-			if _, exists := byID[baseID]; !exists {
-				byID[baseID] = pluginabi.ModelInfo{
-					ID:                         baseID,
-					Object:                     "model",
-					OwnedBy:                    "google-antigravity-cli",
-					DisplayName:                baseName,
-					Name:                       baseID,
-					Description:                "Discovered from the installed official agy CLI with configurable reasoning effort.",
-					SupportedGenerationMethods: []string{"chat"},
-					UserDefined:                true,
-				}
-			}
-			nativeByID[baseID] = baseSlug
-			nativeByID[baseName] = baseSlug
+		if baseSlug == slug {
+			continue
+		}
+		baseID := "agy/" + baseSlug
+		if _, exists := byID[baseID]; exists {
+			continue
+		}
+		baseName := StripEffortLabel(byID[id].DisplayName)
+		if baseName == "" || baseName == baseSlug || LooksLikeModelSlug(baseName) {
+			baseName = HumanizeModelName(baseSlug)
+		}
+		byID[baseID] = pluginabi.ModelInfo{
+			ID:                         baseID,
+			Object:                     "model",
+			OwnedBy:                    "google-antigravity-cli",
+			DisplayName:                baseName,
+			Name:                       baseID,
+			Description:                "Discovered from the installed official agy CLI with configurable reasoning effort.",
+			SupportedGenerationMethods: []string{"chat"},
+			UserDefined:                true,
 		}
 	}
 
@@ -480,6 +490,10 @@ func NormalizeCachedModelNames(models []pluginabi.ModelInfo) []pluginabi.ModelIn
 
 var supportedThinkingLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
+// variantThinkingLevels adds "minimal" because a discovered -minimal variant is
+// confirmation that the installed agy CLI accepts it.
+var variantThinkingLevels = CanonicalThinkingLevelOrder()
+
 // EnrichModelInfo fills context limits, token limits, modalities, and reasoning
 // capability metadata so CLIProxyAPI's /v1/models and thinking pipeline see
 // complete model capabilities.
@@ -564,7 +578,7 @@ func ApplyVariantEffortLevels(models []pluginabi.ModelInfo) {
 		}
 		if found := effortsByBase[key]; len(found) > 0 {
 			levels := make([]string, 0, len(found))
-			for _, effort := range supportedThinkingLevels {
+			for _, effort := range variantThinkingLevels {
 				if found[effort] {
 					levels = append(levels, effort)
 				}

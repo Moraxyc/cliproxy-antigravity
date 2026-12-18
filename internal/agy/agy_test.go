@@ -30,11 +30,11 @@ gemini-4-hydrogen-xhigh	Gemini 4 Hydrogen (XHigh)
 	if mapping["agy/gemini-3.6-flash-high"] != "gemini-3.6-flash-high" {
 		t.Fatalf("unexpected mapping: %#v", mapping)
 	}
-	if mapping["agy/gemini-3.6-flash"] != "gemini-3.6-flash" {
-		t.Fatalf("base model mapping missing: %#v", mapping)
+	if got := mapping["agy/gemini-3.6-flash"]; got != "" {
+		t.Fatalf("synthesized base model must not map to a native ID, got %q: %#v", got, mapping)
 	}
-	if mapping["agy/gemini-4-hydrogen-xhigh"] != "gemini-4-hydrogen-xhigh" || mapping["agy/gemini-4-hydrogen"] != "gemini-4-hydrogen" {
-		t.Fatalf("gemini-4-hydrogen mapping missing: %#v", mapping)
+	if mapping["agy/gemini-4-hydrogen-xhigh"] != "gemini-4-hydrogen-xhigh" || mapping["agy/gemini-4-hydrogen"] != "" {
+		t.Fatalf("gemini-4-hydrogen mapping unexpected: %#v", mapping)
 	}
 	if mapping["agy/claude-sonnet-4-6-thinking"] != "Claude Sonnet 4.6 (Thinking)" {
 		t.Fatalf("legacy label mapping missing: %#v", mapping)
@@ -83,24 +83,40 @@ claude-sonnet-4-6
 		t.Fatalf("unexpected humanized DisplayName for raw claude slug: %q", rawByID["agy/claude-sonnet-4-6"].DisplayName)
 	}
 
-	// Label-only output must keep clean baseSlug in nativeByID regardless of line or map order.
+	// A variant-only listing must not synthesize a native base mapping: the bare
+	// family ID is resolved to a concrete variant on demand. A directly listed
+	// bare label keeps its own mapping regardless of line order.
+	variantOnly, variantMapping := ParseModelLines("* Gemini 4 Hydrogen (XHigh)\n")
+	if len(variantOnly) != 2 {
+		t.Fatalf("len(variantOnly) = %d, want 2: %#v", len(variantOnly), variantOnly)
+	}
+	if got := variantMapping["agy/gemini-4-hydrogen"]; got != "" {
+		t.Fatalf("variant-only listing mapped base to %q", got)
+	}
+	if got := variantMapping["agy/gemini-4-hydrogen-xhigh"]; got != "Gemini 4 Hydrogen (XHigh)" {
+		t.Fatalf("variant mapping = %q", got)
+	}
+	for i := 0; i < 20; i++ {
+		nativeByID := map[string]string{}
+		MergeDiscoveredNativeMap(nativeByID, variantMapping)
+		for _, key := range []string{"gemini-4-hydrogen", "agy/gemini-4-hydrogen", "antigravity/gemini-4-hydrogen"} {
+			if got := nativeByID[key]; got != "" {
+				t.Fatalf("nativeByID[%q] = %q, want empty", key, got)
+			}
+		}
+	}
 	for _, lines := range []string{
-		"* Gemini 4 Hydrogen (XHigh)\n",
 		"* Gemini 4 Hydrogen\n* Gemini 4 Hydrogen (XHigh)\n",
 		"* Gemini 4 Hydrogen (XHigh)\n* Gemini 4 Hydrogen\n",
 	} {
 		_, labelMapping := ParseModelLines(lines)
-		if got := labelMapping["agy/gemini-4-hydrogen"]; got != "gemini-4-hydrogen" {
-			t.Fatalf("ParseModelLines(%q) mapping[\"agy/gemini-4-hydrogen\"] = %q, want %q", lines, got, "gemini-4-hydrogen")
+		if got := labelMapping["agy/gemini-4-hydrogen"]; got != "Gemini 4 Hydrogen" {
+			t.Fatalf("ParseModelLines(%q) mapping[\"agy/gemini-4-hydrogen\"] = %q, want %q", lines, got, "Gemini 4 Hydrogen")
 		}
-		for i := 0; i < 20; i++ {
-			nativeByID := map[string]string{}
-			MergeDiscoveredNativeMap(nativeByID, labelMapping)
-			for _, key := range []string{"gemini-4-hydrogen", "agy/gemini-4-hydrogen", "antigravity/gemini-4-hydrogen"} {
-				if got := nativeByID[key]; got != "gemini-4-hydrogen" {
-					t.Fatalf("lines %q: nativeByID[%q] = %q, want %q", lines, key, got, "gemini-4-hydrogen")
-				}
-			}
+		nativeByID := map[string]string{}
+		MergeDiscoveredNativeMap(nativeByID, labelMapping)
+		if got := nativeByID["gemini-4-hydrogen"]; got != "Gemini 4 Hydrogen" {
+			t.Fatalf("lines %q: nativeByID[gemini-4-hydrogen] = %q, want label", lines, got)
 		}
 	}
 }

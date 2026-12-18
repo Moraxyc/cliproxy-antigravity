@@ -563,3 +563,44 @@ func TestClassifyServiceSuspendedEnforcementIDMetadata(t *testing.T) {
 		t.Fatalf("untyped service_suspended_enforcement_id = %#v, want agy_permission_denied", peUntyped)
 	}
 }
+
+func TestClassifyUntypedStrictDenials(t *testing.T) {
+	// Untyped hard-billing detail (no @type) terminates as credential-scoped 429.
+	billing := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"limit reached","details":[{"reason":"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED"}]}}`
+	pe := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), billing))
+	if pe.HTTPStatus != http.StatusTooManyRequests || pe.Code != "agy_rate_limit" || !pe.CredentialScoped || !pe.Retryable {
+		t.Fatalf("untyped billing denial = %#v, want retryable credential-scoped 429", pe)
+	}
+
+	// Untyped policy denial is a terminal 403 permission denial.
+	policy := `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"blocked","details":[{"reason":"AI_POLICY_REQUIRED"}]}}`
+	pePolicy := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), policy))
+	if pePolicy.HTTPStatus != http.StatusForbidden || pePolicy.Code != "agy_permission_denied" || pePolicy.Retryable {
+		t.Fatalf("untyped policy denial = %#v, want terminal 403 agy_permission_denied", pePolicy)
+	}
+
+	// Untyped authentication denial maps to 401 authentication error.
+	auth := `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"bad key","details":[{"reason":"UNAUTHENTICATED"}]}}`
+	peAuth := pluginabi.AsError(ClassifyError(errors.New("exit status 1"), auth))
+	if peAuth.HTTPStatus != http.StatusUnauthorized || peAuth.Code != "agy_authentication_error" {
+		t.Fatalf("untyped auth denial = %#v, want 401 agy_authentication_error", peAuth)
+	}
+}
+
+func TestPolicyApprovalIDMetadata(t *testing.T) {
+	typed := `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"approval needed","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"pa-snake"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"paId":"pa-camel"}}]}}`
+	if got := PolicyApprovalID(typed); got != "pa-snake" {
+		t.Fatalf("PolicyApprovalID = %q, want pa-snake", got)
+	}
+	camel := `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"paId":"pa-camel"}}]}`
+	if got := PolicyApprovalID(camel); got != "pa-camel" {
+		t.Fatalf("PolicyApprovalID camel = %q, want pa-camel", got)
+	}
+	pe := pluginabi.AsError(ClassifyError(errors.New(typed), ""))
+	if pe.HTTPStatus != http.StatusForbidden || pe.Code != "agy_permission_denied" {
+		t.Fatalf("policy approval denial = %#v, want 403 agy_permission_denied", pe)
+	}
+	if !strings.Contains(pe.Message, "pa-snake") {
+		t.Fatalf("policy approval message %q missing approval id", pe.Message)
+	}
+}

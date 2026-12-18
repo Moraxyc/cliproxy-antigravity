@@ -1234,3 +1234,21 @@ func TestStreamGuardHoldsSplitUnicodeBannerAndReleasesNormalWarningEarly(t *test
 		t.Fatalf("capacity banner = %#v, want retryable 503 after 120s", pe)
 	}
 }
+
+func TestACPModelChoiceResolvesBareGeminiFamilyFallback(t *testing.T) {
+	models := acpModelSet{
+		Variants: []acpModelOption{
+			{ID: "gemini-4-neon-low"},
+			{ID: "gemini-4-neon-high"},
+		},
+	}
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-neon"}, models); got != "gemini-4-neon-high" {
+		t.Fatalf("bare family default resolution = %q, want gemini-4-neon-high", got)
+	}
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-neon", ReasoningEffort: "max"}, models); got != "gemini-4-neon-high" {
+		t.Fatalf("bare family missing effort resolution = %q, want gemini-4-neon-high", got)
+	}
+	if got := acpModelChoice(agytypes.Options{NativeModel: "gemini-4-neon", ReasoningEffort: "low"}, models); got != "gemini-4-neon-low" {
+		t.Fatalf("bare family requested effort resolution = %q, want gemini-4-neon-low", got)
+	}
+}

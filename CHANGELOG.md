@@ -4,6 +4,14 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned error classification, model resolution, and the documented host baseline with CLIProxyAPI `v8.1.31`:
+  - Untyped strict Google RPC denials (hard-billing, policy, validation, and authentication reasons without `@type`) are classified instead of ignored, with CLIProxyAPI's denial priority.
+  - `AI_POLICY_REQUIRED` `pa_id`/`paId` metadata is surfaced on `agy_permission_denied` responses.
+  - Bare Gemini family IDs (for example `gemini-4-neon`) resolve to concrete suffixed variants using the requested thinking level first and CLIProxyAPI's default variant order otherwise, across print and ACP modes; discovered `-minimal` variants advertise `minimal` effort.
+  - Synthesized bare-family entries no longer emit a native agy model mapping, and a directly listed base model now always wins over its variants.
+
 ## [0.14.0] - 2026-12-14
 
 ### Added

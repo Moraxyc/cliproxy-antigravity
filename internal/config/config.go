@@ -306,6 +306,8 @@ func StreamKeepaliveInterval(cfg Config) time.Duration {
 
 func NormalizeEffort(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "minimal":
+		return "minimal"
 	case "low":
 		return "low"
 	case "medium", "med":
