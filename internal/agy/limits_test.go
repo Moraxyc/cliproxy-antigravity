@@ -649,12 +649,14 @@ func TestSharedQuotaAgedCacheDoesNotWait(t *testing.T) {
 	c.fetchedAt = time.Now().Add(-2 * limitsRefreshInterval(cfg))
 	c.Unlock()
 	release := make(chan struct{})
-	defer close(release)
+	refreshed := make(chan struct{})
+	var refreshDone sync.Once
 	FetchLimitsFunc = func(cfg2 config.Config) (Limits, error) {
 		if cfg2.AccountHome != cfg.AccountHome {
 			return limits, nil
 		}
 		<-release
+		refreshDone.Do(func() { close(refreshed) })
 		return limits, nil
 	}
 	start := time.Now()
@@ -664,6 +666,12 @@ func TestSharedQuotaAgedCacheDoesNotWait(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("aged cache ignored known exhaustion")
+	}
+	close(release)
+	select {
+	case <-refreshed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("aged cache refresh did not complete")
 	}
 }
 
