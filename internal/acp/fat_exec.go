@@ -63,7 +63,10 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		return !hasStreamCallbacks || !emitted
 	}
 	plan.executed = plan.plannedSessionPath()
-	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, plan.reuse, plan.resumeID, holdForRepair)
+	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, plan.reuse, plan.resumeID, true, holdForRepair)
+	if err == errACPCancelConfirmed {
+		return result, nil, cancelConfirmedError(ctx)
+	}
 	// A reused session that is gone (agy restarted, session evicted) or a saved one that cannot be
 	// resumed is replayed in full, as is a fresh session whose resident died; all only before any
 	// chunk reached the client.
@@ -72,11 +75,11 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
 		plan.executed = "replay"
-		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, "", holdForRepair)
+		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, "", false, holdForRepair)
 	}
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
 		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
-			next, session, err, _ := runFatOnce(ctx, cfg, opts, plan, nil, nil, onPromptStart, blocks, conv, "", nil)
+			next, session, err, _ := runFatOnce(ctx, cfg, opts, plan, nil, nil, onPromptStart, blocks, conv, "", false, nil)
 			return next, session, err
 		})
 	}
@@ -87,7 +90,7 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	return result, conv, nil
 }
 
-func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), blocksOverride []media.PromptBlock, reuse *Conv, resumeID string, holdForRepair func(*acpClient)) (agytypes.Result, *Conv, error, bool) {
+func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, plan *Plan, onDelta, onThought func(string) error, onPromptStart func(), blocksOverride []media.PromptBlock, reuse *Conv, resumeID string, retainOnCancel bool, holdForRepair func(*acpClient)) (agytypes.Result, *Conv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var blocks []media.PromptBlock
@@ -146,6 +149,14 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 		onPromptStart()
 	}
 	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, true)
+	if err == errACPCancelConfirmed {
+		if retainOnCancel && plan.fullStaged == "" && len(plan.stagedPaths) == 0 {
+			c.unregister(sessionID)
+			plan.retainConv(&Conv{client: c, sessionID: sessionID}, "", "", nil, false)
+			return result, nil, err, false
+		}
+		err = ErrClientGone
+	}
 	if err != nil {
 		c.closeSession(sessionID)
 		return result, nil, err, retryable

@@ -277,8 +277,16 @@ func ThinConvKey(scope string, tools []json.RawMessage, messages []openai.Messag
 
 // RetryKey fingerprints a whole submitted transcript for a session kept after an empty reply.
 // The scope marker keeps it apart from the keys of finished turns, which always end with a reply.
+// The new turn's content is also hashed verbatim: ConvKeyWithOptions drops whitespace so echoed
+// replies match, but a whitespace-only edit to the unanswered turn is a different request and must not reuse it.
 func RetryKey(scope string, tools []json.RawMessage, messages []openai.Message, stripMagicTags bool) string {
-	return ConvKeyWithOptions(scope+"\x00empty-retry", tools, messages, stripMagicTags)
+	h := sha256.New()
+	h.Write([]byte(ConvKeyWithOptions(scope+"\x00empty-retry", tools, messages, stripMagicTags)))
+	for _, m := range messages[openai.LastAssistantIndex(messages)+1:] {
+		h.Write([]byte{0})
+		h.Write([]byte(canonContent(m.Content)))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func canKeepEmptyRetry(messages []openai.Message, fullPromptStaged bool) bool {

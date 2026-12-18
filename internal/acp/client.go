@@ -488,6 +488,10 @@ func (c *acpClient) notify(method string, params any) {
 }
 
 func (c *acpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.callWithWriteSignal(ctx, method, params, nil)
+}
+
+func (c *acpClient) callWithWriteSignal(ctx context.Context, method string, params any, written chan<- struct{}) (json.RawMessage, error) {
 	id := c.next.Add(1)
 	ch := make(chan acpReply, 1)
 	c.mu.Lock()
@@ -500,6 +504,9 @@ func (c *acpClient) call(ctx context.Context, method string, params any) (json.R
 	if err := c.writeWithTimeout(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, acpWriteTimeout); err != nil {
 		c.forget(id)
 		return nil, err
+	}
+	if written != nil {
+		close(written)
 	}
 	select {
 	case r := <-ch:

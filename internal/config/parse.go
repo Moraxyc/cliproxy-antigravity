@@ -321,7 +321,7 @@ func Parse(raw []byte) (Config, error) {
 			if d == 0 {
 				cfg.StreamKeepaliveInterval = ""
 			} else if d < MinStreamKeepalive {
-				return Config{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 15s (or 0s to disable)", lineNo, value)
+				return Config{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 2s (or 0s to disable)", lineNo, value)
 			} else {
 				cfg.StreamKeepaliveInterval = value
 			}

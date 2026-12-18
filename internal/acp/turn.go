@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -16,8 +17,9 @@ import (
 )
 
 var (
-	ErrClientGone   = errors.New("client stream closed")
-	ErrResumeFailed = errors.New("agy acp could not resume saved session")
+	ErrClientGone         = errors.New("client stream closed")
+	errACPCancelConfirmed = errors.New("ACP confirmed cancellation before answer text")
+	ErrResumeFailed       = errors.New("agy acp could not resume saved session")
 )
 
 // acpModelChoice maps the plugin's model and effort to an ACP model ID, preferring the effort
@@ -122,6 +124,17 @@ func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts a
 
 // runTurn sends one prompt on an open session and streams its reply (and optionally thought chunks).
 func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []media.PromptBlock, onDelta, onThought func(string) error, captureThought bool) (agytypes.Result, error, bool) {
+	// Keep the reply registered until the CLI acknowledges cancellation, not just
+	// until the downstream context ends. The select below owns the deadline.
+	if errCtx := pluginabi.ContextErr(ctx); errCtx != nil {
+		if errors.Is(errCtx, context.Canceled) {
+			return agytypes.Result{}, ErrClientGone, false
+		}
+		return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
+	}
+	rpcCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	written := make(chan struct{})
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -129,7 +142,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				done <- acpPromptOutcome{err: fmt.Errorf("acp prompt panic: %v", r)}
 			}
 		}()
-		raw, err := c.call(ctx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks})
+		raw, err := c.callWithWriteSignal(rpcCtx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks}, written)
 		done <- acpPromptOutcome{raw: raw, err: err}
 	}()
 
@@ -137,10 +150,29 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	var thinking strings.Builder
 	lastUsedTokens := 0
 	sawToolCall := false
-	cancelTurn := func() {
+	cancelTurn := func() error {
+		// Never send cancel ahead of the prompt on a busy worker.
+		select {
+		case <-written:
+		case <-done:
+			return ErrClientGone
+		case <-time.After(acpCancelGrace):
+			return ErrClientGone
+		}
 		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+		confirmed := waitPrompt(done)
+		if confirmed && text.Len() == 0 && !errors.Is(pluginabi.ContextErr(ctx), context.DeadlineExceeded) {
+			for _, u := range sink.drain() {
+				if u.Kind == "agent_message_chunk" && u.Text != "" {
+					return ErrClientGone
+				}
+			}
+			return errACPCancelConfirmed
+		}
+		return ErrClientGone
 	}
 	handle := func(items []acpUpdate) error {
+		var deliveryErr error
 		for _, u := range items {
 			switch u.Kind {
 			case "usage_update":
@@ -154,33 +186,27 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 					continue
 				}
 				thinking.WriteString(u.Text)
-				if onThought != nil {
-					if err := onThought(u.Text); err != nil {
-						return err
-					}
+				if onThought != nil && deliveryErr == nil {
+					deliveryErr = onThought(u.Text)
 				}
 			case "agent_message_chunk":
 				if u.Text == "" {
 					continue
 				}
 				text.WriteString(u.Text)
-				if onDelta != nil {
-					if err := onDelta(u.Text); err != nil {
-						return err
-					}
+				if onDelta != nil && deliveryErr == nil {
+					deliveryErr = onDelta(u.Text)
 				}
 			}
 		}
-		return nil
+		return deliveryErr
 	}
 
 	for {
 		select {
 		case <-sink.notify:
 			if err := handle(sink.drain()); err != nil {
-				cancelTurn()
-				waitPrompt(done)
-				return agytypes.Result{}, ErrClientGone, false
+				return agytypes.Result{}, cancelTurn(), false
 			}
 		case out := <-done:
 			if err := handle(sink.drain()); err != nil {
@@ -188,7 +214,9 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			}
 			if out.err != nil {
 				if errCtx := pluginabi.ContextErr(ctx); errCtx != nil {
-					cancelTurn()
+					if errors.Is(errCtx, context.Canceled) {
+						return agytypes.Result{}, ErrClientGone, false
+					}
 					return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 				}
 				classified := c.classifyErrForSession(out.err, sessionID)
@@ -223,15 +251,26 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				Usage:          clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
 			}, nil, false
 		case <-ctx.Done():
-			cancelTurn()
-			waitPrompt(done)
+			disconnect := cancelTurn()
 			errCtx := pluginabi.ContextErr(ctx)
 			if errCtx == nil {
 				errCtx = context.DeadlineExceeded
 			}
+			if errors.Is(errCtx, context.Canceled) {
+				return agytypes.Result{}, disconnect, false
+			}
 			return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 		}
 	}
+}
+
+// cancelConfirmedError keeps local cancellation classification (connection_lifecycle
+// 499 for a canceled context) while a stream callback failure stays silent.
+func cancelConfirmedError(ctx context.Context) error {
+	if errCtx := pluginabi.ContextErr(ctx); errCtx != nil {
+		return agy.ClassifyError(errCtx, "")
+	}
+	return ErrClientGone
 }
 
 type acpPromptOutcome struct {
@@ -240,9 +279,18 @@ type acpPromptOutcome struct {
 }
 
 // waitPrompt lets a cancelled turn settle so the session can be closed cleanly.
-func waitPrompt(done <-chan acpPromptOutcome) {
+// It reports whether the CLI acknowledged cancellation before the grace period expired.
+func waitPrompt(done <-chan acpPromptOutcome) bool {
 	select {
-	case <-done:
+	case out := <-done:
+		var res struct {
+			StopReason string `json:"stopReason"`
+		}
+		confirmed := out.err == nil && json.Unmarshal(out.raw, &res) == nil && res.StopReason == "cancelled"
+		log.Printf("cliproxy-antigravity: ACP cancel confirmed=%t", confirmed)
+		return confirmed
 	case <-time.After(acpCancelGrace):
+		log.Print("cliproxy-antigravity: ACP cancel acknowledgement timed out")
+		return false
 	}
 }

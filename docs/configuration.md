@@ -25,7 +25,7 @@ plugins:
       # model_api_max_retries: 0     # explicit 0 disables agy internal retries; omit to inherit environment
       max_prompt_bytes: 150000       # 0 disables; otherwise >= 16384
       max_prompt_action: "stage"     # stage | error | trim
-      stream_keepalive_interval: "15s" # minimum 15s, or 0s to disable
+      stream_keepalive_interval: "15s" # minimum 2s, or 0s to disable
       acp_defer_stream_start: false  # hold initial ACP keepalives & <=64 KiB thoughts for early failover
       tool_call_repair_attempts: 2   # ACP only; same-session correction turns for rejected tool calls (0-5)
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
@@ -62,7 +62,7 @@ plugins:
 | `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns retryable HTTP `503` (`agy_license_unavailable`, 30s account cooldown) by default. Set `true` to return non-retryable HTTP `403` instead; neither result disables the credential. |
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
 | `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`), `error` (non-retryable HTTP `413` `request_scoped` in all modes), or `trim` (in ACP modes, drops the oldest middle messages and marks the gap, falling back to `stage` if it still cannot fit or attachments are present; `print` mode stages). |
-| `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `15s`; `0s` disables). |
+| `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `2s`; `0s` disables). Shorter intervals can surface failed writes sooner but commit the stream earlier. ACP waits up to 3s after sending `session/cancel`; only confirmed cancellations without answer text or staged prompts and with prior assistant history qualify for exact retry reuse. |
 | `acp_defer_stream_start` | `false` | In ACP streams (`acp` / `acp-thin` and `acp-fat`), delays keepalives and buffers up to 64 KiB of initial reasoning until the first answer text or a validated tool call so CLIProxyAPI can fail over on early errors (quota, capacity, malformed tool calls). Above 64 KiB, normal streaming resumes. No plugin-side retries are added; ensure client/proxy idle timeouts allow a silent first turn and host retries. |
 | `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse and streaming `reasoning_content`), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, and non-streaming/streaming `reasoning_content`). Requests with `conversation_id` always use `print`. |
 | `conv_debug_file` | empty | Optional JSONL file path logging ACP session lookup/store fingerprints (contains message excerpts; enable only for short debugging). |

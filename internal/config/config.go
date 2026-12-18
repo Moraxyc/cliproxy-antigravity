@@ -36,7 +36,7 @@ const (
 	PromptActionTrim           = "trim"
 	DefaultMaxPromptBytes      = 150000
 	DefaultStreamKeepalive     = "15s"
-	MinStreamKeepalive         = 15 * time.Second
+	MinStreamKeepalive         = 2 * time.Second
 	DefaultACPSessionIdleTTL   = 30 * time.Minute
 	DefaultACPSessionCacheSize = 256
 )
