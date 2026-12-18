@@ -16,6 +16,9 @@ import (
 type cgoHostCaller struct{}
 
 func (cgoHostCaller) Call(method string, payload any) (json.RawMessage, error) {
+	if C.plugin_v2_ready() != 0 {
+		return v2HostCaller.Call(method, payload)
+	}
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal host callback %s: %w", method, err)

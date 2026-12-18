@@ -7,6 +7,77 @@
 
 typedef int (*cliproxy_plugin_init_fn)(const cliproxy_host_api *, cliproxy_plugin_api *);
 
+
+typedef int32_t (CPA_CALL *cliproxy_plugin_init_v2_fn)(const cpa_host_v2 *, cpa_plugin_v2 *);
+
+static int v2_last_kind;
+static uint64_t v2_last_meta_len;
+
+static int32_t CPA_CALL smoke_capture_reply(uint64_t ticket, const cpa_frame_v2 *frame) {
+    if (ticket == 0 || frame == NULL) {
+        return 1;
+    }
+    v2_last_kind = (int)frame->kind;
+    v2_last_meta_len = frame->metadata.len;
+    return 0;
+}
+
+static int32_t CPA_CALL smoke_host_call(uint64_t instance, uint32_t method, const cpa_frame_v2 *frame, cpa_reply_v2 reply, uint64_t ticket) {
+    (void)method;
+    if (instance != 0x1234u || frame == NULL || reply == NULL || ticket == 0) {
+        return 1;
+    }
+    cpa_frame_v2 out;
+    memset(&out, 0, sizeof(out));
+    out.size = (uint32_t)sizeof(out);
+    out.kind = CPA_V2_RESULT;
+    return reply(ticket, &out);
+}
+
+static void smoke_v2(const cpa_plugin_v2 *plugin, uint32_t method, uint64_t ticket) {
+    cpa_frame_v2 req;
+    memset(&req, 0, sizeof(req));
+    req.size = (uint32_t)sizeof(req);
+    req.kind = CPA_V2_REQUEST;
+    v2_last_kind = 0;
+    v2_last_meta_len = 0;
+    int32_t rc = plugin->call(plugin->instance, method, &req, smoke_capture_reply, ticket);
+    if (rc != 0 || v2_last_kind != CPA_V2_RESULT || v2_last_meta_len == 0) {
+        fprintf(stderr, "v2 call method=%u failed: rc=%d kind=%d meta_len=%llu\n",
+                method, rc, v2_last_kind, (unsigned long long)v2_last_meta_len);
+        exit(1);
+    }
+}
+
+static void run_v2_smoke(void *lib) {
+    dlerror();
+    void *sym2 = dlsym(lib, "cliproxy_plugin_init_v2");
+    const char *sym2_err = dlerror();
+    if (sym2_err != NULL || sym2 == NULL) {
+        fprintf(stderr, "dlsym(cliproxy_plugin_init_v2) failed: %s\n", sym2_err ? sym2_err : "null symbol");
+        exit(1);
+    }
+    cliproxy_plugin_init_v2_fn init2 = NULL;
+    memcpy(&init2, &sym2, sizeof(init2));
+    cpa_host_v2 host;
+    memset(&host, 0, sizeof(host));
+    host.version = CPA_ABI_V2;
+    host.size = (uint32_t)sizeof(host);
+    host.instance = 0x1234u;
+    host.call = smoke_host_call;
+    cpa_plugin_v2 plugin;
+    memset(&plugin, 0, sizeof(plugin));
+    plugin.size = (uint32_t)sizeof(plugin);
+    int32_t rc = init2(&host, &plugin);
+    if (rc != 0 || plugin.version != CPA_ABI_V2 || plugin.size < (uint32_t)sizeof(plugin) || plugin.instance == 0 || plugin.call == NULL || plugin.shutdown == NULL) {
+        fprintf(stderr, "cliproxy_plugin_init_v2 failed: rc=%d version=%u size=%u instance=%llu\n",
+                rc, plugin.version, plugin.size, (unsigned long long)plugin.instance);
+        exit(1);
+    }
+    smoke_v2(&plugin, 8u, 101u); /* auth.identifier */
+    plugin.shutdown(plugin.instance);
+}
+
 static char *call_plugin(const cliproxy_plugin_api *api, const char *method, const char *payload) {
     cliproxy_buffer out = {NULL, 0};
     size_t len = strlen(payload);
@@ -114,6 +185,7 @@ int main(int argc, char **argv) {
     free(models);
 
     api.shutdown();
+    run_v2_smoke(lib);
     printf("ABI smoke test passed: %s\n", argv[1]);
     return 0;
 }
