@@ -18,6 +18,7 @@ type acpStreamRunner func(
 	onThought func(string) error,
 	onPromptStart func(),
 	canRetry func() bool,
+	onGrace func() error,
 ) (agytypes.Result, *Conv, error)
 
 type acpRetainFunc func(conv *Conv, fullResponse, retainedContent string, toolCalls []openai.ToolCall, isToolCall bool)
@@ -63,7 +64,28 @@ func runACPStream(
 
 	guard := &StreamGuard{}
 	filter := openai.NewToolStreamFilter(allowTools)
+	graceElapsed := false
+	releaseReasoning := func() error {
+		if !deferred || strings.TrimSpace(thoughts.String()) == "" || (guard.Text() != "" && streamHeldForLeadingBanner(guard.Text())) {
+			return nil
+		}
+		if err := flushThoughts(); err != nil {
+			return err
+		}
+		startKeepalive()
+		return nil
+	}
+	var onGrace func() error
+	if deferred && cfg.ACPStreamGracePeriod > 0 {
+		onGrace = func() error { graceElapsed = true; return releaseReasoning() }
+	}
 	onDelta := func(delta string) error {
+		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.HasSent() {
+			if strings.TrimSpace(delta) == "" {
+				return nil
+			}
+			startKeepalive()
+		}
 		if ready := guard.Feed(delta); ready != "" {
 			if pending := filter.Feed(ready); pending != "" {
 				if deferred {
@@ -80,10 +102,19 @@ func runACPStream(
 	var onThought func(string) error
 	if forwardThought {
 		onThought = func(thought string) error {
+			if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.HasSent() {
+				if strings.TrimSpace(thought) == "" {
+					return nil
+				}
+				startKeepalive()
+			}
 			if deferred {
 				const maxDeferredThoughtBytes = 64 << 10
 				if len(thought) <= maxDeferredThoughtBytes-thoughts.Len() {
 					thoughts.WriteString(thought)
+					if graceElapsed {
+						return releaseReasoning()
+					}
 					return nil
 				}
 				if err := flushThoughts(); err != nil {
@@ -113,6 +144,7 @@ func runACPStream(
 			}
 		},
 		func() bool { return !out.HasSent() },
+		onGrace,
 	)
 	out.StopKeepalive()
 	if release != nil {

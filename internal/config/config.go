@@ -59,22 +59,30 @@ type Config struct {
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error", or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
 	// inline prompt truncation cliff); set to 0 to disable.
-	MaxPromptBytes            int
-	MaxPromptAction           string
-	StreamKeepaliveInterval   string
-	ACPDeferStreamStart       bool
-	Mode                      string
-	ConvDebugFile             string
-	StripClientMetadata       bool
-	ACPSessionIdleTTL         time.Duration
-	ACPOneShotSessionTTL      time.Duration
-	ACPSessionCacheSize       int
-	ToolCallRepairAttempts    int
-	ACPMaxWorkers             int
-	DisableSystemPromptAppend bool
-	SensitiveWords            []string
-	SensitiveWordsReplace     map[string]string
-	SensitivePatternsReplace  []SensitivePatternRule
+	MaxPromptBytes              int
+	MaxPromptAction             string
+	ACPReferenceRepeatedResults bool
+	ACPRepairJSXSpaces          bool
+	ACPHybridStaging            bool
+	StreamKeepaliveInterval     string
+	ACPDeferStreamStart         bool
+	Mode                        string
+	ACPStreamGracePeriod        time.Duration
+	ACPFirstResponseTimeout     time.Duration
+	ACPSmallPromptTimeout       time.Duration
+	ACPInactivityTimeout        time.Duration
+	ConvDebugFile               string
+	ACPCacheMetricsFile         string
+	StripClientMetadata         bool
+	ACPSessionIdleTTL           time.Duration
+	ACPOneShotSessionTTL        time.Duration
+	ACPSessionCacheSize         int
+	ToolCallRepairAttempts      int
+	ACPMaxWorkers               int
+	DisableSystemPromptAppend   bool
+	SensitiveWords              []string
+	SensitiveWordsReplace       map[string]string
+	SensitivePatternsReplace    []SensitivePatternRule
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
 	AccountHome string

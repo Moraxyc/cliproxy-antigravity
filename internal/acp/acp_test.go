@@ -638,7 +638,7 @@ func TestACPDispatchUsageUpdateAndClampTurnUsage(t *testing.T) {
 		_ = pr.Close()
 	}()
 
-	res, err, _ := runTurn(context.Background(), client, "sess-u", sink, []media.PromptBlock{{"type": "text", "text": "hi"}}, nil, nil, false)
+	res, err, _ := runTurn(context.Background(), client, "sess-u", sink, []media.PromptBlock{{"type": "text", "text": "hi"}}, nil, nil, false, config.Config{}, nil)
 	<-done
 	if err != nil {
 		t.Fatalf("runTurn error = %v", err)
@@ -1031,7 +1031,7 @@ func TestACPStreamEmptyReplyKeepsSessionViaRetain(t *testing.T) {
 
 	runACPStream(
 		context.Background(), turnReq, cfg, opts, true, nil,
-		func(context.Context, func(string) error, func(string) error, func(), func() bool) (agytypes.Result, *Conv, error) {
+		func(context.Context, func(string) error, func(string) error, func(), func() bool, func() error) (agytypes.Result, *Conv, error) {
 			return agytypes.Result{Status: "SUCCESS", Response: ""}, conv, nil
 		},
 		plan.retainConv,
@@ -1177,7 +1177,7 @@ func TestACPStreamMalformedToolCallClosesErrorAndSession(t *testing.T) {
 		agytypes.Options{HasTools: true},
 		true,
 		nil,
-		func(_ context.Context, onDelta, _ func(string) error, onPromptStart func(), _ func() bool) (agytypes.Result, *Conv, error) {
+		func(_ context.Context, onDelta, _ func(string) error, onPromptStart func(), _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
 			if onPromptStart != nil {
 				onPromptStart()
 			}

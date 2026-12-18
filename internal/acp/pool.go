@@ -30,6 +30,7 @@ var acpPool = struct {
 	clients          map[string]*acpClient
 	starting         map[string]*acpStart
 	temps            map[*acpClient]struct{}
+	draining         map[*acpClient]struct{} // stalled residents still serving other turns
 	sysAppendSupport map[string]bool
 }{
 	clients:          map[string]*acpClient{},
@@ -442,11 +443,16 @@ func DetachGeneration() []*acpClient {
 	acpPool.Lock()
 	acpPool.generation++
 	clients := acpPool.clients
+	draining := acpPool.draining
+	acpPool.draining = nil
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.sysAppendSupport = map[string]bool{}
 	acpPool.Unlock()
-	out := make([]*acpClient, 0, len(clients))
+	out := make([]*acpClient, 0, len(clients)+len(draining))
+	for c := range draining {
+		out = append(out, c)
+	}
 	for _, c := range clients {
 		out = append(out, c)
 	}
@@ -468,6 +474,8 @@ func retirePool() {
 	acpPool.retired = true
 	acpPool.generation++
 	clients := acpPool.clients
+	draining := acpPool.draining
+	acpPool.draining = nil
 	temps := acpPool.temps
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
@@ -475,6 +483,9 @@ func retirePool() {
 	acpPool.sysAppendSupport = map[string]bool{}
 	acpPool.Unlock()
 	for _, c := range clients {
+		c.shutdown(errors.New("agy acp pool retired"))
+	}
+	for c := range draining {
 		c.shutdown(errors.New("agy acp pool retired"))
 	}
 	for c := range temps {

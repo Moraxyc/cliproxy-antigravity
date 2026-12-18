@@ -147,6 +147,7 @@ func ParseJSONOutput(raw []byte) (agytypes.Result, error) {
 		return result, fmt.Errorf("empty stdout")
 	}
 	if json.Unmarshal(trimmed, &result) == nil && result.Status != "" {
+		result.Usage.IncludePrintCache()
 		return result, nil
 	}
 
@@ -158,6 +159,7 @@ func ParseJSONOutput(raw []byte) (agytypes.Result, error) {
 		}
 		result = agytypes.Result{}
 		if err := json.Unmarshal(line, &result); err == nil && result.Status != "" {
+			result.Usage.IncludePrintCache()
 			return result, nil
 		}
 	}

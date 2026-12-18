@@ -200,6 +200,13 @@ func BuildChatPromptWithAttachmentsTracked(req CompletionRequest, convID, workdi
 }
 
 func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, mediaRefs *[]string, turnStart int) (string, error) {
+	return RenderChatPromptWithLayout(req, convID, workdir, staged, attachments, mediaRefs, turnStart, nil)
+}
+
+// RenderChatPromptWithLayout renders the same prompt and records message
+// boundaries and large text tool-result spans when layout is non-nil, so hybrid
+// staging and repeated-result references use renderer offsets, not transcript text.
+func RenderChatPromptWithLayout(req CompletionRequest, convID, workdir string, staged bool, attachments *[]media.PromptBlock, mediaRefs *[]string, turnStart int, layout *ReplayLayout) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// The native session already saw the last assistant message, even if it called tools.
@@ -270,6 +277,10 @@ func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string
 		if err != nil {
 			return "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
+		// Record real message boundaries rather than searching untrusted transcript text.
+		if layout != nil && i > 0 && CanonRole(msg.Role) != "tool" {
+			layout.Boundaries = append(layout.Boundaries, b.Len())
+		}
 
 		b.WriteString("--- message ")
 		b.WriteString(fmt.Sprintf("%d", i+1))
@@ -289,6 +300,9 @@ func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
+			if layout != nil && role == "tool" && len(content) >= 4096 && len(msg.Content) > 0 && msg.Content[0] == '"' {
+				layout.Results = append(layout.Results, ResultSpan{Start: b.Len(), Size: len(content), Message: i + 1})
+			}
 			b.WriteString(content)
 			if !strings.HasSuffix(content, "\n") {
 				b.WriteByte('\n')
@@ -301,7 +315,14 @@ func RenderChatPromptWithTurnStart(req CompletionRequest, convID, workdir string
 		b.WriteString(directive)
 	}
 
-	return prefix() + b.String(), nil
+	head := prefix()
+	if layout != nil {
+		layout.Head = len(head)
+		for i := range layout.Boundaries {
+			layout.Boundaries[i] += len(head)
+		}
+	}
+	return head + b.String(), nil
 }
 
 func hasResourceLinks(attachments *[]media.PromptBlock) bool {
@@ -334,6 +355,12 @@ func BuildChatPromptSplit(req CompletionRequest, workdir string, attachments *[]
 }
 
 func RenderChatPromptSplitWithTurnStart(req CompletionRequest, workdir string, attachments *[]media.PromptBlock, turnStart int) (string, string, error) {
+	return RenderChatPromptSplitWithLayout(req, workdir, attachments, turnStart, nil)
+}
+
+// RenderChatPromptSplitWithLayout renders the split system/user prompts and
+// records user-transcript offsets in layout when non-nil.
+func RenderChatPromptSplitWithLayout(req CompletionRequest, workdir string, attachments *[]media.PromptBlock, turnStart int, layout *ReplayLayout) (string, string, error) {
 	splitIdx := 0
 	for splitIdx < len(req.Messages) {
 		msg := req.Messages[splitIdx]
@@ -411,6 +438,9 @@ func RenderChatPromptSplitWithTurnStart(req CompletionRequest, workdir string, a
 			role = "user"
 		}
 		content := contents[i]
+		if layout != nil && i > 0 && CanonRole(msg.Role) != "tool" {
+			layout.Boundaries = append(layout.Boundaries, userB.Len())
+		}
 		userB.WriteString("--- message ")
 		userB.WriteString(fmt.Sprintf("%d", i+1))
 		userB.WriteString(" role=")
@@ -429,6 +459,9 @@ func RenderChatPromptSplitWithTurnStart(req CompletionRequest, workdir string, a
 		}
 		userB.WriteString(" ---\n")
 		if content != "" {
+			if layout != nil && role == "tool" && len(content) >= 4096 && len(msg.Content) > 0 && msg.Content[0] == '"' {
+				layout.Results = append(layout.Results, ResultSpan{Start: userB.Len(), Size: len(content), Message: i + 1})
+			}
 			userB.WriteString(content)
 			if !strings.HasSuffix(content, "\n") {
 				userB.WriteByte('\n')

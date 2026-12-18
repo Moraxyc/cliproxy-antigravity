@@ -27,6 +27,14 @@ plugins:
       max_prompt_action: "stage"     # stage | error | trim
       stream_keepalive_interval: "15s" # minimum 2s, or 0s to disable
       acp_defer_stream_start: false  # hold initial ACP keepalives & <=64 KiB thoughts for early failover
+      acp_stream_grace_period: "0s"  # deferred streaming: release real reasoning after this delay from prompt start
+      acp_first_response_timeout: "0s" # max silence before first ACP progress (0 disables)
+      acp_inactivity_timeout: "0s"   # max gap after ACP text/reasoning/tool progress (0 disables)
+      acp_small_prompt_timeout: "0s" # shorter first-response limit for fresh inline text prompts <= 120000 bytes
+      acp_hybrid_staging: false      # stage only remaining messages when a complete text prefix fits
+      acp_reference_repeated_results: false # reference identical large text tool results in replays
+      acp_repair_jsx_spaces: false   # locally correct unescaped JSX space expressions in tool JSON
+      acp_cache_metrics_file: ""     # optional content-free JSONL cache/session metrics
       tool_call_repair_attempts: 2   # ACP only; same-session correction turns for rejected tool calls (0-5)
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
       acp_max_workers: 0             # 0 = unlimited; > 0 soft-caps resident workers with LRU idle eviction
@@ -64,6 +72,14 @@ plugins:
 | `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`), `error` (non-retryable HTTP `413` `request_scoped` in all modes), or `trim` (in ACP modes, drops the oldest middle messages and marks the gap, falling back to `stage` if it still cannot fit or attachments are present; `print` mode stages). |
 | `stream_keepalive_interval` | `15s` | Emits no-op streaming deltas (`""`) while waiting on `agy` after turn initialization (minimum `2s`; `0s` disables). Shorter intervals can surface failed writes sooner but commit the stream earlier. ACP waits up to 3s after sending `session/cancel`; only confirmed cancellations without answer text or staged prompts and with prior assistant history qualify for exact retry reuse. |
 | `acp_defer_stream_start` | `false` | In ACP streams (`acp` / `acp-thin` and `acp-fat`), delays keepalives and buffers up to 64 KiB of initial reasoning until the first answer text or a validated tool call so CLIProxyAPI can fail over on early errors (quota, capacity, malformed tool calls). Above 64 KiB, normal streaming resumes. No plugin-side retries are added; ensure client/proxy idle timeouts allow a silent first turn and host retries. |
+| `acp_stream_grace_period` | `0s` | With deferred ACP streaming, releases real reasoning after this delay from prompt start. `0s` keeps full deferral; once released, early output ends transparent failover. |
+| `acp_first_response_timeout` | `0s` | Maximum time without initial ACP text, reasoning, or tool progress (`0s` disables). On timeout the plugin cancels the turn, returns retryable HTTP `504` `agy_timeout`, keeps the prompt ineligible for exact retry replay, and retires the stalled resident once active turns drain. |
+| `acp_inactivity_timeout` | `0s` | Maximum gap after ACP text, reasoning, or tool progress (`0s` disables). Uses the same cancel, retry-ineligible timeout, and resident retirement behavior as `acp_first_response_timeout`. |
+| `acp_small_prompt_timeout` | `0s` | Optional shorter first-response limit for fresh inline ACP text prompts up to 120000 bytes (`0s` disables). Staged, reused-session, follow-up, and media prompts use `acp_first_response_timeout` instead. |
+| `acp_hybrid_staging` | `false` | When an oversized text-only ACP replay has a complete prefix that fits inline, stage only the remaining messages instead of the whole prompt (both `acp-thin` and `acp-fat`). |
+| `acp_reference_repeated_results` | `false` | References identical large plain-text tool results in oversized hybrid ACP replays and within a single follow-up tool batch to shrink prompts while preserving exact content on disk. |
+| `acp_repair_jsx_spaces` | `false` | Tries a local JSON escape correction for literal JSX space expressions inside explicitly closed object/array tool parameters before spending a model-assisted repair turn. |
+| `acp_cache_metrics_file` | empty | Optional JSONL metrics path recording ACP cache outcome (`fresh`, `lookup_reuse`, `resume`, `retry_full_replay`, `full_replay`), usage availability, follow-up bytes, duplicate bytes saved, idle milliseconds, and prompt/cached/output token usage; stores no prompt content or identifiers. Refuses symlinks, non-regular files, and files readable by other users. |
 | `mode` | `print` | Execution mode: `print` (one `agy -p` per request), `acp` / `acp-thin` (upstream-aligned resident `agy acp` with in-memory reuse and streaming `reasoning_content`), or `acp-fat` (extended resident `agy acp` with disk resume, `cpa-stage`, `systemPrompt.append`, affinity, and non-streaming/streaming `reasoning_content`). Requests with `conversation_id` always use `print`. |
 | `conv_debug_file` | empty | Optional JSONL file path logging ACP session lookup/store fingerprints (contains message excerpts; enable only for short debugging). |
 | `acp_session_idle_ttl` | `30m` | Idle TTL for cached ACP sessions on requests declaring `tools[]` (`10s`–`168h`). Checked on both lookup and insertion. |

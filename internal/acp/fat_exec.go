@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
@@ -63,6 +64,19 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		return !hasStreamCallbacks || !emitted
 	}
 	plan.executed = plan.plannedSessionPath()
+	var follow *followupMetric
+	if plan.reuse != nil && cfg.ACPCacheMetricsFile != "" && !plan.reuse.lastUsed.IsZero() {
+		follow = &followupMetric{
+			idle:     time.Since(plan.reuse.lastUsed),
+			previous: plan.reuse.lastUsage,
+			saved:    plan.followupSaved,
+		}
+		for _, block := range plan.follow {
+			if text, ok := block["text"].(string); ok {
+				follow.bytes += len(text)
+			}
+		}
+	}
 	result, conv, err, retryable := runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, plan.reuse, plan.resumeID, true, holdForRepair)
 	if err == errACPCancelConfirmed {
 		return result, nil, cancelConfirmedError(ctx)
@@ -75,11 +89,22 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
 		plan.executed = "replay"
+		plan.cacheMetric = "retry_full_replay"
+		follow = nil
 		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, "", false, holdForRepair)
 	}
+	if err == nil && result.Status == "SUCCESS" {
+		outcome := plan.cacheMetric
+		if outcome == "" {
+			outcome = "fresh"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow)
+	}
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+		restoreOpts := opts
+		restoreOpts.OnStreamGrace = nil
 		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
-			next, session, err, _ := runFatOnce(ctx, cfg, opts, plan, nil, nil, onPromptStart, blocks, conv, "", false, nil)
+			next, session, err, _ := runFatOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, "", false, nil)
 			return next, session, err
 		})
 	}
@@ -145,10 +170,12 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 	}
 
 	sink := c.registerWithCallback(sessionID, plan.callbackID)
-	if onPromptStart != nil {
+	turnCfg := cfg
+	turnCfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
+	if onPromptStart != nil && turnCfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
-	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, true)
+	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, true, turnCfg, opts.OnStreamGrace)
 	if err == errACPCancelConfirmed {
 		if retainOnCancel && plan.fullStaged == "" && len(plan.stagedPaths) == 0 {
 			c.unregister(sessionID)
@@ -165,7 +192,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 	if holdForRepair != nil {
 		holdForRepair(c)
 	}
-	return result, &Conv{client: c, sessionID: sessionID}, nil, false
+	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics}, nil, false
 }
 
 func executeFatNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
@@ -257,8 +284,10 @@ func (s *FatStream) Execute(parentCtx context.Context) {
 			_, stagedBytes, _ := s.plan.activeStats()
 			return stagedBytes
 		},
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agytypes.Result, *Conv, error) {
-			return Run(ctx, s.cfg, s.opts, s.plan, onDelta, onThought, onPromptStart, canRetry)
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+			streamOpts := s.opts
+			streamOpts.OnStreamGrace = onGrace
+			return Run(ctx, s.cfg, streamOpts, s.plan, onDelta, onThought, onPromptStart, canRetry)
 		},
 		s.plan.retainConv,
 		s.Release,

@@ -241,6 +241,21 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 			cfg.Workdir = cleaned
+		case "acp_stream_grace_period", "acp_first_response_timeout", "acp_small_prompt_timeout", "acp_inactivity_timeout":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < 0 {
+				return Config{}, fmt.Errorf("line %d: %s must be a non-negative duration", lineNo, key)
+			}
+			switch key {
+			case "acp_stream_grace_period":
+				cfg.ACPStreamGracePeriod = d
+			case "acp_small_prompt_timeout":
+				cfg.ACPSmallPromptTimeout = d
+			case "acp_first_response_timeout":
+				cfg.ACPFirstResponseTimeout = d
+			default:
+				cfg.ACPInactivityTimeout = d
+			}
 		case "print_timeout":
 			if _, err := time.ParseDuration(value); err != nil {
 				return Config{}, fmt.Errorf("line %d: invalid print_timeout %q: %w", lineNo, value, err)
@@ -341,6 +356,26 @@ func Parse(raw []byte) (Config, error) {
 			}
 		case "conv_debug_file":
 			cfg.ConvDebugFile = ExpandHome(value)
+		case "acp_cache_metrics_file":
+			cfg.ACPCacheMetricsFile = ExpandHome(value)
+		case "acp_repair_jsx_spaces":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: acp_repair_jsx_spaces must be true or false", lineNo)
+			}
+			cfg.ACPRepairJSXSpaces = parsed
+		case "acp_reference_repeated_results":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: acp_reference_repeated_results must be true or false", lineNo)
+			}
+			cfg.ACPReferenceRepeatedResults = parsed
+		case "acp_hybrid_staging":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: acp_hybrid_staging must be true or false", lineNo)
+			}
+			cfg.ACPHybridStaging = parsed
 		case "strip_client_metadata":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

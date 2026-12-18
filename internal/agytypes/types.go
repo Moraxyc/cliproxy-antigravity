@@ -27,18 +27,37 @@ type Usage struct {
 	TotalTokens     int `json:"total_tokens"`
 }
 
+// IncludePrintCache converts native print usage, which reports cache reads
+// separately from input, into the normalized ACP shape. Never call it on
+// internal round trips that were already normalized.
+func (u *Usage) IncludePrintCache() {
+	if u.CacheReadTokens <= 0 {
+		return
+	}
+	if u.TotalTokens == 0 || u.TotalTokens == u.InputTokens+u.OutputTokens {
+		u.TotalTokens = u.InputTokens + u.OutputTokens + u.CacheReadTokens
+	}
+	u.InputTokens += u.CacheReadTokens
+}
+
+type CacheMetricsUsage struct {
+	InputTokens      *int `json:"inputTokens"`
+	CachedReadTokens *int `json:"cachedReadTokens"`
+}
+
 type Result struct {
-	ConversationID  string  `json:"conversation_id"`
-	Status          string  `json:"status"`
-	Response        string  `json:"response"`
-	Thinking        string  `json:"thinking,omitempty"`
-	Error           string  `json:"error"`
-	DurationSeconds float64 `json:"duration_seconds"`
-	NumTurns        int     `json:"num_turns"`
-	Usage           Usage   `json:"usage"`
-	PromptBytes     int     `json:"-"`
-	StagedBytes     int     `json:"-"`
-	SessionPath     string  `json:"-"`
+	ConversationID  string             `json:"conversation_id"`
+	Status          string             `json:"status"`
+	Response        string             `json:"response"`
+	Thinking        string             `json:"thinking,omitempty"`
+	Error           string             `json:"error"`
+	DurationSeconds float64            `json:"duration_seconds"`
+	NumTurns        int                `json:"num_turns"`
+	Usage           Usage              `json:"usage"`
+	PromptBytes     int                `json:"-"`
+	StagedBytes     int                `json:"-"`
+	SessionPath     string             `json:"-"`
+	CacheMetrics    *CacheMetricsUsage `json:"-"`
 }
 
 type StreamEvent struct {
@@ -68,6 +87,8 @@ type Options struct {
 	HasTools        bool
 	HasVideo        bool
 	WebSearch       bool
+	// OnStreamGrace releases deferred reasoning after the optional grace period.
+	OnStreamGrace func() error
 }
 
 type ConversationFields struct {

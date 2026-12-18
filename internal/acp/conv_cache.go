@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,7 @@ type Conv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	lastUsage *acpCacheMetricsUsage
 	idleTTL   time.Duration
 }
 
@@ -306,8 +308,15 @@ func ConvKeyWithOptions(scope string, tools []json.RawMessage, messages []openai
 		h.Write([]byte{0})
 	}
 	write(scope)
-	for _, t := range tools {
-		write(canonJSON(t))
+	// A client may enumerate the same functions in a different order on each turn.
+	// Sort only the fingerprint, never the prompt or the transcript itself.
+	specs := make([]string, len(tools))
+	for i, t := range tools {
+		specs[i] = canonJSON(t)
+	}
+	sort.Strings(specs)
+	for _, spec := range specs {
+		write(spec)
 	}
 	write("\x1e")
 	for _, m := range messages {
@@ -382,7 +391,9 @@ func canonToolCalls(raw json.RawMessage) []string {
 // canonJSON re-encodes JSON with sorted object keys; invalid JSON is returned trimmed.
 func canonJSON(raw json.RawMessage) string {
 	var v any
-	if json.Unmarshal(raw, &v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // Schema limits and tool arguments can exceed float64 precision.
+	if !json.Valid(raw) || dec.Decode(&v) != nil {
 		return strings.TrimSpace(string(raw))
 	}
 	out, _ := json.Marshal(v)

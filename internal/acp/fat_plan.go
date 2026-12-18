@@ -37,18 +37,20 @@ type Plan struct {
 	followStagedBytes int
 	reuse             *Conv
 	// resumeID names a saved agy session to continue with session/resume when no live one matched.
-	resumeID    string
-	stagedPaths []string
-	executed    string
-	scope       string
-	tools       []json.RawMessage
-	messages    []openai.Message
-	chatReq     openai.CompletionRequest
-	opts        agytypes.Options
-	cfg         config.Config
-	debug       string
-	callbackID  string
-	mediaRefs   []string
+	resumeID      string
+	stagedPaths   []string
+	executed      string
+	scope         string
+	tools         []json.RawMessage
+	messages      []openai.Message
+	chatReq       openai.CompletionRequest
+	opts          agytypes.Options
+	cfg           config.Config
+	debug         string
+	cacheMetric   string
+	followupSaved int
+	callbackID    string
+	mediaRefs     []string
 }
 
 // BuildBlocks renders the full replay prompt for acp-fat. stagedPath is set when the prompt went to a file.
@@ -64,14 +66,18 @@ func BuildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 
 func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, promptBytes int, stagedBytes int, err error) {
 	var attachments []media.PromptBlock
+	var layout *openai.ReplayLayout
+	if cfg.ACPHybridStaging && cfg.MaxPromptAction == config.PromptActionStage && cfg.MaxPromptBytes > 0 && opts.ConversationID == "" && openai.LastAssistantIndex(chatReq.Messages) >= 0 {
+		layout = new(openai.ReplayLayout)
+	}
 	var prompt string
 	if splitSystem {
-		systemPrompt, prompt, err = openai.BuildChatPromptSplit(chatReq, cfg.Workdir, &attachments)
+		systemPrompt, prompt, err = openai.RenderChatPromptSplitWithLayout(chatReq, cfg.Workdir, &attachments, openai.CurrentTurnStart(chatReq.Messages), layout)
 		if err == nil && systemPrompt != "" {
 			systemPrompt = cfg.SanitizeSystemPrompt(systemPrompt)
 		}
 	} else {
-		prompt, err = openai.BuildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+		prompt, err = openai.RenderChatPromptWithLayout(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, nil, openai.CurrentTurnStart(chatReq.Messages), layout)
 	}
 	if err != nil {
 		return nil, "", nil, "", 0, 0, err
@@ -101,10 +107,27 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 			}
 			prompt = trimmedUsr
 			promptBytes = len(prompt)
+			layout = nil
+		}
+	}
+	mediaPaths = media.PathsFromBlocks(attachments)
+	if layout != nil && len(attachments) == 0 && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
+		if cfg.ACPReferenceRepeatedResults {
+			prompt, _ = referenceReplayDuplicates(prompt, layout)
+		}
+		if len(prompt) > cfg.MaxPromptBytes {
+			if inline, path, tailBytes, ok := hybridHandoff(cfg, prompt, layout.Boundaries,
+				func(t string) (string, error) { return WriteStagedPrompt(cfg, t) },
+				func(path string) { RemoveStagedPrompt(cfg, path) }); ok {
+				stagedPath = path
+				stagedBytes = tailBytes
+				text := inline
+				blocks = []media.PromptBlock{{"type": "text", "text": text}}
+				return append(blocks, attachments...), systemPrompt, mediaPaths, stagedPath, promptBytes, stagedBytes, nil
+			}
 		}
 	}
 	text := prompt
-	mediaPaths = media.PathsFromBlocks(attachments)
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		staged := openai.SanitizeStagedPrompt(prompt)
 		if !splitSystem {
@@ -234,6 +257,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		return true
 	}
 	if last < 0 || last == len(chatReq.Messages)-1 {
+		plan.cacheMetric = "fresh"
 		if tc.Mode == "none" {
 			plan.tools = nil
 		}
@@ -247,6 +271,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 	// transcript, so only an exact retry of that turn resumes it.
 	rkey := RetryKey(plan.scope, plan.tools, chatReq.Messages, true)
 	if conv := TakeConv(rkey); conv != nil {
+		plan.cacheMetric = "retry_reuse"
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "profile": config.ModeACPFat, "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if err := plan.planFollowUp(conv, "", last, tc, emptyRetryNote); err != nil {
 			RestoreConv(rkey, conv)
@@ -266,11 +291,18 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 	if conv != nil {
 		hitSize = len(conv.sessionID)
 	}
-	convDebug(plan.debug, map[string]any{
-		"event": "lookup", "profile": config.ModeACPFat, "key": key[:12], "hit": conv != nil, "resume": resumeID != "",
-		"n": len(chatReq.Messages), "tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat,
-		"msgs": describeMessages(chatReq.Messages[:last+1], true), "cacheSize": hitSize,
-	})
+	if conv != nil || resumeID != "" {
+		plan.cacheMetric = "lookup_reuse"
+	} else {
+		plan.cacheMetric = "full_replay"
+	}
+	if plan.debug != "" {
+		convDebug(plan.debug, map[string]any{
+			"event": "lookup", "profile": config.ModeACPFat, "key": key[:12], "hit": conv != nil, "resume": resumeID != "",
+			"n": len(chatReq.Messages), "tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat,
+			"msgs": describeMessages(chatReq.Messages[:last+1], true), "cacheSize": hitSize,
+		})
+	}
 	if conv != nil || resumeID != "" {
 		if err := plan.planFollowUp(conv, resumeID, last, tc, ""); err != nil {
 			if conv != nil {
@@ -294,6 +326,9 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.ToolChoiceDirective, note string) error {
 	var attachments []media.PromptBlock
 	following := p.messages[last+1:]
+	if p.cfg.ACPReferenceRepeatedResults && len(p.tools) > 0 && note == "" && p.cfg.MaxPromptAction == config.PromptActionStage {
+		following, p.followupSaved = referenceBatchDuplicates(following)
+	}
 	hasTools := len(p.tools) > 0
 	allowToolsFollow := hasTools && tc.Mode != "none"
 	text, err := openai.BuildFollowUpPromptWithSearch(following, hasTools, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, tc)
@@ -384,10 +419,12 @@ func (p *Plan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []
 	}
 	history := append(append([]openai.Message(nil), p.messages...), assistant)
 	key := ConvKey(p.scope, p.tools, history)
-	convDebug(p.debug, map[string]any{
-		"event": "store", "profile": config.ModeACPFat, "key": key[:12],
-		"n": len(history), "tools": len(p.tools), "scope": p.scope, "msgs": describeMessages(history, true),
-	})
+	if p.debug != "" {
+		convDebug(p.debug, map[string]any{
+			"event": "store", "profile": config.ModeACPFat, "key": key[:12],
+			"n": len(history), "tools": len(p.tools), "scope": p.scope, "msgs": describeMessages(history, true),
+		})
+	}
 	PutConv(key, conv)
 	SaveSession(key, conv.sessionID)
 	if home := config.SessionHome(p.cfg.AccountHome); home != "" {

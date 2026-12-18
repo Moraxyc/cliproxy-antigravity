@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
@@ -24,6 +25,14 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 	if rejected == nil {
 		return result, conv, nil
 	}
+	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
+		start := time.Now()
+		if fixed, count := openai.RepairJSXReply(result.Response, tools); count > 0 {
+			result.Response = fixed
+			log.Printf("cliproxy-antigravity: local JSX repair parameters=%d elapsed_us=%d", count, time.Since(start).Microseconds())
+			return result, conv, nil
+		}
+	}
 	usage := result.Usage
 	for attempt := 1; attempt <= cfg.ToolCallRepairAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -32,7 +41,11 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 		}
 		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags. Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", reason)
 		blocks := []media.PromptBlock{{"type": "text", "text": note}}
+		start := time.Now()
 		next, session, err := run(ctx, blocks, conv)
+		if cfg.ACPCacheMetricsFile != "" {
+			log.Printf("cliproxy-antigravity: ACP model repair attempt=%d elapsed_ms=%d failed=%t prompt_tokens=%d cached_tokens=%d output_tokens=%d", attempt, time.Since(start).Milliseconds(), err != nil, next.Usage.InputTokens, next.Usage.CacheReadTokens, next.Usage.OutputTokens)
+		}
 		if err != nil {
 			return next, session, err
 		}

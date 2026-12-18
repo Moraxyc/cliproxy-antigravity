@@ -441,6 +441,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		}
 		return
 	}
+	terminal.Usage.IncludePrintCache()
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := agytypes.NonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
 		out.CloseError(enrichAndHandle(agy.ClassifyError(errors.New(msg), stderr.String())))
