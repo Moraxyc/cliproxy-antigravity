@@ -2,8 +2,9 @@
 
 ## Repository Layout
 
-- `cmd/plugin/` — C-ABI bridge (`abi.h`, `abi.c`) and `c-shared` entry point (`main.go`) exporting `cliproxyPluginCall` and `cliproxyPluginShutdown`.
+- `cmd/plugin/` — C-ABI bridge (`abi.h`, `abi.c`) and `c-shared` entry points (`main.go`, `v2_bridge.go`) exporting v1 (`cliproxyPluginCall`, `cliproxyPluginShutdown`) and v2 (`cliproxy_plugin_init_v2`).
 - `internal/pluginabi/` — C-ABI envelope/payload types, error helpers, `HostCaller`, and stream helpers.
+- `internal/pluginabi/v2/` — native ABI v2 binary frame codec, protobuf contract definitions, and v2 host-callback bridge.
 - `internal/agytypes/` — Shared backend wire types, header constants, and stateless request/string helpers.
 - `internal/config/` — YAML parsing, validation, binary allowlist, sensitive-word obfuscation/replacement, and platform staging directory privacy checks.
 - `internal/proc/` — Active process registry and Unix/Windows process-group & PTY management.
@@ -65,10 +66,11 @@ This fork tracks [`adeebahmad01/cliproxy-antigravity`](https://github.com/adeeba
 
 ```bash
 git fetch upstream
-git merge upstream/main   # or rebase a dedicated sync branch before merging to main
+git log --oneline upstream/main
+git cherry-pick <commit>   # absorb upstream changes per PR; the local internal/ layout differs from upstream's flat layout
 ```
 
-After resolving any conflicts against `cmd/plugin/` and `internal/`:
+After resolving any cherry-pick conflicts against `cmd/plugin/` and `internal/`:
 1. If `go.mod` or `go.sum` changed, update `vendorHash` in `nix/package.nix`.
 2. Update `VERSION` and `CHANGELOG.md` if syncing an upstream release.
 3. Run `nix flake check` to verify Go tests (including `-race`), Windows vet, ABI smoke tests, frontend tests, formatting, and portable builds before pushing.

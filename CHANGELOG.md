@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented here.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-19
 
 ### Fixed
 
@@ -16,6 +16,7 @@ All notable changes to this project will be documented here.
 
 ### Changed
 
+- Added native plugin ABI v2 (`cliproxy_plugin_init_v2`) with the binary frame codec and host-callback bridge while keeping the v1 table export for older hosts. Plugin RPC schema negotiation remains capped at `v13` with `v12` fallback for versionless hosts.
 - Aligned error classification, model resolution, and the documented host baseline with CLIProxyAPI `v8.1.31`:
   - Untyped strict Google RPC denials (hard-billing, policy, validation, and authentication reasons without `@type`) are classified instead of ignored, with CLIProxyAPI's denial priority.
   - `AI_POLICY_REQUIRED` `pa_id`/`paId` metadata is surfaced on `agy_permission_denied` responses.
