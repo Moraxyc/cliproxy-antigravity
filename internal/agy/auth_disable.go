@@ -50,8 +50,16 @@ var AuthSaveFunc = func(name string, rawJSON json.RawMessage) (pluginabi.HostAut
 // enabled does it convert the error into a retryable 503 (agy_tos_disabled) so
 // CLIProxyAPI can fail over silently within the same request.
 func HandleTOSFailover(home string, err error) error {
+	if !config.Current().AutoDisableTOS {
+		return err
+	}
+	var unconfirmed *UnconfirmedTOSError
+	if errors.As(err, &unconfirmed) {
+		log.Printf("cliproxy-antigravity: ToS failover: account home %q returned a Terms of Service banner without a structured suspension reason; left enabled for manual review", home)
+		return err
+	}
 	var violation *StructuredTOSError
-	if !errors.As(err, &violation) || !config.Current().AutoDisableTOS {
+	if !errors.As(err, &violation) {
 		return err
 	}
 	disabled, saveErr := DisableAgyAuthForHome(CurrentAuthDir(), home)

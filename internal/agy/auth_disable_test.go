@@ -3,9 +3,11 @@ package agy
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -84,6 +86,114 @@ func TestHandleTOSFailoverHostOwnedDisable(t *testing.T) {
 	}
 	if !isDisabledAgyAuth(raw, home) {
 		t.Fatalf("auth file was not marked disabled: %s", string(raw))
+	}
+}
+
+func TestTOSFailoverTextBannerFlagsManualReview(t *testing.T) {
+	const banner = "⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+	for _, tc := range []struct {
+		name, msg, stderr string
+		autoDisable, note bool
+	}{
+		{"text banner", banner, "", true, true},
+		{"structured banner without reason", "failed", `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":` + mustJSONString(t, banner) + `}`, true, true},
+		{"stderr banner with reasonless AGY_ERROR", "failed", banner + "\n" + `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403}`, true, true},
+		{"opted out", banner, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authDir := t.TempDir()
+			home := t.TempDir()
+			authPath := writeTestAgyAuth(t, authDir, "antigravity-user.json", home, false)
+			prevDir := CurrentAuthDir()
+			SetAuthDir(authDir)
+			prevSave := AuthSaveFunc
+			t.Cleanup(func() {
+				SetAuthDir(prevDir)
+				AuthSaveFunc = prevSave
+				config.Set(config.Default())
+			})
+			var saves []string
+			AuthSaveFunc = func(name string, rawJSON json.RawMessage) (pluginabi.HostAuthSaveResponse, error) {
+				saves = append(saves, name)
+				return pluginabi.HostAuthSaveResponse{Name: name}, nil
+			}
+			var logs strings.Builder
+			previousLog := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previousLog) })
+			cfg := config.Default()
+			cfg.AutoDisableTOS = tc.autoDisable
+			config.Set(cfg)
+			got := ApplyAccountError(home, ClassifyError(errors.New(tc.msg), tc.stderr))
+			pe := pluginabi.AsError(got)
+			if pe.Code != "agy_permission_denied" || pe.HTTPStatus != http.StatusForbidden || pe.Retryable || pe.CredentialScoped {
+				t.Fatalf("got %#v, want 403 agy_permission_denied", pe)
+			}
+			if strings.Contains(pe.Message, UnconfirmedTOSManualReviewNote) != tc.note {
+				t.Fatalf("message = %q, want manual review note = %t", pe.Message, tc.note)
+			}
+			if strings.Contains(logs.String(), "left enabled for manual review") != tc.note {
+				t.Fatalf("log = %q, want manual review log = %t", logs.String(), tc.note)
+			}
+			raw, err := os.ReadFile(authPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(saves) != 0 || isDisabledAgyAuth(raw, home) {
+				t.Fatalf("text banner disabled the auth: saves = %v, auth = %s", saves, raw)
+			}
+		})
+	}
+}
+
+func TestTOSBannerDoesNotReplaceQuotaErrorWhenOptedOut(t *testing.T) {
+	const banner = "⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+	stderr := banner + "\n" + `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}`
+	for _, tc := range []struct {
+		name        string
+		autoDisable bool
+		code        string
+		status      int
+		retryable   bool
+	}{
+		{"opted out keeps quota error", false, "agy_rate_limit", 429, true},
+		{"opted in flags manual review", true, "agy_permission_denied", 403, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authDir := t.TempDir()
+			home := t.TempDir()
+			authPath := writeTestAgyAuth(t, authDir, "antigravity-user.json", home, false)
+			prevDir := CurrentAuthDir()
+			SetAuthDir(authDir)
+			prevSave := AuthSaveFunc
+			t.Cleanup(func() {
+				SetAuthDir(prevDir)
+				AuthSaveFunc = prevSave
+				config.Set(config.Default())
+			})
+			var saves []string
+			AuthSaveFunc = func(name string, rawJSON json.RawMessage) (pluginabi.HostAuthSaveResponse, error) {
+				saves = append(saves, name)
+				return pluginabi.HostAuthSaveResponse{Name: name}, nil
+			}
+			cfg := config.Default()
+			cfg.AutoDisableTOS = tc.autoDisable
+			config.Set(cfg)
+			got := pluginabi.AsError(ApplyAccountError(home, ClassifyError(errors.New("failed"), stderr)))
+			if got.Code != tc.code || got.HTTPStatus != tc.status || got.Retryable != tc.retryable {
+				t.Fatalf("error = %#v, want %s/%d retryable=%t", got, tc.code, tc.status, tc.retryable)
+			}
+			if strings.Contains(got.Message, UnconfirmedTOSManualReviewNote) != tc.autoDisable {
+				t.Fatalf("message = %q, want manual review note = %t", got.Message, tc.autoDisable)
+			}
+			raw, err := os.ReadFile(authPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(saves) != 0 || isDisabledAgyAuth(raw, home) {
+				t.Fatalf("banner disabled the auth: saves = %v, auth = %s", saves, raw)
+			}
+		})
 	}
 }
 

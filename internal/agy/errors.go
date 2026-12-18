@@ -308,6 +308,8 @@ func IsTOSViolationReason(reason string) bool {
 		"SERVICE_SUSPENDED",
 		"TOS_VIOLATION_CONTACT_SUPPORT",
 		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+		// TOS_VIOLATION_CONTACT_SUPPORT and WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT
+		// are the reason codes the agy CLI itself recognizes (#91).
 		return true
 	default:
 		return false
@@ -497,6 +499,48 @@ func IsTOSViolationMessage(msg string) bool {
 	return strings.Contains(norm, "terms of service") &&
 		(strings.Contains(norm, "this service has been disabled in this account") ||
 			(strings.Contains(norm, "violation of terms of service") && (strings.Contains(norm, "disabled") || strings.Contains(norm, "submit an appeal"))))
+}
+
+// TOSBannerLine returns the first line of msg that is a ToS banner. Error text
+// and stderr are joined, so the banner need not start the message.
+func TOSBannerLine(msg string) string {
+	for _, line := range strings.Split(msg, "\n") {
+		if IsTOSViolationMessage(line) {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+// UnconfirmedTOSError marks a ToS banner that carried no structured reason. It
+// never authorizes a disable; it only lets callers flag manual review.
+type UnconfirmedTOSError struct{ Err error }
+
+func (e *UnconfirmedTOSError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *UnconfirmedTOSError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+const UnconfirmedTOSManualReviewNote = " (auto_disable_tos: no structured suspension reason was returned, so this account was left enabled; review and disable it manually)"
+
+// UnconfirmedTOSErrorFromBanner reports a text-only ToS banner. Banner text is
+// not evidence for a permanent disable, so with auto_disable_tos on, the message
+// says that the operator must act instead.
+func UnconfirmedTOSErrorFromBanner(msg string) *UnconfirmedTOSError {
+	msg = agytypes.NonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation")
+	if config.Current().AutoDisableTOS {
+		msg += UnconfirmedTOSManualReviewNote
+	}
+	return &UnconfirmedTOSError{Err: classifyTOSViolation(msg, false)}
 }
 
 // IsLicenseUnavailableMessage reports whether an agy error or warning banner
@@ -792,10 +836,12 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 			}
 			return classified
 		case IsTOSViolationMessage(structured.ShortError):
-			return classifyTOSViolation(structured.ShortError, false)
+			return UnconfirmedTOSErrorFromBanner(structured.ShortError)
+		case config.Current().AutoDisableTOS && TOSBannerLine(msg) != "":
+			return UnconfirmedTOSErrorFromBanner(TOSBannerLine(msg))
 		case IsNonValidationStrictPolicyReason(structured.Reason) || hasMixedNonValidationStrictPolicyDenial(msg) || hasMixedNonValidationStrictPolicyDenial(structured.ShortError) || (hasUntyped && IsNonValidationStrictPolicyReason(untypedReason)):
 			if IsTOSViolationMessage(msg) {
-				return classifyTOSViolation(msg, false)
+				return UnconfirmedTOSErrorFromBanner(msg)
 			}
 			return classifyPermissionDenied(msg)
 		case strings.EqualFold(strings.TrimSpace(structured.Reason), "VALIDATION_REQUIRED") || (hasUntyped && untypedReason == "VALIDATION_REQUIRED"):
@@ -847,7 +893,7 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 		}
 		return classified
 	case !hasStructured && IsTOSViolationMessage(msg):
-		return classifyTOSViolation(msg, false)
+		return UnconfirmedTOSErrorFromBanner(msg)
 	case !hasStructured && (hasMixedNonValidationStrictPolicyDenial(msg) || (hasUntyped && IsNonValidationStrictPolicyReason(untypedReason))):
 		return classifyPermissionDenied(msg)
 	case !hasStructured && hasUntyped && untypedReason == "VALIDATION_REQUIRED":

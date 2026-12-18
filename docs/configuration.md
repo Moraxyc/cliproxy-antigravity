@@ -20,7 +20,7 @@ plugins:
       limits_tracking: true
       limits_refresh_interval: "1m"  # minimum 10s
       enforce_limits: false
-      auto_disable_tos: false        # opt in for host-owned disable on structured TOS_VIOLATION / SERVICE_SUSPENDED
+      auto_disable_tos: false        # opt in for host-owned disable on structured TOS_VIOLATION / SERVICE_SUSPENDED / *_TOS_VIOLATION_CONTACT_SUPPORT
       auto_disable_invalid_license: false # keep invalid-license banners retryable (30s cooldown) by default
       # model_api_max_retries: 0     # explicit 0 disables agy internal retries; omit to inherit environment
       max_prompt_bytes: 150000       # 0 disables; otherwise >= 16384
@@ -57,7 +57,7 @@ plugins:
 | `limits_refresh_interval` | `1m` | Cache TTL for `agy usage --json` results (minimum `10s`). Also refreshed after quota errors. |
 | `enforce_limits` | `false` | Rejects requests with retryable HTTP `429` (`agy_quota_exhausted`) when the model's quota group is known exhausted, without spawning `agy`. Off by default because paid plans may fall back to AI credits. |
 | `model_api_max_retries` | unset | Overrides `AGY_CLI_MODEL_API_MAX_RETRIES` when explicitly configured; otherwise inherits the process environment. Setting `0` disables `agy`'s internal retry loop so capacity errors fail over quickly. |
-| `auto_disable_tos` | `false` | On a structured `TOS_VIOLATION` / `SERVICE_SUSPENDED` rejection, asks the host to disable matching `agy` auth records for the explicit account `home` via `host.auth.save`. Returns retryable HTTP `503` (`agy_tos_disabled`) only after confirming at least one matching record exists and none remain enabled; otherwise falls back to HTTP `403` (`tos_violation`). Plain-text banners and eligibility rejections never disable credentials. |
+| `auto_disable_tos` | `false` | On a structured `TOS_VIOLATION`, `SERVICE_SUSPENDED`, `TOS_VIOLATION_CONTACT_SUPPORT`, or `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT` rejection, asks the host to disable matching `agy` auth records for the explicit account `home` via `host.auth.save`. Returns retryable HTTP `503` (`agy_tos_disabled`) only after confirming at least one matching record exists and none remain enabled; otherwise falls back to HTTP `403` (`tos_violation`). Plain-text banners and eligibility rejections never disable credentials. When this option is on, a ToS banner without a structured reason keeps `agy_permission_denied` (HTTP `403`), logs the account home, and adds a note to the error saying that the account was left enabled for manual review. |
 | `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns retryable HTTP `503` (`agy_license_unavailable`, 30s account cooldown) by default. Set `true` to return non-retryable HTTP `403` instead; neither result disables the credential. |
 | `max_prompt_bytes` | `150000` | Byte threshold above which `max_prompt_action` triggers instead of letting `agy` truncate the prompt tail (`0` disables; minimum `16384` when non-zero). |
 | `max_prompt_action` | `stage` | Action above `max_prompt_bytes`: `stage` (write prompt to a private temp file in `print` and `acp` / `acp-thin`, or `<workdir>/cpa-stage/<account>/` in `acp-fat`), `error` (non-retryable HTTP `413` `request_scoped` in all modes), or `trim` (in ACP modes, drops the oldest middle messages and marks the gap, falling back to `stage` if it still cannot fit or attachments are present; `print` mode stages). |
