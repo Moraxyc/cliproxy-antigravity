@@ -20,7 +20,7 @@ func TestACPLocalRepairStopsBeforeModelAttempt(t *testing.T) {
 	cfg.ToolCallRepairAttempts = 2
 	tools := []json.RawMessage{json.RawMessage(editToolSchema)}
 	runs := 0
-	got, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: badJSX}, &Conv{}, nil, func(ctx context.Context, blocks []media.PromptBlock, c *Conv) (agytypes.Result, *Conv, error) {
+	got, conv, err := repairToolCall(context.Background(), "", cfg, tools, agytypes.Result{Response: badJSX}, &Conv{}, nil, func(ctx context.Context, blocks []media.PromptBlock, c *Conv) (agytypes.Result, *Conv, error) {
 		runs++
 		return agytypes.Result{}, c, nil
 	})

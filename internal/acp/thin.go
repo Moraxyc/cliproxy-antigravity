@@ -376,7 +376,7 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
-		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err = repairToolCall(ctx, plan.callbackID, cfg, plan.tools, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runThinOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, false, nil)
 			return next, session, err
 		})

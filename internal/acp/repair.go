@@ -12,6 +12,7 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/media"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
 type repairRunner func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error)
@@ -19,7 +20,7 @@ type repairRunner func(ctx context.Context, blocks []media.PromptBlock, conv *Co
 // repairToolCall keeps rejected output inside its ACP session. Correction turns
 // are buffered entirely: neither malformed markup nor a prose apology can
 // replace a client tool call.
-func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, prepareRepair func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
+func repairToolCall(ctx context.Context, callbackID string, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, prepareRepair func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
 	var reason string
 	var rejected error
 	if result.NativeTools {
@@ -28,7 +29,16 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 	} else {
 		_, _, rejected = openai.DecodeToolReplyReason(result.Response, tools, &reason)
 	}
-	if rejected == nil || (prepareRepair != nil && !prepareRepair()) {
+	if rejected == nil {
+		return result, conv, nil
+	}
+	report := func(attempt int, before, after string) {
+		if result.NativeTools {
+			pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("ACP same-session tool repair attempt=%d before=%s after=%s", attempt, before, after), nil)
+		}
+	}
+	if prepareRepair != nil && !prepareRepair() {
+		report(0, reason, "skipped_text_emitted")
 		return result, conv, nil
 	}
 	if !result.NativeTools && cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
@@ -42,6 +52,7 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 	usage := result.Usage
 	for attempt := 1; attempt <= cfg.ToolCallRepairAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
+			report(attempt-1, reason, "context_done")
 			closeConvSession(conv)
 			return result, nil, agy.ClassifyError(err, "")
 		}
@@ -51,11 +62,14 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 		}
 		blocks := []media.PromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
+		before := reason
+		report(attempt, before, "started")
 		next, session, err := run(ctx, blocks, conv)
 		if cfg.ACPCacheMetricsFile != "" {
 			log.Printf("cliproxy-antigravity: ACP model repair attempt=%d elapsed_ms=%d failed=%t prompt_tokens=%d cached_tokens=%d output_tokens=%d", attempt, time.Since(start).Milliseconds(), err != nil, next.Usage.InputTokens, next.Usage.CacheReadTokens, next.Usage.OutputTokens)
 		}
 		if err != nil {
+			report(attempt, before, "upstream_error")
 			return next, session, err
 		}
 		conv = session
@@ -75,10 +89,12 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 			_, valid, _ = openai.DecodeToolReplyReason(next.Response, tools, &reason)
 		}
 		if valid {
+			report(attempt, before, "success")
 			log.Printf("cliproxy-antigravity: repaired client tool call after %d attempt(s)", attempt)
 			next.Usage = usage
 			return next, conv, nil
 		}
+		report(attempt, before, reason)
 	}
 	log.Printf("cliproxy-antigravity: client tool repair exhausted after %d attempt(s)", cfg.ToolCallRepairAttempts)
 	closeConvSession(conv)

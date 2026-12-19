@@ -3,6 +3,7 @@ package acp
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
@@ -95,19 +96,33 @@ func (c *acpClient) bindTools(params map[string]any, bindings []*toolBinding) (f
 }
 
 type toolEvent struct {
-	Name, ToolCallID string
-	Args, RawInput   json.RawMessage
+	Name, ToolCallID, Status string
+	Args, RawInput           json.RawMessage
 }
 type toolBatch struct {
-	binding *toolBinding
-	calls   []agytypes.ClientCall
-	reason  string
+	binding    *toolBinding
+	calls      []agytypes.ClientCall
+	reason     string
+	diagnostic string
 }
 
 func (b *toolBatch) active() bool { return len(b.calls) > 0 || b.reason != "" }
 
+var diagnosticIdentifier = regexp.MustCompile("^[a-zA-Z0-9_.-]{1,80}$")
+
+func diagnosticToken(s string) string {
+	if s == "" {
+		return "absent"
+	}
+	if !diagnosticIdentifier.MatchString(s) {
+		return "redacted"
+	}
+	return s
+}
+
 // Parallel siblings can first appear as failed updates after cancellation.
-func (b *toolBatch) add(e toolEvent) bool {
+func (b *toolBatch) add(u acpUpdate) bool {
+	e := u.toolEvent
 	if b.binding == nil {
 		return false
 	}
@@ -118,6 +133,14 @@ func (b *toolBatch) add(e toolEvent) bool {
 	name, ok := b.binding.catalog.Original(key)
 	if !ok || e.ToolCallID == "" {
 		b.reason = "unknown_client_tool"
+		if ok {
+			b.reason = "missing_tool_call_id"
+		}
+		names := make([]string, 0, len(b.binding.catalog.Tools))
+		for _, t := range b.binding.catalog.Tools {
+			names = append(names, mcp.Prefix+t.Name)
+		}
+		b.diagnostic = fmt.Sprintf("reason=%s event=%s status=%s name=%s has_id=%t registered=%q", b.reason, u.Kind, diagnosticToken(e.Status), diagnosticToken(e.Name), e.ToolCallID != "", names)
 		return true
 	}
 	raw := e.Args

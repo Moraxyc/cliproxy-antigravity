@@ -5,6 +5,7 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/mcp"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -34,10 +35,18 @@ func TestClientTools(t *testing.T) {
 	if _, err = os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct{ name, id, reason, field string }{
+		{"mcp_client_score", "", "missing_tool_call_id", "has_id=false"}, {"mcp_client_other", "private-id", "unknown_client_tool", "name=mcp_client_other"}, {"mcp_client_other\nprivate", "private-id", "unknown_client_tool", "name=redacted"}} {
+		b := toolBatch{binding: binding}
+		b.add(acpUpdate{Kind: "tool_call_update", toolEvent: toolEvent{Name: tc.name, ToolCallID: tc.id, Status: "failed", Args: json.RawMessage(`{"label":"private"}`)}})
+		if b.reason != tc.reason || !strings.Contains(b.diagnostic, tc.field) || !strings.Contains(b.diagnostic, "event=tool_call_update status=failed") || !strings.Contains(b.diagnostic, `registered=["mcp_client_score"]`) || strings.Contains(b.diagnostic, "private") {
+			t.Fatal(b.reason, b.diagnostic)
+		}
+	}
 	batch := toolBatch{binding: binding}
 	sink := c.register("s")
 	c.dispatch(acpMessage{Method: "session/update", Params: json.RawMessage(`{"sessionId":"s","update":{"sessionUpdate":"tool_call","name":"mcp_client_score","toolCallId":"a","args":{"label":"A","toolSummary":"extra"}}}`)})
-	e := sink.drain()[0].toolEvent
+	e := sink.drain()[0]
 	batch.add(e)
 	batch.add(e)
 	e.ToolCallID = "b"

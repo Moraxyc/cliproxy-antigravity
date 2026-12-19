@@ -199,7 +199,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				}
 			case "tool_call", "tool_call_update", "permission":
 				sawToolCall = true
-				if batch.add(u.toolEvent) && u.Kind == "permission" && drainTimeout == nil && ctx.Err() == nil {
+				if batch.add(u) && u.Kind == "permission" && drainTimeout == nil && ctx.Err() == nil {
 					c.notify("session/cancel", map[string]any{"sessionId": sessionID})
 					drainTimeout = time.After(acpCancelGrace)
 				}
@@ -323,6 +323,9 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 		}
 		if res.StopReason == "refusal" {
 			return agytypes.Result{}, pluginabi.NewError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+		}
+		if batch.reason != "" {
+			pluginabi.HostLog(sink.callbackID, "warn", fmt.Sprintf("ACP client tool rejected final_reason=%s repair_limit=%d %s", batch.reason, cfg.ToolCallRepairAttempts, batch.diagnostic), nil)
 		}
 		result := agytypes.Result{
 			ConversationID: sessionID, NativeTools: batch.binding != nil, ClientCalls: batch.calls, ClientCallError: batch.reason,
