@@ -17,7 +17,7 @@ type acpStreamRunner func(
 	onDelta func(string) error,
 	onThought func(string) error,
 	onPromptStart func(),
-	canRetry func() bool,
+	canRetry, prepareRepair func() bool,
 	onGrace func() error,
 ) (agytypes.Result, *Conv, error)
 
@@ -144,6 +144,16 @@ func runACPStream(
 			}
 		},
 		func() bool { return !out.HasSent() },
+		func() bool {
+			// Reasoning and keepalives commit the stream, not the answer.
+			// Discard only the rejected markup held by the stream filters.
+			if filter.EmittedText() != "" {
+				return false
+			}
+			guard = &StreamGuard{}
+			filter = openai.NewToolStreamFilter(allowTools)
+			return true
+		},
 		onGrace,
 	)
 	out.StopKeepalive()

@@ -103,7 +103,7 @@ func Default() Config {
 		ACPSessionIdleTTL:       DefaultACPSessionIdleTTL,
 		ACPOneShotSessionTTL:    DefaultACPSessionIdleTTL,
 		ACPSessionCacheSize:     DefaultACPSessionCacheSize,
-		ToolCallRepairAttempts:  2,
+		ToolCallRepairAttempts:  1,
 	}
 }
 

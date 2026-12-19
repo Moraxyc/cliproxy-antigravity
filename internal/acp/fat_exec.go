@@ -25,9 +25,6 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
-	if canRetry != nil {
-		plan.canRepair = canRetry
-	}
 	var held *acpClient
 	var holdForRepair func(*acpClient)
 	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
@@ -100,10 +97,10 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow)
 	}
-	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
-		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runFatOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, "", false, nil)
 			return next, session, err
 		})
@@ -284,7 +281,8 @@ func (s *FatStream) Execute(parentCtx context.Context) {
 			_, stagedBytes, _ := s.plan.activeStats()
 			return stagedBytes
 		},
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+			s.plan.prepareRepair = prepareRepair
 			streamOpts := s.opts
 			streamOpts.OnStreamGrace = onGrace
 			return Run(ctx, s.cfg, streamOpts, s.plan, onDelta, onThought, onPromptStart, canRetry)

@@ -19,10 +19,10 @@ type repairRunner func(ctx context.Context, blocks []media.PromptBlock, conv *Co
 // repairToolCall keeps rejected output inside its ACP session. Correction turns
 // are buffered entirely: neither malformed markup nor a prose apology can
 // replace a client tool call.
-func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, run repairRunner) (agytypes.Result, *Conv, error) {
+func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, prepareRepair func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
 	var reason string
 	_, _, rejected := openai.DecodeToolReplyReason(result.Response, tools, &reason)
-	if rejected == nil {
+	if rejected == nil || (prepareRepair != nil && !prepareRepair()) {
 		return result, conv, nil
 	}
 	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
@@ -39,7 +39,7 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 			closeConvSession(conv)
 			return result, nil, agy.ClassifyError(err, "")
 		}
-		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags. Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", reason)
+		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags. Use only declared tools and parameters, each parameter once, with values matching the declared types. Close each </parameter> before </invoke>. Stop immediately after </function_calls>. Do not simulate tool results, user turns, or add actions or explanations.", reason)
 		blocks := []media.PromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
 		next, session, err := run(ctx, blocks, conv)

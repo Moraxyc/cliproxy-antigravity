@@ -373,8 +373,8 @@ func TestParseACPSessionSettings(t *testing.T) {
 }
 
 func TestParseToolCallRepairAttempts(t *testing.T) {
-	if def := Default(); def.ToolCallRepairAttempts != 2 {
-		t.Fatalf("default ToolCallRepairAttempts = %d, want 2", def.ToolCallRepairAttempts)
+	if def := Default(); def.ToolCallRepairAttempts != 1 {
+		t.Fatalf("default ToolCallRepairAttempts = %d, want 1", def.ToolCallRepairAttempts)
 	}
 	for _, value := range []string{"0", "5"} {
 		cfg, err := Parse([]byte("tool_call_repair_attempts: " + value))

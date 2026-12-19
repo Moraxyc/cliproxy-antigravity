@@ -35,7 +35,7 @@ func TestRepairToolCall(t *testing.T) {
 		var convs []*Conv
 		next := repairTestConv()
 		next.sessionID = "sess-same"
-		result, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: repairTestMalformed, Usage: usage, ConversationID: "c1"}, repairTestConv(), func(_ context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: repairTestMalformed, Usage: usage, ConversationID: "c1"}, repairTestConv(), nil, func(_ context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			calls++
 			convs = append(convs, conv)
 			notes = append(notes, blocks[0]["text"].(string))
@@ -57,7 +57,7 @@ func TestRepairToolCall(t *testing.T) {
 
 	t.Run("exhausted", func(t *testing.T) {
 		var calls int
-		result, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: repairTestMalformed, Usage: usage}, repairTestConv(), func(_ context.Context, _ []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: repairTestMalformed, Usage: usage}, repairTestConv(), nil, func(_ context.Context, _ []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			calls++
 			return agytypes.Result{Response: "not a correction", Usage: usage}, conv, nil
 		})
@@ -70,7 +70,7 @@ func TestRepairToolCall(t *testing.T) {
 	})
 
 	t.Run("valid reply untouched", func(t *testing.T) {
-		result, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: repairTestGood}, repairTestConv(), func(context.Context, []media.PromptBlock, *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err := repairToolCall(context.Background(), cfg, tools, agytypes.Result{Response: repairTestGood}, repairTestConv(), nil, func(context.Context, []media.PromptBlock, *Conv) (agytypes.Result, *Conv, error) {
 			t.Fatal("runner called for a valid reply")
 			return agytypes.Result{}, nil, nil
 		})
@@ -82,7 +82,7 @@ func TestRepairToolCall(t *testing.T) {
 	t.Run("deadline", func(t *testing.T) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
-		_, conv, err := repairToolCall(ctx, cfg, tools, agytypes.Result{Response: repairTestMalformed}, repairTestConv(), func(context.Context, []media.PromptBlock, *Conv) (agytypes.Result, *Conv, error) {
+		_, conv, err := repairToolCall(ctx, cfg, tools, agytypes.Result{Response: repairTestMalformed}, repairTestConv(), nil, func(context.Context, []media.PromptBlock, *Conv) (agytypes.Result, *Conv, error) {
 			t.Fatal("runner called after deadline")
 			return agytypes.Result{}, nil, nil
 		})

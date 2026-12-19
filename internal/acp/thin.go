@@ -26,7 +26,7 @@ import (
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
 type thinPlan struct {
-	canRepair         func() bool // Streaming only: false after answer text is sent.
+	prepareRepair     func() bool
 	full              []media.PromptBlock
 	hasFull           bool
 	follow            []media.PromptBlock
@@ -292,9 +292,6 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	ctx, cancel := context.WithTimeout(parentCtx, agy.CommandTimeout(cfg))
 	defer cancel()
 
-	if canRetry != nil {
-		plan.canRepair = canRetry
-	}
 	var held *acpClient
 	var holdForRepair func(*acpClient)
 	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
@@ -366,10 +363,10 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow)
 	}
-	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
-		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err = repairToolCall(ctx, cfg, plan.tools, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runThinOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, false, nil)
 			return next, session, err
 		})
@@ -486,7 +483,8 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 
 	runACPStream(
 		parentCtx, req, cfg, opts, true, func() int { return plan.activeStagedBytes },
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+			plan.prepareRepair = prepareRepair
 			streamOpts := opts
 			streamOpts.OnStreamGrace = onGrace
 			return runThin(ctx, cfg, streamOpts, plan, onDelta, onThought, onPromptStart, canRetry)

@@ -39,6 +39,9 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_TEST_LOG"
       n=$(wc -l < "$ACP_TEST_LOG")
+      if [ "$n" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-repair","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}\n'
+      fi
       reply="$ACP_TEST_BAD"
       if [ "$n" -gt 1 ]; then reply="$ACP_TEST_GOOD"; fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-repair","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$reply"
@@ -82,7 +85,7 @@ func TestACPToolRepairSameSession(t *testing.T) {
 				cfg.BinaryPath = bin
 				cfg.Mode = mode
 				cfg.Workdir = dir
-				cfg.ToolCallRepairAttempts = 1
+				cfg.ACPFirstResponseTimeout = time.Minute
 				acp.ResetSessionIndexForTest(t.TempDir())
 				acp.ResetQuiesceForTest()
 				SetConfig(cfg)
@@ -112,7 +115,7 @@ func TestACPToolRepairSameSession(t *testing.T) {
 					if closeErr != nil || time.Since(start) > 10*time.Second {
 						t.Fatalf("stream failed: %v", closeErr)
 					}
-					if strings.Count(out.String(), "fixed") != 1 || strings.Contains(out.String(), "line one") || !strings.Contains(out.String(), `"arguments"`) {
+					if !strings.Contains(out.String(), "reasoning_content") || strings.Count(out.String(), "fixed") != 1 || strings.Contains(out.String(), "line one") || !strings.Contains(out.String(), `"arguments"`) {
 						t.Fatalf("unclean stream: %s", out.String())
 					}
 				} else {
