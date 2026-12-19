@@ -55,7 +55,8 @@ jobs:
             platform="${target//-/_}"
             mkdir -p "dist/$platform"
             cp -L "result-$target/lib/cliproxyapi/plugins/${target%-*}/${target#*-}/${PLUGIN_ID}."* "dist/$platform/"
-            chmod 0755 "dist/$platform/${PLUGIN_ID}."*
+            cp -L "result-$target/bin/${PLUGIN_ID}-mcp"* "dist/$platform/"
+            chmod 0755 "dist/$platform/${PLUGIN_ID}"*
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -103,6 +104,8 @@ jobs:
           version=$(tr -d '[:space:]' < VERSION)
           out="dist/darwin_${{ matrix.goarch }}"
           mkdir -p "$out"
+          CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o "$out/cliproxy-antigravity-mcp" ./cmd/mcp-helper
+          lipo -archs "$out/cliproxy-antigravity-mcp" | grep -qx "${{ matrix.cgo_arch }}"
           go build -buildvcs=false -buildmode=c-shared -trimpath \
             -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${version}" \
             -o "${out}/${PLUGIN_ID}.dylib" ./cmd/plugin
@@ -147,7 +150,8 @@ jobs:
           set -euo pipefail
           mkdir -p dist/release
           for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
-            zip -j -X -9 "dist/release/${PLUGIN_ID}_${VERSION}_${platform}.zip" "dist/lib/${platform}/${PLUGIN_ID}."*
+            chmod 0755 "dist/lib/${platform}/${PLUGIN_ID}-mcp"*
+            zip -j -X -9 "dist/release/${PLUGIN_ID}_${VERSION}_${platform}.zip" "dist/lib/${platform}/${PLUGIN_ID}."* "dist/lib/${platform}/${PLUGIN_ID}-mcp"*
           done
           (cd dist/release && sha256sum -- *.zip | sort -k2 > checksums.txt)
           cat dist/release/checksums.txt

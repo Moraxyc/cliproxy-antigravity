@@ -9,6 +9,9 @@
   zigTarget,
   ext,
 }:
+let
+  helper = "cliproxy-antigravity-mcp${lib.optionalString (goos == "windows") ".exe"}";
+in
 stdenv.mkDerivation {
   pname = "cliproxy-antigravity-portable-${goos}-${goarch}";
   inherit (cliproxy-antigravity) version src;
@@ -42,6 +45,7 @@ stdenv.mkDerivation {
     go build -buildvcs=false -buildmode=c-shared -trimpath \
       -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${cliproxy-antigravity.version}" \
       -o cliproxy-antigravity${ext} ./cmd/plugin
+    CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o ${helper} ./cmd/mcp-helper
     runHook postBuild
   '';
 
@@ -50,6 +54,7 @@ stdenv.mkDerivation {
     target="$out/lib/cliproxyapi/plugins/${goos}/${goarch}"
     install -Dm755 cliproxy-antigravity${ext} "$target/cliproxy-antigravity${ext}"
     install -Dm644 cliproxy-antigravity.h "$out/include/cliproxy-antigravity.h"
+    install -Dm755 ${helper} "$out/bin/${helper}"
     runHook postInstall
   '';
 

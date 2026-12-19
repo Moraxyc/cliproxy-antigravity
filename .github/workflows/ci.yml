@@ -88,6 +88,8 @@ jobs:
           version=$(tr -d '[:space:]' < VERSION)
           out="dist/darwin_${{ matrix.goarch }}"
           mkdir -p "$out"
+          CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o "$out/cliproxy-antigravity-mcp" ./cmd/mcp-helper
+          lipo -archs "$out/cliproxy-antigravity-mcp" | grep -qx "${{ matrix.cgo_arch }}"
           go build -buildvcs=false -buildmode=c-shared -trimpath \
             -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${version}" \
             -o "${out}/cliproxy-antigravity.dylib" ./cmd/plugin

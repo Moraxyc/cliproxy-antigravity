@@ -28,6 +28,7 @@ buildGoModule (finalAttrs: {
     go build -buildvcs=false -buildmode=c-shared \
       -ldflags "-s -w -X github.com/adeebahmad01/cliproxy-antigravity/internal/config.Version=${finalAttrs.version}" \
       -o cliproxy-antigravity${stdenv.hostPlatform.extensions.sharedLibrary} ./cmd/plugin
+    CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w" -o cliproxy-antigravity-mcp ./cmd/mcp-helper
     runHook postBuild
   '';
 
@@ -44,6 +45,7 @@ buildGoModule (finalAttrs: {
     target="$out/lib/cliproxyapi/plugins/${stdenv.hostPlatform.go.GOOS}/${stdenv.hostPlatform.go.GOARCH}"
     install -Dm755 cliproxy-antigravity${stdenv.hostPlatform.extensions.sharedLibrary} "$target/cliproxy-antigravity${stdenv.hostPlatform.extensions.sharedLibrary}"
     install -Dm644 cliproxy-antigravity.h "$out/include/cliproxy-antigravity.h"
+    install -Dm755 cliproxy-antigravity-mcp "$out/bin/cliproxy-antigravity-mcp"
     runHook postInstall
   '';
 
