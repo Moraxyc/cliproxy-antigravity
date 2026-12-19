@@ -62,6 +62,79 @@ func TestEncodeDecodeJSONBytesTimesRawJSON(t *testing.T) {
 	}
 }
 
+func wireField(t *testing.T, rec *pb.Record, name string) *pb.Value {
+	t.Helper()
+	for _, field := range rec.GetFields() {
+		if field.GetName() == name {
+			return field.GetValue()
+		}
+	}
+	t.Fatalf("missing field %s", name)
+	return nil
+}
+
+func TestHostStreamEmitWireTypes(t *testing.T) {
+	caller := HostCaller{Invoke: func(method uint32, meta []byte, segments [][]byte) (uint32, []byte, [][]byte, error) {
+		var msg pb.Message
+		if err := proto.Unmarshal(meta, &msg); err != nil {
+			t.Fatal(err)
+		}
+		ref := wireField(t, msg.Fields, "payload").GetSegment()
+		data, err := (&Frame{Segments: segments}).resolveSegment(ref)
+		if err != nil || string(data) != "chunk" {
+			t.Fatalf("stream segment = %q, %v", data, err)
+		}
+		measurement := wireField(t, msg.Fields, "usage_measurements").GetList().Values[0].GetObject()
+		if val := wireField(t, measurement, "value"); val.GetNumber() != 1 {
+			t.Fatalf("usage value = %v, want Number(1)", val)
+		}
+		return Success, nil, nil, nil
+	}}
+	_, err := caller.Call(pluginabi.MethodHostStreamEmit, pluginabi.StreamEmitRequest{
+		StreamID: "s", Payload: []byte("chunk"),
+		UsageMeasurements: []pluginabi.UsageMeasurement{{Name: "credits", Value: pluginabi.Float64Ptr(1)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQuotaWireNumbers(t *testing.T) {
+	raw, err := json.Marshal(pluginabi.QuotaFetchResponse{
+		Summary:            []pluginabi.QuotaMetric{{Key: "credits", Value: 2}},
+		ServerTimeOffsetMs: 10,
+		Groups: []pluginabi.QuotaGroup{{Buckets: []pluginabi.QuotaBucket{
+			{RemainingFraction: 0}, {RemainingFraction: 1}, {RemainingFraction: 0.5},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := EncodeJSON(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg pb.Message
+	if err := proto.Unmarshal(frame.Meta, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if wireField(t, msg.Fields, "serverTimeOffsetMs").GetInteger() != 10 {
+		t.Fatal("offset must remain an integer")
+	}
+	summary := wireField(t, msg.Fields, "summary").GetList().Values[0].GetObject()
+	if wireField(t, summary, "value").GetNumber() != 2 {
+		t.Fatal("summary value must be Number(2)")
+	}
+	group := wireField(t, msg.Fields, "groups").GetList().Values[0].GetObject()
+	buckets := wireField(t, group, "buckets").GetList().Values
+	for i, want := range []float64{0, 1, 0.5} {
+		v := wireField(t, buckets[i].GetObject(), "remainingFraction")
+		if n, ok := v.Kind.(*pb.Value_Number); !ok || n.Number != want {
+			t.Errorf("bucket %d = %v, want Number(%v)", i, v, want)
+		}
+	}
+}
+
 func TestEncodeJSONStreamMode(t *testing.T) {
 	frame, err := EncodeJSON([]byte(`{"headers":{}}`), true)
 	if err != nil {

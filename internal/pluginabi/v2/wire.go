@@ -88,7 +88,7 @@ func EncodeJSON(jsonSrc []byte, streamAsync bool) (*Frame, error) {
 		if !ok {
 			return nil, fmt.Errorf("json frame payload must be an object")
 		}
-		rec, err := f.packObject(m, 0)
+		rec, err := f.packObject(m, "", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -197,7 +197,7 @@ func (f *Frame) resolveSegment(ref *pb.SegmentRef) ([]byte, error) {
 	return seg[off : off+length], nil
 }
 
-func (f *Frame) packObject(m map[string]any, depth int) (*pb.Record, error) {
+func (f *Frame) packObject(m map[string]any, parent string, depth int) (*pb.Record, error) {
 	if depth > 48 {
 		return nil, errors.New("frame nesting too deep")
 	}
@@ -208,7 +208,7 @@ func (f *Frame) packObject(m map[string]any, depth int) (*pb.Record, error) {
 	sort.Strings(keys)
 	rec := &pb.Record{Fields: make([]*pb.Field, 0, len(keys))}
 	for _, k := range keys {
-		val, err := f.packValue(m[k], k, depth+1)
+		val, err := f.packValue(m[k], parent, k, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("field %s: %w", k, err)
 		}
@@ -217,7 +217,7 @@ func (f *Frame) packObject(m map[string]any, depth int) (*pb.Record, error) {
 	return rec, nil
 }
 
-func (f *Frame) packValue(v any, key string, depth int) (*pb.Value, error) {
+func (f *Frame) packValue(v any, parent, key string, depth int) (*pb.Value, error) {
 	if depth > 48 {
 		return nil, errors.New("frame nesting too deep")
 	}
@@ -243,7 +243,7 @@ func (f *Frame) packValue(v any, key string, depth int) (*pb.Value, error) {
 		return &pb.Value{Kind: &pb.Value_Segment{Segment: f.addSegment(raw)}}, nil
 	}
 	if s, ok := v.(string); ok {
-		if isByteField(key) {
+		if isByteField(key) || (depth == 1 && key == "payload") {
 			if b, err := base64.StdEncoding.DecodeString(s); err == nil {
 				return &pb.Value{Kind: &pb.Value_Segment{Segment: f.addSegment(b)}}, nil
 			}
@@ -252,7 +252,11 @@ func (f *Frame) packValue(v any, key string, depth int) (*pb.Value, error) {
 	}
 	switch x := v.(type) {
 	case json.Number:
-		return numberValue(x)
+		// JSON loses the distinction between float64(1) and int(1). The host
+		// requires the Number oneof even for whole-valued quota and usage data.
+		asFloat := (parent == "buckets" && key == "remainingFraction") ||
+			((parent == "summary" || parent == "usage_measurements") && key == "value")
+		return numberValue(x, asFloat)
 	case bool:
 		return &pb.Value{Kind: &pb.Value_Boolean{Boolean: x}}, nil
 	case float64:
@@ -260,7 +264,7 @@ func (f *Frame) packValue(v any, key string, depth int) (*pb.Value, error) {
 	case []any:
 		list := &pb.List{Values: make([]*pb.Value, 0, len(x))}
 		for _, item := range x {
-			pv, err := f.packValue(item, "", depth+1)
+			pv, err := f.packValue(item, "", key, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -268,7 +272,7 @@ func (f *Frame) packValue(v any, key string, depth int) (*pb.Value, error) {
 		}
 		return &pb.Value{Kind: &pb.Value_List{List: list}}, nil
 	case map[string]any:
-		rec, err := f.packObject(x, depth+1)
+		rec, err := f.packObject(x, key, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -287,9 +291,9 @@ func isByteField(key string) bool {
 	return false
 }
 
-func numberValue(n json.Number) (*pb.Value, error) {
+func numberValue(n json.Number, asFloat bool) (*pb.Value, error) {
 	s := n.String()
-	if !strings.ContainsAny(s, ".eE") {
+	if !asFloat && !strings.ContainsAny(s, ".eE") {
 		if i, err := n.Int64(); err == nil {
 			return &pb.Value{Kind: &pb.Value_Integer{Integer: i}}, nil
 		}
