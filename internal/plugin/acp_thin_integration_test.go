@@ -169,7 +169,7 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 					t.Fatalf("acp-thin prompt missing %q", want)
 				}
 			}
-			if !strings.Contains(string(promptRaw), "mcp_client_tool_25") || strings.Contains(string(promptRaw), "function_calls") {
+			if !strings.Contains(string(promptRaw), "_tool_25") || strings.Contains(string(promptRaw), "function_calls") {
 				t.Fatalf("acp-thin prompt invalid MCP instruction: %s", string(promptRaw))
 			}
 			if strings.Contains(string(promptRaw), "READ THIS FIRST") || strings.Contains(string(promptRaw), "```tool_calls") {
@@ -504,6 +504,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
       ;;
     session/new)
+      server=$(printf '%s' "$line" | sed -n 's/.*"name":"\(client[0-9a-f]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-defer"}}\n' "$id"
       ;;
     session/set_model)
@@ -513,7 +514,7 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
       sleep 0.06
-      if [ -n "$ACP_TEST_ARGS" ];then printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_edit","toolCallId":"call_1","args":%s}}}\n' "$sid" "$ACP_TEST_ARGS";else printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON";fi
+      if [ -n "$ACP_TEST_ARGS" ];then printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_'"$server"'_edit","toolCallId":"call_1","args":%s}}}\n' "$sid" "$ACP_TEST_ARGS";else printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON";fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
     session/close)

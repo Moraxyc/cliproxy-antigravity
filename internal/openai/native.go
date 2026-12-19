@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
-	"github.com/adeebahmad01/cliproxy-antigravity/internal/mcp"
+
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
@@ -21,7 +21,7 @@ func writeInstructions(b *strings.Builder, req CompletionRequest, tools []json.R
 	b.WriteString(NativeReminder)
 	for _, t := range req.ClientCatalog.Tools {
 		name, _ := req.ClientCatalog.Original(t.Name)
-		fmt.Fprintf(b, "%q => %s%s\n", name, mcp.Prefix, t.Name)
+		fmt.Fprintf(b, "%q => %s%s\n", name, req.ClientCatalog.Prefix(), t.Name)
 	}
 }
 

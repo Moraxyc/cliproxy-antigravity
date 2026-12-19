@@ -183,7 +183,11 @@ func TestThinPlanOversizedStageVsError(t *testing.T) {
 		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"sample"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + ` FOLLOW-END"}]}`),
 	}
 	optsWithTools := agytypes.Options{NativeModel: "gemini-4-hydrogen", HasTools: true}
-	stageKey := ThinConvKey(thinConvScope(stageCfg, optsWithTools)+"\x00native-mcp", openai.DeclaredTools(stageFollowReq.Payload), prior)
+	binding, err := prepareBinding(stageCfg, stageFollowReq.Payload, &openai.CompletionRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageKey := ThinConvKey(thinConvScope(stageCfg, optsWithTools)+binding.scope(), openai.DeclaredTools(stageFollowReq.Payload), prior)
 	PutConv(stageKey, &Conv{client: stageClient, sessionID: "sess-thin-stage"})
 	followPlan, err := planThinRequest(stageFollowReq, optsWithTools, stageCfg)
 	if err != nil {

@@ -31,6 +31,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
       ;;
     session/new)
+      server=$(printf '%s' "$line" | sed -n 's/.*"name":"\(client[0-9a-f]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-repair"}}\n' "$id"
       ;;
     session/set_model)
@@ -45,7 +46,7 @@ while IFS= read -r line; do
       reply="$ACP_TEST_BAD"
       if [ "$n" -gt 1 ]; then reply="$ACP_TEST_GOOD"; fi
       prompt_id=$id
-      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"sess-repair","toolCall":{"name":"mcp_client_edit","toolCallId":"call_1","args":%s}}}\n' "$reply"
+      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"sess-repair","toolCall":{"name":"mcp_'"$server"'_edit","toolCallId":"call_1","args":%s}}}\n' "$reply"
       ;;
     session/cancel)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"

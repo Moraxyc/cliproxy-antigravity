@@ -18,34 +18,40 @@ func TestClientTools(t *testing.T) {
 	c := &acpClient{sessions: make(map[string]*acpSink), dead: make(chan struct{})}
 	ag := map[string]any{"systemPrompt": "test"}
 	params := map[string]any{"_meta": map[string]any{"antigravity": ag}}
-	done, err := c.bindTools(params, []*toolBinding{binding})
+	err = c.bindTools(params, []*toolBinding{binding})
 	if err != nil {
 		t.Fatal(err)
 	}
-	done("s")
+	prefix := catalog.Prefix()
 	if ag["systemPrompt"] != "test" || ag["eagerMcpServers"] == nil {
 		t.Fatal(ag)
 	}
-	v, _ := c.manifests.Load("s")
-	path := v.(stagedManifest).path
+	path := c.manifests[catalog.ServerName()].path
 	if _, err = mcp.Load(path); err != nil {
 		t.Fatal(err)
 	}
-	c.removeManifest("s")
+	if err := c.bindTools(params, []*toolBinding{binding}); err != nil {
+		t.Fatal(err)
+	}
+	server := params["mcpServers"].([]any)[0].(map[string]any)
+	if server["args"].([]string)[0] != path || server["name"] != catalog.ServerName() || ag["eagerMcpServers"].([]string)[0] != catalog.ServerName() {
+		t.Fatal(server)
+	}
+	c.clearManifests()
 	if _, err = os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, id, reason, field string }{
-		{"mcp_client_score", "", "missing_tool_call_id", "has_id=false"}, {"mcp_client_other", "private-id", "unknown_client_tool", "name=mcp_client_other"}, {"mcp_client_other\nprivate", "private-id", "unknown_client_tool", "name=redacted"}} {
+		{prefix + "score", "", "missing_tool_call_id", "has_id=false"}, {prefix + "other", "private-id", "unknown_client_tool", "name=" + prefix + "other"}, {prefix + "other\nprivate", "private-id", "unknown_client_tool", "name=redacted"}} {
 		b := toolBatch{binding: binding}
 		b.add(acpUpdate{Kind: "tool_call_update", toolEvent: toolEvent{Name: tc.name, ToolCallID: tc.id, Status: "failed", Args: json.RawMessage(`{"label":"private"}`)}})
-		if b.reason != tc.reason || !strings.Contains(b.diagnostic, tc.field) || !strings.Contains(b.diagnostic, "event=tool_call_update status=failed") || !strings.Contains(b.diagnostic, `registered=["mcp_client_score"]`) || strings.Contains(b.diagnostic, "private") {
+		if b.reason != tc.reason || !strings.Contains(b.diagnostic, tc.field) || !strings.Contains(b.diagnostic, "event=tool_call_update status=failed") || !strings.Contains(b.diagnostic, `registered=["`+prefix+`score"]`) || strings.Contains(b.diagnostic, "private") {
 			t.Fatal(b.reason, b.diagnostic)
 		}
 	}
 	batch := toolBatch{binding: binding}
 	sink := c.register("s")
-	c.dispatch(acpMessage{Method: "session/update", Params: json.RawMessage(`{"sessionId":"s","update":{"sessionUpdate":"tool_call","name":"mcp_client_score","toolCallId":"a","args":{"label":"A","toolSummary":"extra"}}}`)})
+	c.dispatch(acpMessage{Method: "session/update", Params: json.RawMessage(`{"sessionId":"s","update":{"sessionUpdate":"tool_call","name":"` + prefix + `score","toolCallId":"a","args":{"label":"A","toolSummary":"extra"}}}`)})
 	e := sink.drain()[0]
 	batch.add(e)
 	batch.add(e)
@@ -59,5 +65,44 @@ func TestClientTools(t *testing.T) {
 	batch.add(e)
 	if batch.reason == "" {
 		t.Fatal("accepted wrong key")
+	}
+}
+
+func TestProcessScopedToolRegistration(t *testing.T) {
+	cfg := config.Config{Workdir: t.TempDir()}
+	c := &acpClient{dead: make(chan struct{})}
+	defer c.clearManifests()
+	a := json.RawMessage(`{"function":{"name":"codemode"}}`)
+	b := json.RawMessage(`{"function":{"name":"tool_search"}}`)
+	register := func(specs ...json.RawMessage) (*toolBinding, string) {
+		t.Helper()
+		cat, err := mcp.NewCatalog(specs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding := &toolBinding{cfg, cat}
+		path, err := c.manifestPath(binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binding, path
+	}
+	first, path := register(a, b)
+	again, reused := register(b, a)
+	changed, other := register(a)
+	if first.scope() != again.scope() || path != reused || path == other || first.scope() == changed.scope() || len(c.manifests) != 2 {
+		t.Fatal("registration identity mismatch")
+	}
+	batch := toolBatch{binding: first}
+	for _, name := range []string{"mcp_client_e047581b_codemode", "mcp_client_fe4849f9_codemode", changed.catalog.Prefix() + "codemode"} {
+		if batch.add(acpUpdate{toolEvent: toolEvent{Name: name, ToolCallID: "x", Args: json.RawMessage("{}")}}) {
+			t.Fatal("accepted foreign server", name)
+		}
+	}
+	c.markDead(nil)
+	for _, file := range []string{path, other} {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatal(file, err)
+		}
 	}
 }

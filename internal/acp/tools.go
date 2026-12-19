@@ -33,7 +33,7 @@ func (b *toolBinding) scope() string {
 	if b == nil {
 		return ""
 	}
-	return "\x00native-mcp"
+	return "\x00native-mcp:" + b.catalog.ServerName()
 }
 
 type toolBinding struct {
@@ -45,32 +45,56 @@ type stagedManifest struct {
 	path string
 }
 
-func (c *acpClient) removeManifest(id string) {
-	if v, ok := c.manifests.LoadAndDelete(id); ok {
-		m := v.(stagedManifest)
+func (c *acpClient) clearManifests() {
+	c.manifestMu.Lock()
+	defer c.manifestMu.Unlock()
+	for _, m := range c.manifests {
 		RemoveStagedPrompt(m.cfg, m.path)
 	}
+	c.manifests = nil
 }
 
-func (c *acpClient) bindTools(params map[string]any, bindings []*toolBinding) (func(string), error) {
-	if len(bindings) == 0 || bindings[0] == nil {
-		return func(string) {}, nil
+// Changing even the manifest path makes agy rename a same-name server. Keep
+// one immutable registration per catalog until this ACP process exits.
+func (c *acpClient) manifestPath(b *toolBinding) (string, error) {
+	c.manifestMu.Lock()
+	defer c.manifestMu.Unlock()
+	if !c.alive() {
+		return "", fmt.Errorf("ACP process exited")
 	}
-	b := bindings[0]
-	if c.skipPermissions || b.cfg.DangerouslySkipPermissions {
-		return nil, fmt.Errorf("client tools require ACP permission checks")
+	key := b.catalog.ServerName()
+	if m, ok := c.manifests[key]; ok {
+		return m.path, nil
 	}
 	data, err := b.catalog.Manifest()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	cfg := b.cfg
 	cfg.Workdir = ResolveSessionWorkdir(cfg.Workdir)
 	path, err := writeStage(cfg, "tools.json", data)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	params["mcpServers"] = []any{map[string]any{"type": "stdio", "name": mcp.ServerName, "command": "cliproxy-antigravity-mcp", "args": []string{path}, "env": []any{}}}
+	if c.manifests == nil {
+		c.manifests = make(map[string]stagedManifest)
+	}
+	c.manifests[key] = stagedManifest{cfg, path}
+	return path, nil
+}
+func (c *acpClient) bindTools(params map[string]any, bindings []*toolBinding) error {
+	if len(bindings) == 0 || bindings[0] == nil {
+		return nil
+	}
+	b := bindings[0]
+	if c.skipPermissions || b.cfg.DangerouslySkipPermissions {
+		return fmt.Errorf("client tools require ACP permission checks")
+	}
+	path, err := c.manifestPath(b)
+	if err != nil {
+		return err
+	}
+	params["mcpServers"] = []any{map[string]any{"type": "stdio", "name": b.catalog.ServerName(), "command": "cliproxy-antigravity-mcp", "args": []string{path}, "env": []any{}}}
 	meta, _ := params["_meta"].(map[string]any)
 	if meta == nil {
 		meta = map[string]any{}
@@ -81,18 +105,8 @@ func (c *acpClient) bindTools(params map[string]any, bindings []*toolBinding) (f
 		ag = map[string]any{}
 		meta["antigravity"] = ag
 	}
-	ag["eagerMcpServers"] = []string{mcp.ServerName}
-	return func(id string) {
-		if id == "" {
-			RemoveStagedPrompt(cfg, path)
-			return
-		}
-		c.removeManifest(id)
-		c.manifests.Store(id, stagedManifest{cfg, path})
-		if !c.alive() {
-			c.removeManifest(id)
-		}
-	}, nil
+	ag["eagerMcpServers"] = []string{b.catalog.ServerName()}
+	return nil
 }
 
 type toolEvent struct {
@@ -126,7 +140,7 @@ func (b *toolBatch) add(u acpUpdate) bool {
 	if b.binding == nil {
 		return false
 	}
-	key, ok := strings.CutPrefix(e.Name, mcp.Prefix)
+	key, ok := strings.CutPrefix(e.Name, b.binding.catalog.Prefix())
 	if !ok {
 		return false
 	}
@@ -138,7 +152,7 @@ func (b *toolBatch) add(u acpUpdate) bool {
 		}
 		names := make([]string, 0, len(b.binding.catalog.Tools))
 		for _, t := range b.binding.catalog.Tools {
-			names = append(names, mcp.Prefix+t.Name)
+			names = append(names, b.binding.catalog.Prefix()+t.Name)
 		}
 		b.diagnostic = fmt.Sprintf("reason=%s event=%s status=%s name=%s has_id=%t registered=%q", b.reason, u.Kind, diagnosticToken(e.Status), diagnosticToken(e.Name), e.ToolCallID != "", names)
 		return true

@@ -32,6 +32,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}}}}\n' "$id"
       ;;
     session/new)
+      server=$(printf '%s' "$line" | sed -n 's/.*"name":"\(client[0-9a-f]*\)".*/\1/p')
       session_n=$((session_n + 1))
       if [ -n "$ACP_NEW_LOG" ]; then
         printf '%s\n' "$line" >> "$ACP_NEW_LOG"
@@ -54,7 +55,7 @@ while IFS= read -r line; do
           ;;
         tool)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Need codemode."}}}}\n' "$sid"
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_codemode","toolCallId":"call_1","args":{"code":"return 1"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_'"$server"'_codemode","toolCallId":"call_1","args":{"code":"return 1"}}}}\n' "$sid"
           ;;
         *)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok (%s)"}}}}\n' "$sid" "$sid"
@@ -567,6 +568,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}}}}\n' "$id"
       ;;
     session/new)
+      server=$(printf '%s' "$line" | sed -n 's/.*"name":"\(client[0-9a-f]*\)".*/\1/p')
       session_n=$((session_n + 1))
       printf "%s\n" "$line" >> "$ACP_NEW_LOG"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]}],"models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh","name":"Gemini 4 Hydrogen (XHigh)"}]}}}\n' "$id" "$session_n"
@@ -580,7 +582,7 @@ while IFS= read -r line; do
       if [ -f "$ACP_TAG_TURN2" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid"
       else
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_codemode","toolCallId":"call_1","args":{"code":"const s = \\"hi\\";\\nreturn s;"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_'"$server"'_codemode","toolCallId":"call_1","args":{"code":"const s = \\"hi\\";\\nreturn s;"}}}}\n' "$sid"
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":8,"cachedReadTokens":5}}}\n' "$id"
       ;;
@@ -972,6 +974,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
       ;;
     session/new)
+      server=$(printf '%s' "$line" | sed -n 's/.*"name":"\(client[0-9a-f]*\)".*/\1/p')
       session_n=$((session_n + 1))
       printf '%s\n' "$line" >> "$ACP_NEW_LOG"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-tc-%s","models":{"availableModels":[{"modelId":"gemini-4-hydrogen-xhigh"}]}}}\n' "$id" "$session_n"
@@ -982,7 +985,7 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      case "$line" in *'role=tool'*) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid" ;; *) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_alpha","toolCallId":"call_1","args":{"x":"1"}}}}\n' "$sid" ;; esac
+      case "$line" in *'role=tool'*) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid" ;; *) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_'"$server"'_alpha","toolCallId":"call_1","args":{"x":"1"}}}}\n' "$sid" ;; esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":4}}}\n' "$id"
       ;;
   esac

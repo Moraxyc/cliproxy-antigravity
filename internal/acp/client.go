@@ -128,15 +128,16 @@ func (m acpModelSet) has(id string) bool {
 }
 
 type acpClient struct {
-	manifests sync.Map
-	key       string
-	home      string
-	busy      atomic.Int64
-	lastUsed  atomic.Int64 // unix nanos of last reserve/release, for LRU worker eviction
-	cmd       *exec.Cmd
-	in        io.WriteCloser
-	writeCh   chan acpWriteReq
-	next      atomic.Int64
+	manifestMu sync.Mutex
+	manifests  map[string]stagedManifest
+	key        string
+	home       string
+	busy       atomic.Int64
+	lastUsed   atomic.Int64 // unix nanos of last reserve/release, for LRU worker eviction
+	cmd        *exec.Cmd
+	in         io.WriteCloser
+	writeCh    chan acpWriteReq
+	next       atomic.Int64
 
 	mu       sync.Mutex
 	pending  map[int64]chan acpReply
@@ -286,7 +287,7 @@ func (c *acpClient) markDead(reason error) {
 		}
 		c.deadErr = reason
 		close(c.dead)
-		c.manifests.Range(func(id, _ any) bool { c.removeManifest(id.(string)); return true })
+		c.clearManifests()
 		c.mu.Lock()
 		for id, ch := range c.pending {
 			ch <- acpReply{err: reason}
@@ -411,12 +412,12 @@ func (c *acpClient) answerAgentRequest(msg acpMessage) {
 		c.mu.Lock()
 		sink := c.sessions[p.SessionID]
 		c.mu.Unlock()
-		if c.skipPermissions && !strings.HasPrefix(p.ToolCall.Name, mcp.Prefix) {
+		if c.skipPermissions && !strings.HasPrefix(p.ToolCall.Name, mcp.Namespace) {
 			if id := firstAllowOption(msg.Params); id != "" {
 				outcome = map[string]any{"outcome": "selected", "optionId": id}
 			}
 		} else {
-			if !strings.HasPrefix(p.ToolCall.Name, mcp.Prefix) {
+			if !strings.HasPrefix(p.ToolCall.Name, mcp.Namespace) {
 				c.logPermissionDenied(msg.Params)
 			}
 		}
@@ -711,11 +712,10 @@ func (c *acpClient) newSession(ctx context.Context, cwd, systemPrompt string, bi
 			},
 		}
 	}
-	finish, err := c.bindTools(params, bindings)
-	if err != nil {
+	if err := c.bindTools(params, bindings); err != nil {
 		return info, err
 	}
-	defer func() { finish(info.SessionID) }()
+
 	raw, err := c.call(sctx, "session/new", params)
 	if err != nil {
 		return info, err
@@ -737,11 +737,10 @@ func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string, bi
 	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
 	defer cancel()
 	params := map[string]any{"sessionId": sessionID, "cwd": cwd, "mcpServers": []any{}}
-	finish, err := c.bindTools(params, bindings)
-	if err != nil {
+	if err := c.bindTools(params, bindings); err != nil {
 		return info, err
 	}
-	defer func() { finish(info.SessionID) }()
+
 	raw, err := c.call(sctx, "session/resume", params)
 	if err != nil {
 		return info, err
@@ -753,7 +752,7 @@ func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string, bi
 
 func (c *acpClient) closeSession(sessionID string) {
 	c.unregister(sessionID)
-	defer c.removeManifest(sessionID)
+
 	if !c.alive() {
 		return
 	}
