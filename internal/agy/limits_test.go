@@ -76,6 +76,36 @@ func TestGroupForModel(t *testing.T) {
 	}
 }
 
+func TestGeminiQuotaAliases(t *testing.T) {
+	limits := fixtureLimits(t)
+	group := limits.GroupForModel("gemini-3.8-flash")
+	if group == nil {
+		t.Fatal("missing Gemini fixture group")
+	}
+	group.Description = "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)"
+	stubLimits(t, limits, nil)
+	cfg := config.Default()
+	_, _, _ = CurrentLimits(cfg)
+	for _, model := range []string{
+		"gemini-4-neon", "gemini-4-neon-high", "gemini-4-carbon-tiered", "gemini-helium", "gemini-4-hydrogen-xhigh",
+		"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-carbon",
+	} {
+		h := LimitHeaders(cfg, model)
+		if h.Get("X-Antigravity-Quota-5h-Remaining-Fraction") == "" || h.Get("X-Antigravity-Quota-7d-Reset") == "" {
+			t.Errorf("%s: missing quota headers: %v", model, h)
+		}
+	}
+	for _, model := range []string{"gemini-5-neon", "gemini-4-neon-preview", "gemini-pro-orchestrator-argon"} {
+		if limits.GroupForModel(model) != nil {
+			t.Errorf("unexpected quota match for %s", model)
+		}
+	}
+	limits.Groups = append(limits.Groups, LimitGroup{Description: "Models within this group: Gemini 4 Neon"})
+	if limits.GroupForModel("gemini-4-neon") != nil {
+		t.Fatal("ambiguous alias must not select a quota group")
+	}
+}
+
 func TestBucketExhausted(t *testing.T) {
 	limits := fixtureLimits(t)
 	now := time.Now()

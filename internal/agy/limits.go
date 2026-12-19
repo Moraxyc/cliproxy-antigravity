@@ -74,7 +74,20 @@ func (b LimitBucket) ResetAt() (time.Time, bool) {
 
 func quotaModelSlug(model string) string {
 	slug := SlugifyModelLabel(model)
-	return strings.TrimSuffix(StripEffortSuffix(slug), "-thinking")
+	if family, _, ok := BareGeminiFamilyID(slug); ok {
+		slug = family
+	} else {
+		slug = StripEffortSuffix(slug)
+	}
+	slug = strings.TrimSuffix(slug, "-thinking")
+	// agy usage omits the generation or product prefix for these catalog IDs.
+	switch slug {
+	case "gemini-4-neon", "gemini-4-carbon", "gemini-4-helium", "gemini-4-hydrogen":
+		return "gemini-" + strings.TrimPrefix(slug, "gemini-4-")
+	case "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-carbon":
+		return strings.TrimPrefix(slug, "gemini-pro-")
+	}
+	return slug
 }
 
 // GroupForModel finds the limit group whose explicit "Models within this group"
