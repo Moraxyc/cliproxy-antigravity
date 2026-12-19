@@ -44,8 +44,11 @@ while IFS= read -r line; do
       fi
       reply="$ACP_TEST_BAD"
       if [ "$n" -gt 1 ]; then reply="$ACP_TEST_GOOD"; fi
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-repair","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$reply"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      prompt_id=$id
+      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"sess-repair","toolCall":{"name":"mcp_client_edit","toolCallId":"call_1","args":%s}}}\n' "$reply"
+      ;;
+    session/cancel)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"
       ;;
     session/close)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
@@ -58,8 +61,8 @@ func TestACPToolRepairSameSession(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("stub agy acp is a shell script")
 	}
-	const malformed = "<function_calls><invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"line one\nline two\"}</parameter></invoke></function_calls>"
-	const good = `<function_calls><invoke name="edit"><parameter name="change">{"text":"fixed"}</parameter></invoke></function_calls>`
+	const malformed = `{"change":"line one"}`
+	const good = `{"change":{"text":"fixed"}}`
 	const typedEditTool = `{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`
 
 	for _, mode := range []string{config.ModeACPThin, config.ModeACPFat} {
@@ -75,8 +78,8 @@ func TestACPToolRepairSameSession(t *testing.T) {
 					t.Fatal(err)
 				}
 				logPath := filepath.Join(dir, "prompts.log")
-				badJSON, _ := json.Marshal(malformed)
-				goodJSON, _ := json.Marshal(good)
+				badJSON, _ := json.Marshal(json.RawMessage(malformed))
+				goodJSON, _ := json.Marshal(json.RawMessage(good))
 				t.Setenv("ACP_TEST_LOG", logPath)
 				t.Setenv("ACP_TEST_BAD", string(badJSON))
 				t.Setenv("ACP_TEST_GOOD", string(goodJSON))
@@ -120,7 +123,7 @@ func TestACPToolRepairSameSession(t *testing.T) {
 					}
 				} else {
 					result, err := acp.ExecuteNonStreamContext(t.Context(), req, cfg, opts)
-					if err != nil || result.Response != good {
+					if err != nil || len(result.ClientCalls) != 1 || string(result.ClientCalls[0].Arguments) != good {
 						t.Fatalf("repair failed: %v result=%q", err, result.Response)
 					}
 				}

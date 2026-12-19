@@ -54,7 +54,7 @@ while IFS= read -r line; do
           ;;
         tool)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Need codemode."}}}}\n' "$sid"
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<function_calls><invoke name=\\"codemode\\"><parameter name=\\"code\\">return 1</parameter></invoke></function_calls>"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_codemode","toolCallId":"call_1","args":{"code":"return 1"}}}}\n' "$sid"
           ;;
         *)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok (%s)"}}}}\n' "$sid" "$sid"
@@ -580,8 +580,7 @@ while IFS= read -r line; do
       if [ -f "$ACP_TAG_TURN2" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid"
       else
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<function_"}}}}\n' "$sid"
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" 'calls>\n<invoke name=\"codemode\">\n<parameter name=\"code\">\nconst s = \"hi\";\nreturn s;\n</parameter>\n</invoke>\n</function_calls>'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_codemode","toolCallId":"call_1","args":{"code":"const s = \\"hi\\";\\nreturn s;"}}}}\n' "$sid"
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":8,"cachedReadTokens":5}}}\n' "$id"
       ;;
@@ -592,7 +591,7 @@ while IFS= read -r line; do
 done
 `
 
-func TestACPTagToolCallEndToEnd(t *testing.T) {
+func TestACPNativeToolCallEndToEnd(t *testing.T) {
 	_, newLog, promptLog, _ := setupFakeACPPhase2(t)
 	cfg := config.Current()
 	if err := os.WriteFile(cfg.BinaryPath, []byte(fakeACPAgyTag), 0o755); err != nil {
@@ -665,8 +664,8 @@ func TestACPTagToolCallEndToEnd(t *testing.T) {
 	}
 	newBytes, _ := os.ReadFile(newLog)
 	newLines1 := strings.Split(strings.TrimSpace(string(newBytes)), "\n")
-	if !strings.Contains(string(newBytes), `\u003cfunction_calls\u003e`) && !strings.Contains(string(newBytes), "<function_calls>") {
-		t.Fatalf("session/new missing <function_calls> instruction: %s", string(newBytes))
+	if !strings.Contains(string(newBytes), "eagerMcpServers") || strings.Contains(string(newBytes), "function_calls") {
+		t.Fatalf("session/new invalid native tool protocol: %s", string(newBytes))
 	}
 
 	if err := os.WriteFile(turn2Flag, []byte("1"), 0o600); err != nil {
@@ -692,8 +691,8 @@ func TestACPTagToolCallEndToEnd(t *testing.T) {
 		t.Fatalf("turn 2 stream error: %v", closeErr)
 	}
 	promptBytes, _ := os.ReadFile(promptLog)
-	if !strings.Contains(string(promptBytes), `\u003cfunction_calls\u003e`) && !strings.Contains(string(promptBytes), "<function_calls>") {
-		t.Fatalf("follow-up prompt missing <function_calls> reminder: %s", string(promptBytes))
+	if !strings.Contains(string(promptBytes), "role=tool") || strings.Contains(string(promptBytes), "function_calls") {
+		t.Fatalf("follow-up prompt invalid native tool protocol: %s", string(promptBytes))
 	}
 	newBytes2, _ := os.ReadFile(newLog)
 	newLines2 := strings.Split(strings.TrimSpace(string(newBytes2)), "\n")
@@ -983,7 +982,7 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<function_calls><invoke name=\\"alpha\\"><parameter name=\\"x\\">1</parameter></invoke></function_calls>"}}}}\n' "$sid"
+      case "$line" in *'role=tool'*) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid" ;; *) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_alpha","toolCallId":"call_1","args":{"x":"1"}}}}\n' "$sid" ;; esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":4}}}\n' "$id"
       ;;
   esac
@@ -1026,7 +1025,7 @@ done
 	newRaw1, _ := os.ReadFile(newLog)
 	newCount1 := len(strings.Split(strings.TrimSpace(string(newRaw1)), "\n"))
 
-	// Turn 2: tool_choice=none reuses the warm session, forbids tools in follow-up, and ignores tool_call output.
+	// Turn 2: tool_choice=none isolates the session, forbids tools in follow-up, and ignores tool_call output.
 	p2, _ := json.Marshal(map[string]any{
 		"model":       "agy/gemini-4-hydrogen:xhigh",
 		"tools":       tools,
@@ -1041,8 +1040,8 @@ done
 	if err != nil {
 		t.Fatalf("turn 2 failed: %v", err)
 	}
-	if resp2.Headers.Get(agytypes.ACPSessionHeader) != "reuse" {
-		t.Fatalf("expected session reuse across tool_choice change, got %q", resp2.Headers.Get(agytypes.ACPSessionHeader))
+	if resp2.Headers.Get(agytypes.ACPSessionHeader) == "reuse" {
+		t.Fatalf("unexpected session reuse across tool_choice change, got %q", resp2.Headers.Get(agytypes.ACPSessionHeader))
 	}
 	var body2 map[string]any
 	_ = json.Unmarshal(resp2.Payload, &body2)
@@ -1050,12 +1049,12 @@ done
 	if choice2["finish_reason"] != "stop" {
 		t.Fatalf("turn 2 with tool_choice=none finish_reason = %v, want stop", choice2["finish_reason"])
 	}
-	if !strings.Contains(lastPromptLine(t, promptLog), "Tool choice for this turn: none") {
-		t.Fatalf("turn 2 prompt missing none directive")
+	if !strings.Contains(lastPromptLine(t, promptLog), "role=tool") {
+		t.Fatalf("turn 2 prompt missing tool result")
 	}
 	newRaw2, _ := os.ReadFile(newLog)
-	if lines := strings.Split(strings.TrimSpace(string(newRaw2)), "\n"); len(lines) != newCount1 {
-		t.Fatalf("expected session/new count to stay %d across reuse, got %d", newCount1, len(lines))
+	if lines := strings.Split(strings.TrimSpace(string(newRaw2)), "\n"); len(lines) != newCount1+1 {
+		t.Fatalf("expected session/new count %d after tool change, got %d", newCount1+1, len(lines))
 	}
 
 	// Invalid tool_choice returns 400.

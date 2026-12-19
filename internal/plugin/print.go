@@ -54,6 +54,9 @@ func PrepareAgyExecutionWithContext(ctx context.Context, req pluginabi.ExecutorR
 	if err != nil {
 		return AgyExecution{}, err
 	}
+	if applyPromptLimit && len(openai.EffectiveTools(req.Payload)) > 0 {
+		return AgyExecution{}, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "client tools require ACP mode", http.StatusBadRequest)
+	}
 	// Print execution and count_tokens never need an ACP resident for model resolution.
 	cfg.Mode = config.ModePrint
 	opts := agy.ResolveExecutionOptionsWithContext(ctx, req, cfg, discover)

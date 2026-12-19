@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/mcp"
 	"net/http"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 )
 
 type CompletionRequest struct {
+	ClientCatalog *mcp.Catalog      `json:"-"`
 	Model         string            `json:"model"`
 	Messages      []Message         `json:"messages"`
 	Tools         []json.RawMessage `json:"tools,omitempty"`
@@ -225,7 +227,7 @@ func MakeChatCompletionForPayload(requestedModel string, payload []byte, result 
 
 func MakeChatCompletion(requestedModel string, tools []json.RawMessage, result agytypes.Result) ([]byte, error) {
 	model := DisplayModel(requestedModel)
-	toolCalls, isToolCall, err := DecodeToolReply(result.Response, tools)
+	toolCalls, isToolCall, err := ResultCalls(result, tools)
 	if err != nil {
 		return nil, err
 	}

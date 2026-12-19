@@ -11,6 +11,7 @@ import (
 
 // ToolChoiceDirective represents a validated OpenAI tool_choice setting.
 type ToolChoiceDirective struct {
+	Native       bool
 	Mode         string // "", "auto", "none", "required", "function"
 	FunctionName string
 }

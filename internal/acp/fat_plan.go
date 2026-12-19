@@ -18,12 +18,13 @@ import (
 // - systemPrompt.append split + sensitive_* sanitization
 // - oversized prompt staging under <workdir>/cpa-stage/<account>/
 // - agent_thought_chunk -> reasoning_content passthrough
-// - <function_calls> tool-call protocol
+// - eager client MCP tools
 // - Magic Context §N§ stripping in conversation fingerprints.
 
 // Plan carries the prompts for an acp-fat request: when a stored session matches the history,
 // only follow is built up front so historical attachment URLs are only fetched on a miss/replay.
 type Plan struct {
+	binding           *toolBinding
 	prepareRepair     func() bool
 	full              []media.PromptBlock
 	systemPrompt      string
@@ -233,9 +234,13 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 	if err != nil {
 		return nil, err
 	}
-	plan := &Plan{
-		scope:      fatConvScope(cfg, opts),
-		tools:      chatReq.Tools,
+	binding, err := prepareBinding(cfg, req.Payload, &chatReq)
+	if err != nil {
+		return nil, err
+	}
+	plan := &Plan{binding: binding,
+		scope:      fatConvScope(cfg, opts) + binding.scope(),
+		tools:      openai.EffectiveTools(req.Payload),
 		messages:   chatReq.Messages,
 		chatReq:    chatReq,
 		opts:       opts,
@@ -331,6 +336,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 	}
 	hasTools := len(p.tools) > 0
 	allowToolsFollow := hasTools && tc.Mode != "none"
+	tc.Native = p.binding != nil
 	text, err := openai.BuildFollowUpPromptWithSearch(following, hasTools, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, tc)
 	if err == nil && note != "" {
 		text = note + text

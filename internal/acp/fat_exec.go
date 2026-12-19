@@ -139,7 +139,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 		var info acpSessionInfo
 		if resumeID != "" {
 			blocks = plan.follow
-			if info, err = c.resumeSession(ctx, ResolveSessionWorkdir(cfg.Workdir), resumeID); err != nil {
+			if info, err = c.resumeSession(ctx, ResolveSessionWorkdir(cfg.Workdir), resumeID, plan.binding); err != nil {
 				return agytypes.Result{}, nil, fmt.Errorf("%w: %v", ErrResumeFailed, c.wrapErr(err)), !c.alive()
 			}
 		} else {
@@ -147,7 +147,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 			if blocks, systemPrompt, err = plan.ensureFullFor(!cfg.DisableSystemPromptAppend && c.supportsSystemPromptAppend); err != nil {
 				return agytypes.Result{}, nil, err, false
 			}
-			if info, err = c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), systemPrompt); err != nil {
+			if info, err = c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), systemPrompt, plan.binding); err != nil {
 				return agytypes.Result{}, nil, c.wrapErr(err), !c.alive()
 			}
 		}
@@ -172,7 +172,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 	if onPromptStart != nil && turnCfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
-	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, true, turnCfg, opts.OnStreamGrace)
+	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, true, turnCfg, opts.OnStreamGrace, plan.binding)
 	if err == errACPCancelConfirmed {
 		if retainOnCancel && plan.fullStaged == "" && len(plan.stagedPaths) == 0 {
 			c.unregister(sessionID)
@@ -216,7 +216,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 		}
 		return agytypes.Result{}, acpErr
 	}
-	toolCalls, isToolCall, toolErr := openai.DecodeToolReply(result.Response, openai.EffectiveTools(req.Payload))
+	toolCalls, isToolCall, toolErr := openai.ResultCalls(result, openai.EffectiveTools(req.Payload))
 	if toolErr != nil {
 		closeConvSession(conv)
 		return agytypes.Result{}, toolErr

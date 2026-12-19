@@ -199,7 +199,7 @@ func runACPStream(
 		out.CloseError(handled)
 		return
 	}
-	if strings.TrimSpace(checkResponse) == "" {
+	if strings.TrimSpace(checkResponse) == "" && len(result.ClientCalls) == 0 && result.ClientCallError == "" {
 		retain(conv, checkResponse, "", nil, false)
 		if stagedBytes != nil {
 			if n := stagedBytes(); n > 0 {
@@ -224,7 +224,13 @@ func runACPStream(
 			}
 		}
 	}
+	if result.NativeTools {
+		effectiveTools = nil
+	}
 	fullResponse, toolCalls, isToolCall, pendingContent, toolErr := filter.ReconcileTerminal(result.Response, effectiveTools)
+	if result.NativeTools && toolErr == nil {
+		toolCalls, isToolCall, toolErr = openai.ResultCalls(result, nil)
+	}
 	if toolErr != nil {
 		closeConvSession(conv)
 		out.CloseError(toolErr)

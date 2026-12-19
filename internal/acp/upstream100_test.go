@@ -340,10 +340,13 @@ func TestACPToolResultReusesSessionAfterToolListReorder(t *testing.T) {
 	conv := &Conv{client: &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}, sessionID: "test"}
 	first.retainConv(conv, "", "", []openai.ToolCall{{ID: "original", Type: "function", Function: openai.FunctionCallDesc{Name: "read", Arguments: "{}"}}}, true)
 	const follow = user + `,{"role":"assistant","tool_calls":[{"id":"rewritten","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"rewritten","content":"file contents"}`
-	for _, changed := range []string{read, search + "," + strings.Replace(read, "read a file", "read a directory", 1), search + "," + read + "," + read} {
+	for _, changed := range []string{read, search + "," + strings.Replace(read, "read a file", "read a directory", 1)} {
 		if plan(changed, follow).reuse != nil {
 			t.Fatal("changed tool contract reused session")
 		}
+	}
+	if _, err := planThinRequest(pluginabi.ExecutorRequest{Payload: []byte(`{"tools":[` + read + "," + read + `],"messages":[` + user + `]}`)}, opts, cfg); err == nil {
+		t.Fatal("accepted duplicate tools")
 	}
 	next := plan(search+","+read, follow)
 	if next.reuse != conv {

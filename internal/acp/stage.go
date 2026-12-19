@@ -118,7 +118,7 @@ func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, webSearch bo
 	}
 	b.WriteString("This file continues this conversation: treat its messages as if they had been sent inline, then answer the latest user request.\n")
 	if hasTools {
-		b.WriteString("The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.\n")
+		b.WriteString(openai.NativeReminder)
 	}
 	b.WriteString(openai.HandoffHostBoundaryWithSearch(hasTools, len(mediaPaths) > 0, webSearch))
 	return b.String()

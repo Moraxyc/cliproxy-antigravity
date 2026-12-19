@@ -3,11 +3,37 @@ package acp
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/mcp"
-	"strings"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/openai"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
+
+func prepareBinding(cfg config.Config, payload []byte, req *openai.CompletionRequest) (*toolBinding, error) {
+	specs := openai.EffectiveTools(payload)
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	if cfg.DangerouslySkipPermissions {
+		return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "client tools require permission checks", 400)
+	}
+	catalog, err := mcp.NewCatalog(specs)
+	if err != nil {
+		return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, err.Error(), 400)
+	}
+	req.ClientCatalog = catalog
+	return &toolBinding{cfg, catalog}, nil
+}
+
+func (b *toolBinding) scope() string {
+	if b == nil {
+		return ""
+	}
+	return "\x00native-mcp"
+}
 
 type toolBinding struct {
 	cfg     config.Config
@@ -24,6 +50,7 @@ func (c *acpClient) removeManifest(id string) {
 		RemoveStagedPrompt(m.cfg, m.path)
 	}
 }
+
 func (c *acpClient) bindTools(params map[string]any, bindings []*toolBinding) (func(string), error) {
 	if len(bindings) == 0 || bindings[0] == nil {
 		return func(string) {}, nil
@@ -126,7 +153,11 @@ func (b *toolBatch) add(e toolEvent) bool {
 			delete(args, "toolSummary")
 		}
 		for k := range args {
-			if _, ok := schema.Properties[k]; !ok {
+			if prop, ok := schema.Properties[k]; ok {
+				if !openai.MatchesArgument(prop, args[k]) {
+					b.reason = "invalid_parameter_value"
+				}
+			} else {
 				b.reason = "unknown_parameter"
 			}
 		}

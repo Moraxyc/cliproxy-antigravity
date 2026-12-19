@@ -265,7 +265,7 @@ func RenderChatPromptWithLayout(req CompletionRequest, convID, workdir string, s
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
 	if len(tools) > 0 {
-		WriteToolInstruction(&b, tools)
+		writeInstructions(&b, req, tools)
 	}
 
 	for i, msg := range messages {
@@ -308,7 +308,7 @@ func RenderChatPromptWithLayout(req CompletionRequest, convID, workdir string, s
 				b.WriteByte('\n')
 			}
 		}
-		writePriorToolCalls(&b, msg.ToolCalls)
+		writeHistory(&b, msg.ToolCalls, req.ClientCatalog != nil)
 	}
 	if directive := ToolChoiceInstruction(tc, hasTools); directive != "" {
 		b.WriteByte('\n')
@@ -405,7 +405,7 @@ func RenderChatPromptSplitWithLayout(req CompletionRequest, workdir string, atta
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
 	sysB.WriteString(HybridReadPolicyWithSearch(hasTools, hasResourceLinks(attachments), req.WebSearch))
 	if hasTools {
-		WriteToolInstruction(&sysB, tools)
+		writeInstructions(&sysB, req, tools)
 	}
 	for i, msg := range req.Messages[:splitIdx] {
 		content, err := MessageContent(msg.Content, workdir, nil)
@@ -467,7 +467,7 @@ func RenderChatPromptSplitWithLayout(req CompletionRequest, workdir string, atta
 				userB.WriteByte('\n')
 			}
 		}
-		writePriorToolCalls(&userB, msg.ToolCalls)
+		writeHistory(&userB, msg.ToolCalls, req.ClientCatalog != nil)
 	}
 	if directive != "" {
 		userB.WriteByte('\n')
@@ -550,9 +550,11 @@ func BuildFollowUpPromptWithSearch(messages []Message, hasTools, webSearch bool,
 		if content != "" {
 			b.WriteString(strings.TrimRight(content, "\n") + "\n")
 		}
-		writePriorToolCalls(&b, msg.ToolCalls)
+		writeHistory(&b, msg.ToolCalls, tc.Native)
 	}
-	if allowToolsThisTurn {
+	if tc.Native && allowToolsThisTurn {
+		b.WriteString(NativeReminder)
+	} else if allowToolsThisTurn {
 		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.]\n")
 	}
 	if directive != "" {

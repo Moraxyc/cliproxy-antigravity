@@ -183,12 +183,12 @@ func TestACPStagedAndFollowUpHandoffScopeToolsBoundary(t *testing.T) {
 	}
 
 	followNoTools := FollowUpHandoffPromptWithSearch(stagedPath, staged, false, false)
-	if !strings.Contains(followNoTools, openai.HandoffHostBoundary(false)) || strings.Contains(followNoTools, "<function_calls>") {
+	if !strings.Contains(followNoTools, openai.HandoffHostBoundary(false)) || strings.Contains(followNoTools, "client MCP tools") {
 		t.Fatalf("follow-up no-tools handoff unexpected:\n%s", followNoTools)
 	}
 	followWithTools := FollowUpHandoffPromptWithSearch(stagedPath, staged, true, false)
-	if !strings.Contains(followWithTools, openai.HandoffHostBoundary(true)) || strings.Contains(followWithTools, openai.HandoffHostBoundary(false)) || !strings.Contains(followWithTools, "<function_calls>") {
-		t.Fatalf("follow-up with-tools handoff has conflicting boundary or missing <function_calls>:\n%s", followWithTools)
+	if !strings.Contains(followWithTools, openai.HandoffHostBoundary(true)) || strings.Contains(followWithTools, openai.HandoffHostBoundary(false)) || !strings.Contains(followWithTools, "client MCP tools") {
+		t.Fatalf("follow-up with-tools handoff has conflicting boundary or missing client MCP tools:\n%s", followWithTools)
 	}
 }
 
@@ -241,7 +241,7 @@ func TestACPHandoffsListOnlyStagedResourcePaths(t *testing.T) {
 					t.Errorf("handoff does not list only the staged resource: %s", handoff)
 				}
 			}
-			if !strings.Contains(follow, "search_web") || !strings.Contains(follow, "<function_calls>") {
+			if !strings.Contains(follow, "search_web") || !strings.Contains(follow, "client MCP tools") {
 				t.Errorf("follow-up lost tool or search guidance: %s", follow)
 			}
 		})

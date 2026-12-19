@@ -183,7 +183,7 @@ func TestThinPlanOversizedStageVsError(t *testing.T) {
 		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"sample"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + ` FOLLOW-END"}]}`),
 	}
 	optsWithTools := agytypes.Options{NativeModel: "gemini-4-hydrogen", HasTools: true}
-	stageKey := ThinConvKey(thinConvScope(stageCfg, optsWithTools), openai.DeclaredTools(stageFollowReq.Payload), prior)
+	stageKey := ThinConvKey(thinConvScope(stageCfg, optsWithTools)+"\x00native-mcp", openai.DeclaredTools(stageFollowReq.Payload), prior)
 	PutConv(stageKey, &Conv{client: stageClient, sessionID: "sess-thin-stage"})
 	followPlan, err := planThinRequest(stageFollowReq, optsWithTools, stageCfg)
 	if err != nil {
@@ -193,7 +193,7 @@ func TestThinPlanOversizedStageVsError(t *testing.T) {
 		t.Fatalf("expected reused thin session, got %+v", followPlan.reuse)
 	}
 	followHandoff, _ := followPlan.follow[0]["text"].(string)
-	if !strings.Contains(followHandoff, "<function_calls>") || strings.Contains(followHandoff, "tool_calls JSON") {
+	if !strings.Contains(followHandoff, "client MCP tools") || strings.Contains(followHandoff, "tool_calls JSON") {
 		t.Fatalf("staged follow-up must advertise <function_calls>, got %q", followHandoff)
 	}
 	followStaged, err := os.ReadFile(stagedPathFromThinHandoff(t, followHandoff))

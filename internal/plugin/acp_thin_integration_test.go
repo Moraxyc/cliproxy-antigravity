@@ -169,8 +169,8 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 					t.Fatalf("acp-thin prompt missing %q", want)
 				}
 			}
-			if !strings.Contains(string(promptRaw), `<function_calls>`) && !strings.Contains(string(promptRaw), `\u003cfunction_calls\u003e`) {
-				t.Fatalf("acp-thin prompt missing <function_calls> instruction: %s", string(promptRaw))
+			if !strings.Contains(string(promptRaw), "mcp_client_tool_25") || strings.Contains(string(promptRaw), "function_calls") {
+				t.Fatalf("acp-thin prompt invalid MCP instruction: %s", string(promptRaw))
 			}
 			if strings.Contains(string(promptRaw), "READ THIS FIRST") || strings.Contains(string(promptRaw), "```tool_calls") {
 				t.Fatalf("acp-thin prompt unexpectedly staged or used removed JSON tool_calls protocol")
@@ -310,8 +310,8 @@ func TestACPThinUpstreamAlignmentNonStreamAndStream(t *testing.T) {
 			if !strings.Contains(string(stagedPromptRaw), "READ THIS FIRST") {
 				t.Fatalf("expected staged handoff prompt, got: %s", string(stagedPromptRaw))
 			}
-			if _, statErr := os.Stat(filepath.Join(cfg.Workdir, acp.StageDirName)); !os.IsNotExist(statErr) {
-				t.Fatalf("acp-thin must not create cpa-stage dir, stat err=%v", statErr)
+			if paths, err := filepath.Glob(filepath.Join(cfg.Workdir, acp.StageDirName, "*", "turn-*", "prompt.txt")); err != nil || len(paths) > 0 {
+				t.Fatalf("thin prompt leaked into manifest staging: %v %v", paths, err)
 			}
 			if entries, _ := os.ReadDir(stagingDir); len(entries) != 0 {
 				t.Fatalf("temp staging dir not cleaned up after turn: %v", entries)
@@ -381,7 +381,7 @@ func TestACPHotReloadThinFatKeepsResidentAndIsolatesSessions(t *testing.T) {
 	}
 }
 
-func TestPrintModeFunctionCallsAndAllToolsForwarded(t *testing.T) {
+func TestPrintModeRejectsClientTools(t *testing.T) {
 	tools := make([]any, 25)
 	for i := range tools {
 		tools[i] = map[string]any{"type": "function", "function": map[string]any{"name": fmt.Sprintf("tool_%02d", i+1)}}
@@ -395,12 +395,9 @@ func TestPrintModeFunctionCallsAndAllToolsForwarded(t *testing.T) {
 
 	SetConfig(config.Default())
 	t.Cleanup(func() { SetConfig(config.Default()) })
-	runTag, err := PrepareAgyExecutionWithOptions(req, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(runTag.prompt, "<function_calls>") || !strings.Contains(runTag.prompt, "tool_25") {
-		t.Fatalf("print mode should emit <function_calls> contract and forward all tools")
+	_, err := PrepareAgyExecutionWithOptions(req, false, true)
+	if err == nil || pluginabi.AsError(err).HTTPStatus != 400 {
+		t.Fatalf("print tools error: %v", err)
 	}
 }
 
@@ -516,7 +513,7 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
       sleep 0.06
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
+      if [ -n "$ACP_TEST_ARGS" ];then printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","name":"mcp_client_edit","toolCallId":"call_1","args":%s}}}\n' "$sid" "$ACP_TEST_ARGS";else printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON";fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
     session/close)
@@ -548,6 +545,11 @@ done
 				}
 				reply, _ := json.Marshal(tc.reply)
 				t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+				if tc.name == "tool" {
+					t.Setenv("ACP_TEST_ARGS", `{"change":{"text":"ok"}}`)
+				} else if tc.name == "malformed" {
+					t.Setenv("ACP_TEST_ARGS", `{"change":"wrong"}`)
+				}
 				useTempModelCache(t)
 				cfg := config.Default()
 				cfg.BinaryPath = bin

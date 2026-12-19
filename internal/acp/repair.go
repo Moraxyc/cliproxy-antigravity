@@ -21,11 +21,17 @@ type repairRunner func(ctx context.Context, blocks []media.PromptBlock, conv *Co
 // replace a client tool call.
 func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, prepareRepair func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
 	var reason string
-	_, _, rejected := openai.DecodeToolReplyReason(result.Response, tools, &reason)
+	var rejected error
+	if result.NativeTools {
+		reason = result.ClientCallError
+		_, _, rejected = openai.ResultCalls(result, tools)
+	} else {
+		_, _, rejected = openai.DecodeToolReplyReason(result.Response, tools, &reason)
+	}
 	if rejected == nil || (prepareRepair != nil && !prepareRepair()) {
 		return result, conv, nil
 	}
-	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
+	if !result.NativeTools && cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
 		start := time.Now()
 		if fixed, count := openai.RepairJSXReply(result.Response, tools); count > 0 {
 			result.Response = fixed
@@ -40,6 +46,9 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 			return result, nil, agy.ClassifyError(err, "")
 		}
 		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags. Use only declared tools and parameters, each parameter once, with values matching the declared types. Close each </parameter> before </invoke>. Stop immediately after </function_calls>. Do not simulate tool results, user turns, or add actions or explanations.", reason)
+		if result.NativeTools {
+			note = fmt.Sprintf("Your previous MCP call was rejected (%s). No tool was executed. Retry the intended client MCP call with the exact declared fields and types. Do not simulate calls in text.", reason)
+		}
 		blocks := []media.PromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
 		next, session, err := run(ctx, blocks, conv)
@@ -56,7 +65,16 @@ func repairToolCall(ctx context.Context, cfg config.Config, tools []json.RawMess
 		usage.CacheReadTokens += next.Usage.CacheReadTokens
 		usage.TotalTokens += next.Usage.TotalTokens
 		reason = "expected_tool_call"
-		if _, valid, _ := openai.DecodeToolReplyReason(next.Response, tools, &reason); valid {
+		var valid bool
+		if result.NativeTools {
+			valid = next.NativeTools && next.ClientCallError == "" && len(next.ClientCalls) > 0
+			if next.ClientCallError != "" {
+				reason = next.ClientCallError
+			}
+		} else {
+			_, valid, _ = openai.DecodeToolReplyReason(next.Response, tools, &reason)
+		}
+		if valid {
 			log.Printf("cliproxy-antigravity: repaired client tool call after %d attempt(s)", attempt)
 			next.Usage = usage
 			return next, conv, nil

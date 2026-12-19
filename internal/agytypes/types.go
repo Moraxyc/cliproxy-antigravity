@@ -50,6 +50,7 @@ type ClientCall struct {
 	Arguments json.RawMessage
 }
 type Result struct {
+	NativeTools     bool               `json:"-"`
 	ClientCalls     []ClientCall       `json:"-"`
 	ClientCallError string             `json:"-"`
 	ConversationID  string             `json:"conversation_id"`

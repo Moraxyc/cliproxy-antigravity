@@ -21,11 +21,12 @@ import (
 // - in-memory session reuse only (no disk session index or soft affinity)
 // - no systemPrompt.append, no sensitive_* sanitization, no cpa-stage
 // - oversized prompts stage to the private temp dir (matching print mode and upstream acp)
-// - <function_calls> tool-call protocol
+// - eager client MCP tools
 // - streaming agent_thought_chunk forwarded as reasoning_content (non-streaming ignores thoughts)
 // - retains inline ⚠ warning guard so quota/auth errors are classified properly.
 
 type thinPlan struct {
+	binding           *toolBinding
 	prepareRepair     func() bool
 	full              []media.PromptBlock
 	hasFull           bool
@@ -160,9 +161,13 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 		chatReq.WebSearch = true
 	}
 	opts.WebSearch = chatReq.WebSearch
-	plan := &thinPlan{
-		scope:      thinConvScope(cfg, opts),
-		tools:      chatReq.Tools,
+	binding, err := prepareBinding(cfg, req.Payload, &chatReq)
+	if err != nil {
+		return nil, err
+	}
+	plan := &thinPlan{binding: binding,
+		scope:      thinConvScope(cfg, opts) + binding.scope(),
+		tools:      openai.EffectiveTools(req.Payload),
 		messages:   chatReq.Messages,
 		chatReq:    chatReq,
 		opts:       opts,
@@ -226,7 +231,12 @@ func (p *thinPlan) planFollowUp(conv *Conv, last int, note string) error {
 	if p.cfg.ACPReferenceRepeatedResults && len(p.tools) > 0 && note == "" && p.cfg.MaxPromptAction == config.PromptActionStage {
 		following, p.followupSaved = referenceBatchDuplicates(following)
 	}
-	text, err := openai.BuildFollowUpPromptWithSearch(following, len(p.tools) > 0, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, openai.ToolChoiceDirective{})
+	tc, err := openai.ParseToolChoice(p.chatReq.ToolChoice, p.tools)
+	if err != nil {
+		return err
+	}
+	tc.Native = p.binding != nil
+	text, err := openai.BuildFollowUpPromptWithSearch(following, len(p.tools) > 0, p.chatReq.WebSearch, p.cfg.Workdir, &attachments, tc)
 	stagedBytes := 0
 	if err == nil {
 		text, stagedBytes, err = p.applyPromptLimit(note+text, len(following), true, media.PathsFromBlocks(attachments))
@@ -407,7 +417,7 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 		}
 		plan.executedFull = true
 		plan.activeStagedBytes = plan.fullStagedBytes
-		info, err := c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), "")
+		info, err := c.newSession(ctx, ResolveSessionWorkdir(cfg.Workdir), "", plan.binding)
 		if err != nil {
 			return agytypes.Result{}, nil, c.wrapErr(err), !c.alive()
 		}
@@ -423,7 +433,7 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 	if onPromptStart != nil && turnCfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
-	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, onThought != nil, turnCfg, opts.OnStreamGrace)
+	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, onThought != nil, turnCfg, opts.OnStreamGrace, plan.binding)
 	if err == errACPCancelConfirmed {
 		if retainOnCancel && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -464,7 +474,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 		}
 		return agytypes.Result{}, agy.ApplyAccountError(cfg.AccountHome, acpErr)
 	}
-	toolCalls, isToolCall, toolErr := openai.DecodeToolReply(result.Response, openai.EffectiveTools(req.Payload))
+	toolCalls, isToolCall, toolErr := openai.ResultCalls(result, openai.EffectiveTools(req.Payload))
 	if toolErr != nil {
 		closeConvSession(conv)
 		return agytypes.Result{}, toolErr

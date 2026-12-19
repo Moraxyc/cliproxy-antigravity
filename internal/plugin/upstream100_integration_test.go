@@ -77,7 +77,7 @@ func mustJSON100(v any) []byte {
 	return raw
 }
 
-func TestACPLocalRepairIntegration(t *testing.T) {
+func TestACPTextCannotTriggerClientTools(t *testing.T) {
 	// Stub agy returns a malformed JSX tool call exactly once; local repair must
 	// accept it without a second model turn.
 	script := `#!/bin/sh
@@ -148,9 +148,8 @@ done
 		t.Fatal(err)
 	}
 	message := body["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
-	calls, ok := message["tool_calls"].([]any)
-	if !ok || len(calls) != 1 {
-		t.Fatalf("missing repaired tool call: %s", resp.Payload)
+	if message["tool_calls"] != nil || !strings.Contains(message["content"].(string), "function_calls") {
+		t.Fatalf("unexpected native call: %s", resp.Payload)
 	}
 	if raw, err := os.ReadFile(promptLog); err != nil || strings.Count(string(raw), "\n") != 1 {
 		t.Fatalf("expected exactly one generation: %v %q", err, raw)

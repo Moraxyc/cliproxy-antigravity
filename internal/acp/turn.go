@@ -325,7 +325,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			return agytypes.Result{}, pluginabi.NewError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 		}
 		result := agytypes.Result{
-			ConversationID: sessionID, ClientCalls: batch.calls, ClientCallError: batch.reason,
+			ConversationID: sessionID, NativeTools: batch.binding != nil, ClientCalls: batch.calls, ClientCallError: batch.reason,
 			Status:   "SUCCESS",
 			Response: text.String(),
 			Thinking: thinking.String(),
