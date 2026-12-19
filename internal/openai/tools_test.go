@@ -88,6 +88,27 @@ func TestParseToolCallsRewritesAlias(t *testing.T) {
 	}
 }
 
+func TestToolTagWhitespaceAndDiagnostics(t *testing.T) {
+	tools := DeclaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"codemode","parameters":{"properties":{"code":{"type":"string"}}}}}]}`))
+	const open = "<invoke  name = \"codemode\" >\n"
+	wrap := func(body string) string { return "<function_calls>" + open + body + "</invoke></function_calls>" }
+	const param = "<parameter\tname = \"code\" >return 1</parameter>"
+	calls, ok, err := DecodeToolReply(wrap(param), tools)
+	if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"code":"return 1"}` {
+		t.Fatalf("unexpected calls: %v, %v", calls, err)
+	}
+	var pos toolPosition
+	_, reason := parseToolCallsWithReason(wrap(param+"private-text"), tools, ToolNamesFromSpecs(tools), &pos)
+	if reason != "invalid_parameter_tag" || pos.offset != len(open+param) || pos.token != "text" {
+		t.Fatalf("unexpected diagnostic: %s %+v", reason, pos)
+	}
+	for _, bad := range []string{param + param, `<parameter name="code" extra="x">x</parameter>`, "<parameter name=\"code\">unclosed" + param} {
+		if _, valid, err := DecodeToolReply(wrap(bad), tools); valid || err == nil {
+			t.Fatal("accepted ambiguous tool call")
+		}
+	}
+}
+
 func TestParseToolCallsComplexJSNoEscaping(t *testing.T) {
 	tools := DeclaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"codemode","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}}]}`))
 	bt := string(rune(96))
@@ -480,7 +501,7 @@ func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := start + tc.params + end
-			if calls, reason := parseToolCallsWithReason(response, tools, ToolNamesFromSpecs(tools)); len(calls) != 0 || reason != tc.reason {
+			if calls, reason := parseToolCallsWithReason(response, tools, ToolNamesFromSpecs(tools), nil); len(calls) != 0 || reason != tc.reason {
 				t.Fatalf("len=%d reason=%q, want no calls and reason %q", len(calls), reason, tc.reason)
 			}
 			calls, ok, err := DecodeToolReply(response, tools)

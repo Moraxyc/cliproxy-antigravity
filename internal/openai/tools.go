@@ -192,18 +192,43 @@ var toolCallWrappers = [...]struct{ open, close string }{
 }
 
 var (
-	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
-	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	invokePattern    = regexp.MustCompile(`^<invoke\s+name\s*=\s*"([^"<>]+)"(?:\s+id\s*=\s*"[^"<>]*")?\s*>`)
+	parameterStart   = regexp.MustCompile(`<parameter\s`)
+	parameterPattern = regexp.MustCompile(`^<parameter\s+name\s*=\s*"([^"<>]+)"\s*>`)
 )
 
 // ParseToolCalls accepts only a complete leading wrapper, and validates the whole
 // block before returning any calls.
 func ParseToolCalls(response string, tools []json.RawMessage) ([]ToolCall, bool) {
-	calls, _ := parseToolCallsWithReason(response, tools, ToolNamesFromSpecs(tools))
+	calls, _ := parseToolCallsWithReason(response, tools, ToolNamesFromSpecs(tools), nil)
 	return calls, len(calls) > 0
 }
 
-func parseToolCallsWithReason(response string, tools []json.RawMessage, names []string) ([]ToolCall, string) {
+// Only structural positions and fixed labels may reach logs, never model text.
+type toolPosition struct {
+	offset int
+	token  string
+}
+
+func (p *toolPosition) mark(text, rest string) {
+	if p == nil {
+		return
+	}
+	p.offset = len(text) - len(rest)
+	p.token = "text"
+	if rest == "" {
+		p.token = "end"
+		return
+	}
+	for _, tag := range []string{"<invoke", "</invoke", "<parameter", "</parameter", "</function_calls", "<"} {
+		if strings.HasPrefix(rest, tag) {
+			p.token = tag
+			return
+		}
+	}
+}
+
+func parseToolCallsWithReason(response string, tools []json.RawMessage, names []string, pos *toolPosition) ([]ToolCall, string) {
 	if len(names) == 0 {
 		return nil, ""
 	}
@@ -211,7 +236,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				return parseInvokes(body, tools, names, nil)
+				return parseInvokes(body, tools, names, nil, pos)
 			}
 			return nil, "unclosed_wrapper"
 		}
@@ -251,7 +276,8 @@ func DecodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 
 func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]ToolCall, bool, error) {
 	names := ToolNamesFromSpecs(tools)
-	calls, reason := parseToolCallsWithReason(response, tools, names)
+	pos := toolPosition{offset: -1, token: "wrapper"}
+	calls, reason := parseToolCallsWithReason(response, tools, names, &pos)
 	setReason := func() {
 		if rejection != nil {
 			*rejection = reason
@@ -273,13 +299,14 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 						return nil, false, nil
 					}
 					reason = "simulated_tool_turn"
+					pos.mark(body, body[end+len(wrapper.close):])
 				}
 			}
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
 				setReason()
-				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
+				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s body_offset=%d token=%s)", reason, pos.offset, pos.token)
 				return nil, false, pluginabi.NewError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
 			}
 			break
@@ -303,7 +330,7 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 	return *cursor
 }
 
-func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]ParameterFix) ([]ToolCall, string) {
+func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]ParameterFix, pos *toolPosition) ([]ToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -321,6 +348,7 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 	nextParamClose, nextParamOpen, nextInvokeClose := -1, -1, -1
 	var calls []ToolCall
 	for ; body != ""; body = strings.TrimLeftFunc(body, unicode.IsSpace) {
+		pos.mark(text, body)
 		m := invokePattern.FindStringSubmatch(body)
 		if m == nil {
 			return nil, "invalid_invoke"
@@ -332,6 +360,7 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 		}
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {
+			pos.mark(text, body)
 			param := parameterPattern.FindStringSubmatch(body)
 			if param == nil {
 				return nil, "invalid_parameter_tag"
@@ -346,7 +375,13 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 			}
 			valueStart := len(text) - len(body) + len(param[0])
 			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
-			paramOpen := nextToolDelimiter(text, "<parameter ", valueStart, &nextParamOpen)
+			if nextParamOpen < valueStart {
+				nextParamOpen = len(text)
+				if loc := parameterStart.FindStringIndex(text[valueStart:]); loc != nil {
+					nextParamOpen = valueStart + loc[0]
+				}
+			}
+			paramOpen := nextParamOpen
 			recovered := paramClose == len(text) || paramOpen < paramClose
 			valueEnd, restStart := paramClose, paramClose
 			if recovered {

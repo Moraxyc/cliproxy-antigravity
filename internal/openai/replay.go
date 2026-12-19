@@ -38,7 +38,7 @@ func RepairJSXReply(response string, tools []json.RawMessage) (string, int) {
 		}
 		body = strings.TrimSpace(body)
 		var fixes []ParameterFix
-		if calls, _ := parseInvokes(body, tools, ToolNamesFromSpecs(tools), &fixes); len(calls) == 0 || len(fixes) == 0 {
+		if calls, _ := parseInvokes(body, tools, ToolNamesFromSpecs(tools), &fixes, nil); len(calls) == 0 || len(fixes) == 0 {
 			break
 		}
 		var b strings.Builder
