@@ -45,7 +45,13 @@ type CacheMetricsUsage struct {
 	CachedReadTokens *int `json:"cachedReadTokens"`
 }
 
+type ClientCall struct {
+	ID, Name  string
+	Arguments json.RawMessage
+}
 type Result struct {
+	ClientCalls     []ClientCall       `json:"-"`
+	ClientCallError string             `json:"-"`
 	ConversationID  string             `json:"conversation_id"`
 	Status          string             `json:"status"`
 	Response        string             `json:"response"`

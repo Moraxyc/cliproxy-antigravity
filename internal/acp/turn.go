@@ -124,7 +124,7 @@ func setSessionModel(ctx context.Context, c *acpClient, sessionID string, opts a
 }
 
 // runTurn sends one prompt on an open session and streams its reply (and optionally thought chunks).
-func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []media.PromptBlock, onDelta, onThought func(string) error, captureThought bool, cfg config.Config, onGrace func() error) (agytypes.Result, error, bool) {
+func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []media.PromptBlock, onDelta, onThought func(string) error, captureThought bool, cfg config.Config, onGrace func() error, bindings ...*toolBinding) (agytypes.Result, error, bool) {
 	// Keep the reply registered until the CLI acknowledges cancellation, not just
 	// until the downstream context ends. The select below owns the deadline.
 	if errCtx := pluginabi.ContextErr(ctx); errCtx != nil {
@@ -162,6 +162,11 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	var thinking strings.Builder
 	lastUsedTokens := 0
 	sawToolCall := false
+	var batch toolBatch
+	if len(bindings) > 0 {
+		batch.binding = bindings[0]
+	}
+	var drainTimeout <-chan time.Time
 	cancelTurn := func() error {
 		// Never send cancel ahead of the prompt on a busy worker.
 		select {
@@ -192,8 +197,12 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				if u.Used > 0 {
 					lastUsedTokens = u.Used
 				}
-			case "tool_call", "tool_call_update":
+			case "tool_call", "tool_call_update", "permission":
 				sawToolCall = true
+				if batch.add(u.toolEvent) && u.Kind == "permission" && drainTimeout == nil && ctx.Err() == nil {
+					c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+					drainTimeout = time.After(acpCancelGrace)
+				}
 			case "agent_thought_chunk":
 				if u.Text == "" || !captureThought {
 					continue
@@ -218,6 +227,12 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	var out acpPromptOutcome
 	for {
 		select {
+		case <-drainTimeout:
+			select {
+			case out = <-done:
+			default:
+				return agytypes.Result{}, pluginabi.NewError("tool_cancel_timeout", "ACP did not acknowledge tool cancellation", http.StatusGatewayTimeout), false
+			}
 		case <-sink.notify:
 			if err := handle(sink.drain()); err != nil {
 				return agytypes.Result{}, cancelTurn(), false
@@ -295,18 +310,26 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			Usage      json.RawMessage `json:"usage"`
 		}
 		_ = json.Unmarshal(out.raw, &res)
-		if res.StopReason == "cancelled" {
+		if batch.active() {
+			if err := pluginabi.ContextErr(ctx); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return agytypes.Result{}, ErrClientGone, false
+				}
+				return agytypes.Result{}, agy.ClassifyError(err, ""), false
+			}
+		}
+		if res.StopReason == "cancelled" && !(batch.active() && drainTimeout != nil) {
 			return agytypes.Result{}, pluginabi.NewRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
 		}
 		if res.StopReason == "refusal" {
 			return agytypes.Result{}, pluginabi.NewError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 		}
 		result := agytypes.Result{
-			ConversationID: sessionID,
-			Status:         "SUCCESS",
-			Response:       text.String(),
-			Thinking:       thinking.String(),
-			Usage:          clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
+			ConversationID: sessionID, ClientCalls: batch.calls, ClientCallError: batch.reason,
+			Status:   "SUCCESS",
+			Response: text.String(),
+			Thinking: thinking.String(),
+			Usage:    clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
 		}
 		if cfg.ACPCacheMetricsFile != "" {
 			var metricsUsage acpCacheMetricsUsage

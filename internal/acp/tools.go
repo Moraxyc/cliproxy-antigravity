@@ -1,0 +1,143 @@
+package acp
+
+import (
+	"encoding/json"
+	"fmt"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/mcp"
+	"strings"
+)
+
+type toolBinding struct {
+	cfg     config.Config
+	catalog *mcp.Catalog
+}
+type stagedManifest struct {
+	cfg  config.Config
+	path string
+}
+
+func (c *acpClient) removeManifest(id string) {
+	if v, ok := c.manifests.LoadAndDelete(id); ok {
+		m := v.(stagedManifest)
+		RemoveStagedPrompt(m.cfg, m.path)
+	}
+}
+func (c *acpClient) bindTools(params map[string]any, bindings []*toolBinding) (func(string), error) {
+	if len(bindings) == 0 || bindings[0] == nil {
+		return func(string) {}, nil
+	}
+	b := bindings[0]
+	if c.skipPermissions || b.cfg.DangerouslySkipPermissions {
+		return nil, fmt.Errorf("client tools require ACP permission checks")
+	}
+	data, err := b.catalog.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	cfg := b.cfg
+	cfg.Workdir = ResolveSessionWorkdir(cfg.Workdir)
+	path, err := writeStage(cfg, "tools.json", data)
+	if err != nil {
+		return nil, err
+	}
+	params["mcpServers"] = []any{map[string]any{"type": "stdio", "name": mcp.ServerName, "command": "cliproxy-antigravity-mcp", "args": []string{path}, "env": []any{}}}
+	meta, _ := params["_meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+		params["_meta"] = meta
+	}
+	ag, _ := meta["antigravity"].(map[string]any)
+	if ag == nil {
+		ag = map[string]any{}
+		meta["antigravity"] = ag
+	}
+	ag["eagerMcpServers"] = []string{mcp.ServerName}
+	return func(id string) {
+		if id == "" {
+			RemoveStagedPrompt(cfg, path)
+			return
+		}
+		c.removeManifest(id)
+		c.manifests.Store(id, stagedManifest{cfg, path})
+		if !c.alive() {
+			c.removeManifest(id)
+		}
+	}, nil
+}
+
+type toolEvent struct {
+	Name, ToolCallID string
+	Args, RawInput   json.RawMessage
+}
+type toolBatch struct {
+	binding *toolBinding
+	calls   []agytypes.ClientCall
+	reason  string
+}
+
+func (b *toolBatch) active() bool { return len(b.calls) > 0 || b.reason != "" }
+
+// Parallel siblings can first appear as failed updates after cancellation.
+func (b *toolBatch) add(e toolEvent) bool {
+	if b.binding == nil {
+		return false
+	}
+	key, ok := strings.CutPrefix(e.Name, mcp.Prefix)
+	if !ok {
+		return false
+	}
+	name, ok := b.binding.catalog.Original(key)
+	if !ok || e.ToolCallID == "" {
+		b.reason = "unknown_client_tool"
+		return true
+	}
+	raw := e.Args
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = e.RawInput
+	}
+	for _, prior := range b.calls {
+		if prior.ID == e.ToolCallID {
+			if prior.Name != name {
+				b.reason = "conflicting_tool_id"
+			}
+			return true
+		}
+	}
+	var args map[string]json.RawMessage
+	if json.Unmarshal(raw, &args) != nil || args == nil {
+		b.reason = "invalid_arguments"
+		return true
+	}
+	for _, t := range b.binding.catalog.Tools {
+		if t.Name != key {
+			continue
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage
+			Required   []string
+		}
+		if json.Unmarshal(t.InputSchema, &schema) != nil {
+			b.reason = "invalid_schema"
+			return true
+		}
+		if _, ok := schema.Properties["toolSummary"]; !ok {
+			delete(args, "toolSummary")
+		}
+		for k := range args {
+			if _, ok := schema.Properties[k]; !ok {
+				b.reason = "unknown_parameter"
+			}
+		}
+		for _, k := range schema.Required {
+			if _, ok := args[k]; !ok {
+				b.reason = "missing_parameter"
+			}
+		}
+		break
+	}
+	data, _ := json.Marshal(args)
+	b.calls = append(b.calls, agytypes.ClientCall{ID: e.ToolCallID, Name: name, Arguments: data})
+	return true
+}

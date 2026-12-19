@@ -18,6 +18,7 @@ import (
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agy"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
+	"github.com/adeebahmad01/cliproxy-antigravity/internal/mcp"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/proc"
 )
@@ -58,6 +59,7 @@ type acpReply struct {
 }
 
 type acpUpdate struct {
+	toolEvent
 	Kind    string
 	Text    string
 	Content json.RawMessage
@@ -126,14 +128,15 @@ func (m acpModelSet) has(id string) bool {
 }
 
 type acpClient struct {
-	key      string
-	home     string
-	busy     atomic.Int64
-	lastUsed atomic.Int64 // unix nanos of last reserve/release, for LRU worker eviction
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	writeCh  chan acpWriteReq
-	next     atomic.Int64
+	manifests sync.Map
+	key       string
+	home      string
+	busy      atomic.Int64
+	lastUsed  atomic.Int64 // unix nanos of last reserve/release, for LRU worker eviction
+	cmd       *exec.Cmd
+	in        io.WriteCloser
+	writeCh   chan acpWriteReq
+	next      atomic.Int64
 
 	mu       sync.Mutex
 	pending  map[int64]chan acpReply
@@ -283,6 +286,7 @@ func (c *acpClient) markDead(reason error) {
 		}
 		c.deadErr = reason
 		close(c.dead)
+		c.manifests.Range(func(id, _ any) bool { c.removeManifest(id.(string)); return true })
 		c.mu.Lock()
 		for id, ch := range c.pending {
 			ch <- acpReply{err: reason}
@@ -349,6 +353,7 @@ func (c *acpClient) dispatch(msg acpMessage) {
 		var p struct {
 			SessionID string `json:"sessionId"`
 			Update    struct {
+				toolEvent
 				Kind    string          `json:"sessionUpdate"`
 				Content json.RawMessage `json:"content"`
 				Used    int             `json:"used"`
@@ -364,7 +369,7 @@ func (c *acpClient) dispatch(msg acpMessage) {
 		if sink == nil {
 			return
 		}
-		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content, Used: p.Update.Used, Size: p.Update.Size}
+		u := acpUpdate{toolEvent: p.Update.toolEvent, Kind: p.Update.Kind, Content: p.Update.Content, Used: p.Update.Used, Size: p.Update.Size}
 		var block struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -398,14 +403,27 @@ func (c *acpClient) dispatch(msg acpMessage) {
 func (c *acpClient) answerAgentRequest(msg acpMessage) {
 	if msg.Method == "session/request_permission" {
 		outcome := map[string]any{"outcome": acpPermissionCancel}
-		if c.skipPermissions {
+		var p struct {
+			SessionID string
+			ToolCall  toolEvent
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		c.mu.Lock()
+		sink := c.sessions[p.SessionID]
+		c.mu.Unlock()
+		if c.skipPermissions && !strings.HasPrefix(p.ToolCall.Name, mcp.Prefix) {
 			if id := firstAllowOption(msg.Params); id != "" {
 				outcome = map[string]any{"outcome": "selected", "optionId": id}
 			}
 		} else {
-			c.logPermissionDenied(msg.Params)
+			if !strings.HasPrefix(p.ToolCall.Name, mcp.Prefix) {
+				c.logPermissionDenied(msg.Params)
+			}
 		}
 		_ = c.writeWithTimeout(context.Background(), map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"outcome": outcome}}, acpCancelGrace)
+		if sink != nil {
+			sink.push(acpUpdate{Kind: "permission", toolEvent: p.ToolCall})
+		}
 		return
 	}
 	_ = c.writeWithTimeout(context.Background(), map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "not supported by cliproxy-antigravity"}}, acpCancelGrace)
@@ -679,7 +697,7 @@ func (s acpSessionInfo) modelSet() acpModelSet {
 	return set
 }
 
-func (c *acpClient) newSession(ctx context.Context, cwd, systemPrompt string) (acpSessionInfo, error) {
+func (c *acpClient) newSession(ctx context.Context, cwd, systemPrompt string, bindings ...*toolBinding) (acpSessionInfo, error) {
 	var info acpSessionInfo
 	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
 	defer cancel()
@@ -693,6 +711,11 @@ func (c *acpClient) newSession(ctx context.Context, cwd, systemPrompt string) (a
 			},
 		}
 	}
+	finish, err := c.bindTools(params, bindings)
+	if err != nil {
+		return info, err
+	}
+	defer func() { finish(info.SessionID) }()
 	raw, err := c.call(sctx, "session/new", params)
 	if err != nil {
 		return info, err
@@ -709,11 +732,17 @@ func (c *acpClient) newSession(ctx context.Context, cwd, systemPrompt string) (a
 }
 
 // resumeSession reopens a stored agy conversation without replaying its history (agy >= 1.5.0).
-func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string) (acpSessionInfo, error) {
+func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string, bindings ...*toolBinding) (acpSessionInfo, error) {
 	var info acpSessionInfo
 	sctx, cancel := context.WithTimeout(ctx, acpSessionTimeout)
 	defer cancel()
-	raw, err := c.call(sctx, "session/resume", map[string]any{"sessionId": sessionID, "cwd": cwd, "mcpServers": []any{}})
+	params := map[string]any{"sessionId": sessionID, "cwd": cwd, "mcpServers": []any{}}
+	finish, err := c.bindTools(params, bindings)
+	if err != nil {
+		return info, err
+	}
+	defer func() { finish(info.SessionID) }()
+	raw, err := c.call(sctx, "session/resume", params)
 	if err != nil {
 		return info, err
 	}
@@ -724,6 +753,7 @@ func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string) (a
 
 func (c *acpClient) closeSession(sessionID string) {
 	c.unregister(sessionID)
+	defer c.removeManifest(sessionID)
 	if !c.alive() {
 		return
 	}

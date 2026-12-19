@@ -39,6 +39,9 @@ func StageDir(cfg config.Config) string {
 // WriteStagedPrompt writes prompt to a fresh turn dir. Group read bits are kept so a
 // deployment can grant a separately running agy access through the dir's default ACL.
 func WriteStagedPrompt(cfg config.Config, prompt string) (string, error) {
+	return writeStage(cfg, "prompt.txt", openai.SanitizeStagedPrompt(prompt))
+}
+func writeStage(cfg config.Config, name, data string) (string, error) {
 	base := StageDir(cfg)
 	if base == "" {
 		return "", fmt.Errorf("no workdir configured for ACP prompt staging")
@@ -75,13 +78,13 @@ func WriteStagedPrompt(cfg config.Config, prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
-	path := filepath.Join(dir, "prompt.txt")
+	path := filepath.Join(dir, name)
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
-	_, writeErr := file.WriteString(openai.SanitizeStagedPrompt(prompt))
+	_, writeErr := file.WriteString(data)
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = os.RemoveAll(dir)
