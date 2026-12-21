@@ -261,6 +261,23 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: invalid print_timeout %q: %w", lineNo, value, err)
 			}
 			cfg.PrintTimeout = value
+		case "image_generation_enabled":
+			enabled, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: image_generation_enabled must be true or false", lineNo)
+			}
+			cfg.ImageGenerationEnabled = enabled
+		case "image_max_concurrency":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 || n > 16 {
+				return Config{}, fmt.Errorf("line %d: image_max_concurrency must be 0 (default) or 1 to 16", lineNo)
+			}
+			if n == 0 {
+				n = DefaultImageMaxConcurrency
+			}
+			cfg.ImageMaxConcurrency = n
+		case "image_coordinator_model":
+			cfg.ImageCoordinatorModel = value
 		case "dangerously_skip_permissions":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

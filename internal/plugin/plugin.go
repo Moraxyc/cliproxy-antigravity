@@ -74,6 +74,9 @@ func decodeExecutorRequest(raw []byte) (pluginabi.ExecutorRequest, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return req, pluginabi.NewError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
 	}
+	if acp.IsImageRequest(req) {
+		return req, nil
+	}
 	ws, err := agytypes.RequestsWebSearch(req.OriginalRequest)
 	if err != nil {
 		return req, err
@@ -119,13 +122,13 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 	case pluginabi.MethodModelRegister:
 		return pluginabi.OKEnvelope(pluginabi.ModelRegistrationResponse{
 			Provider: config.ProviderID,
-			Models:   agy.CachedEnabledModels(config.Current()),
+			Models:   acp.ImageCatalog(config.Current(), agy.CachedEnabledModels(config.Current())),
 		})
 
 	case pluginabi.MethodModelStatic:
 		return pluginabi.OKEnvelope(pluginabi.ModelResponse{
 			Provider: config.ProviderID,
-			Models:   agy.CachedEnabledModels(config.Current()),
+			Models:   acp.ImageCatalog(config.Current(), agy.CachedEnabledModels(config.Current())),
 		})
 
 	case pluginabi.MethodModelForAuth:
@@ -151,7 +154,7 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 		ReconcileAccounts()
 		return pluginabi.OKEnvelope(pluginabi.ModelResponse{
 			Provider: config.ProviderID,
-			Models:   agy.CloneModels(models),
+			Models:   acp.ImageCatalog(cfg, agy.CloneModels(models)),
 		})
 
 	case pluginabi.MethodModelRoute:
@@ -183,21 +186,30 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 	case pluginabi.MethodExecutorIdentifier:
 		return pluginabi.OKEnvelope(pluginabi.IdentifierResponse{Identifier: config.ProviderID})
 
-	case pluginabi.MethodExecutorExecute:
+	case pluginabi.MethodExecutorExecute, pluginabi.MethodExecutorExecuteStream, pluginabi.MethodExecutorCountTokens:
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := ExecuteNonStream(req)
-		if err != nil {
-			return nil, err
+		if acp.IsImageRequest(req) {
+			if err := acp.ValidateImageEndpoint(req, method); err != nil {
+				return nil, err
+			}
+			resp, err := acp.ExecuteImage(req)
+			if err != nil {
+				return nil, err
+			}
+			return pluginabi.OKEnvelope(resp)
 		}
-		return pluginabi.OKEnvelope(resp)
-
-	case pluginabi.MethodExecutorExecuteStream:
-		req, err := decodeExecutorRequest(request)
-		if err != nil {
-			return nil, err
+		if method == pluginabi.MethodExecutorExecute {
+			resp, err := ExecuteNonStream(req)
+			if err != nil {
+				return nil, err
+			}
+			return pluginabi.OKEnvelope(resp)
+		}
+		if method == pluginabi.MethodExecutorCountTokens {
+			return countTokens(req)
 		}
 		if err := validateExecutorAlt(req.Alt); err != nil {
 			return nil, err
@@ -304,29 +316,6 @@ func HandleMethod(method string, request []byte) ([]byte, error) {
 				agy.LimitMeasurements(run.cfg, run.opts.NativeModel),
 				agy.StagedPromptMeasurements(run.stagedBytes),
 			),
-		})
-
-	case pluginabi.MethodExecutorCountTokens:
-		req, err := decodeExecutorRequest(request)
-		if err != nil {
-			return nil, err
-		}
-		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
-		// clients call this specifically to measure oversized conversations before compacting.
-		run, err := PrepareAgyExecutionWithOptions(req, false, false)
-		if err != nil {
-			return nil, err
-		}
-		if run.cleanup != nil {
-			defer run.cleanup()
-		}
-		// Token counting must reflect the conversation, not the short handoff that
-		// replaced an oversized prompt.
-		estimated := openai.EstimateTokens(PromptForTokenCount(req, run))
-		payload, _ := json.Marshal(map[string]int{"total_tokens": estimated})
-		return pluginabi.OKEnvelope(pluginabi.ExecutorResponse{
-			Payload: payload,
-			Headers: http.Header{"Content-Type": []string{"application/json"}},
 		})
 
 	case pluginabi.MethodExecutorHTTPRequest:
@@ -574,6 +563,9 @@ func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 				{Name: "acp_session_idle_ttl", Type: pluginabi.ConfigFieldTypeString, Default: "30m", Description: "How long an idle ACP session of a request declaring tools stays cached for reuse (10s to 168h, default: 30m)."},
 				{Name: "acp_oneshot_session_ttl", Type: pluginabi.ConfigFieldTypeString, Default: "30m", Description: "How long an idle ACP session of a tool-less turn stays cached for reuse (10s to 168h, default: 30m)."},
 				{Name: "acp_session_cache_size", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.ACPSessionCacheSize, Description: "Maximum in-memory ACP sessions kept for reuse before LRU eviction (16 to 10000, default: 256)."},
+				{Name: "image_generation_enabled", Type: pluginabi.ConfigFieldTypeBoolean, Default: defaults.ImageGenerationEnabled, Description: "Enable nano-banana image generation and editing in ACP modes."},
+				{Name: "image_max_concurrency", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.ImageMaxConcurrency, Description: "Concurrent image requests (1-16; 0 uses the default)."},
+				{Name: "image_coordinator_model", Type: pluginabi.ConfigFieldTypeString, Default: defaults.ImageCoordinatorModel, Description: "Coordinator for image-generator. Empty prefers a lightweight session model."},
 				{Name: "empty_response_repair_attempts", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.EmptyResponseRepairAttempts, Description: "Same-session continuations for empty ACP end_turn replies (0-5; 0 disables). Extra turns consume quota."},
 				{Name: "tool_call_repair_attempts", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.ToolCallRepairAttempts, Description: "Extra same-session ACP turns for rejected tool calls before any answer text or calls are sent (0-5; 0 disables repair). Uses the original timeout. Additional turns can incur token charges."},
 				{Name: "acp_max_workers", Type: pluginabi.ConfigFieldTypeInteger, Default: defaults.ACPMaxWorkers, Description: "Optional soft cap on resident agy acp workers across accounts; idle workers are evicted least-recently-used first (0 = unlimited, default: 0)."},
@@ -591,13 +583,34 @@ func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 			ModelRouter:                     false,
 			Executor:                        true,
 			ExecutorModelScope:              "oauth",
-			ExecutorInputFormats:            []string{"chat-completions"},
-			ExecutorOutputFormats:           []string{"chat-completions"},
+			ExecutorInputFormats:            []string{"chat-completions", acp.ImageFormat},
+			ExecutorOutputFormats:           []string{"chat-completions", acp.ImageFormat},
 			ManagementAPI:                   true,
 			QuotaProvider:                   true,
 			AuthProvider:                    true,
 		},
 	}
+}
+
+func countTokens(req pluginabi.ExecutorRequest) ([]byte, error) {
+	// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
+	// clients call this specifically to measure oversized conversations before compacting.
+	run, err := PrepareAgyExecutionWithOptions(req, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if run.cleanup != nil {
+		defer run.cleanup()
+	}
+	// Token counting must reflect the conversation, not the short handoff that
+	// replaced an oversized prompt.
+	estimated := openai.EstimateTokens(PromptForTokenCount(req, run))
+	payload, _ := json.Marshal(map[string]int{"total_tokens": estimated})
+	return pluginabi.OKEnvelope(pluginabi.ExecutorResponse{
+		Payload: payload,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+	})
+
 }
 
 // PromptForTokenCount returns the full conversation prompt a request represents,

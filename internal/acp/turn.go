@@ -161,6 +161,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	var text strings.Builder
 	var thinking strings.Builder
 	lastUsedTokens := 0
+
 	sawToolCall := false
 	var batch toolBatch
 	if len(bindings) > 0 {
@@ -191,6 +192,10 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	handle := func(items []acpUpdate) error {
 		var deliveryErr error
 		for _, u := range items {
+			if u.Kind == "__dead" {
+				continue
+			}
+			sink.observedUpdate = true
 			watch.observe(u)
 			switch u.Kind {
 			case "usage_update":

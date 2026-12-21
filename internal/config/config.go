@@ -34,6 +34,7 @@ const (
 	PromptActionStage          = "stage"
 	PromptActionError          = "error"
 	PromptActionTrim           = "trim"
+	DefaultImageMaxConcurrency = 2
 	DefaultMaxPromptBytes      = 150000
 	DefaultStreamKeepalive     = "15s"
 	MinStreamKeepalive         = 2 * time.Second
@@ -42,6 +43,9 @@ const (
 )
 
 type Config struct {
+	ImageGenerationEnabled     bool
+	ImageMaxConcurrency        int
+	ImageCoordinatorModel      string
 	BinaryPath                 string
 	Workdir                    string
 	PrintTimeout               string
@@ -97,6 +101,7 @@ func Default() Config {
 		PrintTimeout:                "30m",
 		LimitsTracking:              true,
 		LimitsRefreshInterval:       "1m",
+		ImageMaxConcurrency:         DefaultImageMaxConcurrency,
 		MaxPromptBytes:              DefaultMaxPromptBytes,
 		MaxPromptAction:             PromptActionStage,
 		StreamKeepaliveInterval:     DefaultStreamKeepalive,

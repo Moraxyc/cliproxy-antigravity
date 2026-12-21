@@ -41,7 +41,7 @@ func StageDir(cfg config.Config) string {
 func WriteStagedPrompt(cfg config.Config, prompt string) (string, error) {
 	return writeStage(cfg, "prompt.txt", openai.SanitizeStagedPrompt(prompt))
 }
-func writeStage(cfg config.Config, name, data string) (string, error) {
+func newStageDir(cfg config.Config) (string, error) {
 	base := StageDir(cfg)
 	if base == "" {
 		return "", fmt.Errorf("no workdir configured for ACP prompt staging")
@@ -76,6 +76,14 @@ func writeStage(cfg config.Config, name, data string) (string, error) {
 	}
 	if err := os.Chmod(dir, 0o750); err != nil {
 		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+func writeStage(cfg config.Config, name, data string) (string, error) {
+	dir, err := newStageDir(cfg)
+	if err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, name)

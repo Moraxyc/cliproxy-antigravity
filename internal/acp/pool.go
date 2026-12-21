@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -214,73 +215,97 @@ func reserveClient(c *acpClient) (func(), bool) {
 // AcquireLease returns the live resident client for cfg's account with busy
 // reserved under acpPool.Lock, starting one when needed.
 func AcquireLease(cfg config.Config) (*acpClient, func(), error) {
-	key := acpPoolKey(cfg)
-	// Read the cap before locking acpPool so lock order stays configState -> acpPool.
-	maxWorkers := config.Current().ACPMaxWorkers
-	for {
-		acpPool.Lock()
-		if acpPool.retired {
-			acpPool.Unlock()
-			return nil, nil, pluginabi.NewRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
-		}
-		if err := agy.AccountCoolingError(cfg); err != nil {
-			acpPool.Unlock()
-			return nil, nil, err
-		}
-		if c := acpPool.clients[key]; c != nil && c.alive() {
-			c.busy.Add(1)
-			c.lastUsed.Store(time.Now().UnixNano())
-			acpPool.Unlock()
-			return c, releaseFunc(c), nil
-		}
-		if pending := acpPool.starting[key]; pending != nil {
-			pending.waiters++
-			acpPool.Unlock()
-			<-pending.done
-			if pending.err != nil {
-				return nil, nil, pending.err
-			}
-			return pending.client, releaseFunc(pending.client), nil
-		}
-		gen := acpPool.generation
-		pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
-		acpPool.starting[key] = pending
-		acpPool.Unlock()
+	return acquireLeaseContext(context.Background(), cfg)
+}
 
-		client, err := startACP(cfg, key, false)
-
-		var evicted []*acpClient
-		acpPool.Lock()
-		delete(acpPool.temps, client)
-		stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
-		if acpPool.starting[key] == pending {
-			delete(acpPool.starting, key)
-		}
-		if err == nil && !stillValid {
-			err = pluginabi.NewRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
-			if client != nil {
-				go client.shutdown(err)
-				client = nil
-			}
-		}
-		if err == nil && stillValid {
-			client.pooled = true
-			client.generation = gen
-			// Reserve one slot for this caller and one for every waiter blocked on pending.done.
-			client.busy.Add(int64(1 + pending.waiters))
-			client.lastUsed.Store(time.Now().UnixNano())
-			acpPool.clients[key] = client
-			evicted = evictIdleLocked(key, maxWorkers)
-		}
-		pending.client, pending.err = client, err
-		acpPool.Unlock()
-		closeEvictedClients(evicted, "agy acp worker evicted by acp_max_workers")
-		close(pending.done)
-		if err != nil {
-			return nil, nil, err
-		}
-		return client, releaseFunc(client), nil
+func acquireLeaseContext(ctx context.Context, cfg config.Config) (*acpClient, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, agy.ClassifyError(err, "")
 	}
+	key := acpPoolKey(cfg)
+	acpPool.Lock()
+	if acpPool.retired {
+		acpPool.Unlock()
+		return nil, nil, pluginabi.NewRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
+	}
+	if err := agy.AccountCoolingError(cfg); err != nil {
+		acpPool.Unlock()
+		return nil, nil, err
+	}
+	if c := acpPool.clients[key]; c != nil && c.alive() {
+		c.busy.Add(1)
+		c.lastUsed.Store(time.Now().UnixNano())
+		acpPool.Unlock()
+		return c, releaseFunc(c), nil
+	}
+	pending := acpPool.starting[key]
+	if pending == nil {
+		pending = &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
+		acpPool.starting[key] = pending
+		go startPooledClient(cfg, key, pending, acpPool.generation)
+	}
+	pending.waiters++
+	acpPool.Unlock()
+	select {
+	case <-pending.done:
+	case <-ctx.Done():
+		acpPool.Lock()
+		select {
+		case <-pending.done:
+		default:
+			pending.waiters--
+			acpPool.Unlock()
+			return nil, nil, agy.ClassifyError(ctx.Err(), "")
+		}
+		acpPool.Unlock()
+	}
+	if pending.err != nil {
+		return nil, nil, pending.err
+	}
+	release := releaseFunc(pending.client)
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, nil, agy.ClassifyError(err, "")
+	}
+	return pending.client, release, nil
+}
+
+// The initiating request can time out while other callers still need the worker.
+func startPooledClient(cfg config.Config, key string, pending *acpStart, gen uint64) {
+	client, err := startACP(cfg, key, false)
+
+	maxWorkers := config.Current().ACPMaxWorkers
+	var evicted []*acpClient
+	acpPool.Lock()
+	delete(acpPool.temps, client)
+	stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
+	if acpPool.starting[key] == pending {
+		delete(acpPool.starting, key)
+	}
+	if err == nil && !stillValid {
+		err = pluginabi.NewRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
+		if client != nil {
+			go client.shutdown(err)
+			client = nil
+		}
+	}
+	if err == nil && stillValid {
+		client.pooled = true
+		client.generation = gen
+		// Reserve one slot for each waiter blocked on pending.done.
+		client.busy.Add(int64(pending.waiters))
+		client.lastUsed.Store(time.Now().UnixNano())
+		acpPool.clients[key] = client
+		keep := key
+		if pending.waiters == 0 {
+			keep = ""
+		}
+		evicted = evictIdleLocked(keep, maxWorkers)
+	}
+	pending.client, pending.err = client, err
+	close(pending.done)
+	acpPool.Unlock()
+	closeEvictedClients(evicted, "agy acp worker evicted by acp_max_workers")
 }
 
 func sameAccountHome(a, b string) bool {

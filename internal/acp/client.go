@@ -74,10 +74,11 @@ type acpWriteReq struct {
 
 // acpSink queues one session's updates without blocking the shared reader.
 type acpSink struct {
-	mu         sync.Mutex
-	callbackID string
-	items      []acpUpdate
-	notify     chan struct{}
+	observedUpdate bool // Owned by runTurn; a started image job must not be replayed.
+	mu             sync.Mutex
+	callbackID     string
+	items          []acpUpdate
+	notify         chan struct{}
 }
 
 func newACPSink(callbackID string) *acpSink {
