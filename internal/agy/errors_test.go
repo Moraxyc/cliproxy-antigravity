@@ -624,3 +624,10 @@ func TestPolicyApprovalIDMetadata(t *testing.T) {
 		t.Fatalf("policy approval message %q missing approval id", pe.Message)
 	}
 }
+
+func TestMonetizationDeniedIsBillingNotPolicy(t *testing.T) {
+	const reason = "MONETIZATION_DENIED"
+	if !IsCreditExhaustionReason(reason) || IsNonValidationStrictPolicyReason(reason) {
+		t.Fatal("monetization denial must reach billing classification")
+	}
+}

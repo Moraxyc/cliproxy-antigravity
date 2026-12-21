@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented here.
 
+## [Unreleased]
+
+- Align with CLIProxyAPI v8.1.35: classify MONETIZATION_DENIED as account billing and reserve host.model.catalog (ABI v2 method 23). Keep schema v13 (v12 fallback) because session binding is not implemented.
+
 ## [0.16.0] - 2026-12-19
 
 ### Fixed
