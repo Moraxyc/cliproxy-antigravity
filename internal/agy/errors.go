@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/config"
@@ -628,6 +629,28 @@ func IsServerCapacityMessage(msg string) bool {
 		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
 }
 
+// Recognize only the complete executor warning. While streaming, hold its
+// prefixes too, but never buffer an unbounded duration or trailing prose.
+const IdleBannerPrefix = "agent executor error: generating and executing: request failed: stream idle timeout ("
+
+func IdleBanner(body string, partial bool) bool {
+	const prefix = IdleBannerPrefix
+	const suffix = ": context deadline exceeded"
+	rest, ok := strings.CutPrefix(body, prefix)
+	if !ok {
+		return partial && strings.HasPrefix(prefix, body)
+	}
+	raw, tail, closed := strings.Cut(rest, ")")
+	if len(raw) > 32 {
+		return false
+	}
+	if !closed {
+		return partial
+	}
+	d, err := time.ParseDuration(raw)
+	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, strings.TrimLeftFunc(tail, unicode.IsSpace))))
+}
+
 // IsErrorBanner reports whether msg is a leading ⚠ upstream error banner
 // emitted by agy as assistant content instead of a hard RPC/process failure.
 func IsErrorBanner(msg string) bool {
@@ -639,7 +662,7 @@ func IsErrorBanner(msg string) bool {
 	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
 		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
 		(strings.HasPrefix(body, AgyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
-	return body == AgyNotFoundBanner || IsCapacityBanner(body) || quotaBanner || IsAccountNotEligibleMessage(body) ||
+	return body == AgyNotFoundBanner || IdleBanner(body, false) || IsCapacityBanner(body) || quotaBanner || IsAccountNotEligibleMessage(body) ||
 		IsVerificationRequiredMessage(body) || IsTOSViolationMessage(body) || IsLicenseUnavailableMessage(body)
 }
 
@@ -806,6 +829,9 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pluginabi.NewRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
+	}
+	if strings.HasPrefix(msg, "⚠") && IdleBanner(WarningBody(msg), false) {
+		return pluginabi.NewRetryableError("agy_upstream_stream_timeout", "Antigravity upstream stream idle timeout", http.StatusGatewayTimeout)
 	}
 	if hasNotFoundBannerLine(msg) {
 		return pluginabi.NewRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)

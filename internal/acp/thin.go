@@ -304,7 +304,7 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 
 	var held *acpClient
 	var holdForRepair func(*acpClient)
-	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 || cfg.EmptyResponseRepairAttempts > 0 {
 		holdForRepair = func(c *acpClient) {
 			c.busy.Add(1)
 			held = c
@@ -373,10 +373,11 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow)
 	}
-	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+	if err == nil && conv != nil && (opts.HasTools && cfg.ToolCallRepairAttempts > 0 || cfg.EmptyResponseRepairAttempts > 0) {
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
-		result, conv, err = repairToolCall(ctx, plan.callbackID, cfg, plan.tools, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		staged := plan.activeStagedBytes
+		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runThinOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, false, nil)
 			return next, session, err
 		})

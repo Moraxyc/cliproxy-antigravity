@@ -43,6 +43,13 @@ while IFS= read -r line; do
       if [ "$n" -eq 1 ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-repair","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}\n'
       fi
+      if [ "$ACP_TEST_EMPTY" = 1 ]; then
+        if [ "$n" -gt 1 ]; then
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-repair","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixed"}}}}'
+        fi
+        echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":3}}}'
+        continue
+      fi
       reply="$ACP_TEST_BAD"
       if [ "$n" -gt 1 ]; then reply="$ACP_TEST_GOOD"; fi
       prompt_id=$id
@@ -58,7 +65,14 @@ while IFS= read -r line; do
 done
 `
 
-func TestACPToolRepairSameSession(t *testing.T) {
+func TestACPToolRepairSameSession(t *testing.T)  { testRepair(t, false) }
+func TestACPEmptyRepairSameSession(t *testing.T) { testRepair(t, true) }
+func testRepair(t *testing.T, empty bool) {
+	if empty {
+		t.Setenv("ACP_TEST_EMPTY", "1")
+	} else {
+		t.Setenv("ACP_TEST_EMPTY", "0")
+	}
 	if runtime.GOOS == "windows" {
 		t.Skip("stub agy acp is a shell script")
 	}
@@ -119,12 +133,16 @@ func TestACPToolRepairSameSession(t *testing.T) {
 					if closeErr != nil || time.Since(start) > 10*time.Second {
 						t.Fatalf("stream failed: %v", closeErr)
 					}
-					if !strings.Contains(out.String(), "reasoning_content") || strings.Count(out.String(), "fixed") != 1 || strings.Contains(out.String(), "line one") || !strings.Contains(out.String(), `"arguments"`) {
+					if !strings.Contains(out.String(), "reasoning_content") || strings.Count(out.String(), "fixed") != 1 || strings.Contains(out.String(), "line one") || (!empty && !strings.Contains(out.String(), `"arguments"`)) {
 						t.Fatalf("unclean stream: %s", out.String())
 					}
 				} else {
 					result, err := acp.ExecuteNonStreamContext(t.Context(), req, cfg, opts)
-					if err != nil || len(result.ClientCalls) != 1 || string(result.ClientCalls[0].Arguments) != good {
+					if empty {
+						if err != nil || result.Response != "fixed" || result.Usage.OutputTokens != 6 {
+							t.Fatalf("continuation: %v %+v", err, result)
+						}
+					} else if err != nil || len(result.ClientCalls) != 1 || string(result.ClientCalls[0].Arguments) != good {
 						t.Fatalf("repair failed: %v result=%q", err, result.Response)
 					}
 				}
@@ -150,7 +168,7 @@ func TestACPToolRepairSameSession(t *testing.T) {
 						sid = v.Params.SessionID
 						continue
 					}
-					if sid == "" || v.Params.SessionID != sid || strings.Contains(line, "line one") || !strings.Contains(line, "No tool was executed") {
+					if sid == "" || v.Params.SessionID != sid || strings.Contains(line, "line one") || (!empty && !strings.Contains(line, "No tool was executed")) || (empty && (!strings.Contains(line, "Continue from the current state") || strings.Contains(line, "edit this"))) {
 						t.Fatalf("unsafe repair or session changed: line=%s", line)
 					}
 				}

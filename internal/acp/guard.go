@@ -81,6 +81,9 @@ func streamHeldForLeadingBanner(streamed string) bool {
 // streamCouldBeErrorBanner reports whether the normalized text after a leading ⚠
 // is still compatible with any known upstream error banner starter.
 func streamCouldBeErrorBanner(lower string) bool {
+	if strings.HasPrefix(lower, agy.IdleBannerPrefix) {
+		return agy.IdleBanner(lower, true)
+	}
 	// NOT_FOUND is classified only as an exact standalone banner, so release
 	// the hold as soon as non-space text follows it.
 	if strings.HasPrefix(agy.AgyNotFoundBanner, lower) {
@@ -148,6 +151,12 @@ func classifyACPBanner(banner string, strict bool) error {
 		return nil
 	}
 	lower := strings.ToLower(banner)
+	if body := agy.WarningBody(banner); strings.HasPrefix(body, agy.IdleBannerPrefix) {
+		if strict || !agy.IdleBanner(body, false) {
+			return nil
+		}
+		return agy.ClassifyError(errors.New("⚠ "+body), "")
+	}
 	// NOT_FOUND is classified only as the exact standalone leading banner; a
 	// trailing or multi-line explanation is ordinary reply text.
 	if agy.WarningBody(banner) == agy.AgyNotFoundBanner {

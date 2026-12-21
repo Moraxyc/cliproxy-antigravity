@@ -17,6 +17,40 @@ import (
 
 type repairRunner func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error)
 
+func addUsage(usage *agytypes.Usage, next agytypes.Usage) {
+	usage.InputTokens += next.InputTokens
+	usage.OutputTokens += next.OutputTokens
+	usage.ThinkingTokens += next.ThinkingTokens
+	usage.CacheReadTokens += next.CacheReadTokens
+	usage.TotalTokens += next.TotalTokens
+}
+
+func repairTurn(ctx context.Context, callbackID string, cfg config.Config, tools []json.RawMessage, allowEmpty bool, result agytypes.Result, conv *Conv, prepare func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
+	const note = "The previous turn ended without a reply to the client. Continue from the current state and provide the requested answer using the original response format. Do not repeat completed actions."
+	for i := 0; allowEmpty && i < cfg.EmptyResponseRepairAttempts && result.CanContinueEmpty; i++ {
+		if prepare != nil && !prepare() {
+			break
+		}
+		if err := pluginabi.ContextErr(ctx); err != nil {
+			closeConvSession(conv)
+			if err == context.Canceled {
+				return result, nil, ErrClientGone
+			}
+			return result, nil, agy.ClassifyError(err, "")
+		}
+		next, session, err := run(ctx, []media.PromptBlock{{"type": "text", "text": note}}, conv)
+		addUsage(&next.Usage, result.Usage)
+		if err != nil {
+			return next, session, err
+		}
+		result, conv = next, session
+	}
+	if len(tools) > 0 && cfg.ToolCallRepairAttempts > 0 {
+		return repairToolCall(ctx, callbackID, cfg, tools, result, conv, prepare, run)
+	}
+	return result, conv, nil
+}
+
 // repairToolCall keeps rejected output inside its ACP session. Correction turns
 // are buffered entirely: neither malformed markup nor a prose apology can
 // replace a client tool call.
@@ -73,11 +107,7 @@ func repairToolCall(ctx context.Context, callbackID string, cfg config.Config, t
 			return next, session, err
 		}
 		conv = session
-		usage.InputTokens += next.Usage.InputTokens
-		usage.OutputTokens += next.Usage.OutputTokens
-		usage.ThinkingTokens += next.Usage.ThinkingTokens
-		usage.CacheReadTokens += next.Usage.CacheReadTokens
-		usage.TotalTokens += next.Usage.TotalTokens
+		addUsage(&usage, next.Usage)
 		reason = "expected_tool_call"
 		var valid bool
 		if result.NativeTools {

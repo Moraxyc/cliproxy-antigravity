@@ -50,21 +50,22 @@ type ClientCall struct {
 	Arguments json.RawMessage
 }
 type Result struct {
-	NativeTools     bool               `json:"-"`
-	ClientCalls     []ClientCall       `json:"-"`
-	ClientCallError string             `json:"-"`
-	ConversationID  string             `json:"conversation_id"`
-	Status          string             `json:"status"`
-	Response        string             `json:"response"`
-	Thinking        string             `json:"thinking,omitempty"`
-	Error           string             `json:"error"`
-	DurationSeconds float64            `json:"duration_seconds"`
-	NumTurns        int                `json:"num_turns"`
-	Usage           Usage              `json:"usage"`
-	PromptBytes     int                `json:"-"`
-	StagedBytes     int                `json:"-"`
-	SessionPath     string             `json:"-"`
-	CacheMetrics    *CacheMetricsUsage `json:"-"`
+	CanContinueEmpty bool               `json:"-"`
+	NativeTools      bool               `json:"-"`
+	ClientCalls      []ClientCall       `json:"-"`
+	ClientCallError  string             `json:"-"`
+	ConversationID   string             `json:"conversation_id"`
+	Status           string             `json:"status"`
+	Response         string             `json:"response"`
+	Thinking         string             `json:"thinking,omitempty"`
+	Error            string             `json:"error"`
+	DurationSeconds  float64            `json:"duration_seconds"`
+	NumTurns         int                `json:"num_turns"`
+	Usage            Usage              `json:"usage"`
+	PromptBytes      int                `json:"-"`
+	StagedBytes      int                `json:"-"`
+	SessionPath      string             `json:"-"`
+	CacheMetrics     *CacheMetricsUsage `json:"-"`
 }
 
 type StreamEvent struct {

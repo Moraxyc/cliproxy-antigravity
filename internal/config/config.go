@@ -77,6 +77,7 @@ type Config struct {
 	ACPSessionIdleTTL           time.Duration
 	ACPOneShotSessionTTL        time.Duration
 	ACPSessionCacheSize         int
+	EmptyResponseRepairAttempts int
 	ToolCallRepairAttempts      int
 	ACPMaxWorkers               int
 	DisableSystemPromptAppend   bool
@@ -92,18 +93,19 @@ type Config struct {
 
 func Default() Config {
 	return Config{
-		BinaryPath:              "agy",
-		PrintTimeout:            "30m",
-		LimitsTracking:          true,
-		LimitsRefreshInterval:   "1m",
-		MaxPromptBytes:          DefaultMaxPromptBytes,
-		MaxPromptAction:         PromptActionStage,
-		StreamKeepaliveInterval: DefaultStreamKeepalive,
-		Mode:                    ModePrint,
-		ACPSessionIdleTTL:       DefaultACPSessionIdleTTL,
-		ACPOneShotSessionTTL:    DefaultACPSessionIdleTTL,
-		ACPSessionCacheSize:     DefaultACPSessionCacheSize,
-		ToolCallRepairAttempts:  1,
+		BinaryPath:                  "agy",
+		PrintTimeout:                "30m",
+		LimitsTracking:              true,
+		LimitsRefreshInterval:       "1m",
+		MaxPromptBytes:              DefaultMaxPromptBytes,
+		MaxPromptAction:             PromptActionStage,
+		StreamKeepaliveInterval:     DefaultStreamKeepalive,
+		Mode:                        ModePrint,
+		ACPSessionIdleTTL:           DefaultACPSessionIdleTTL,
+		ACPOneShotSessionTTL:        DefaultACPSessionIdleTTL,
+		ACPSessionCacheSize:         DefaultACPSessionCacheSize,
+		ToolCallRepairAttempts:      1,
+		EmptyResponseRepairAttempts: 1,
 	}
 }
 

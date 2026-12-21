@@ -328,7 +328,8 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			pluginabi.HostLog(sink.callbackID, "warn", fmt.Sprintf("ACP client tool rejected final_reason=%s repair_limit=%d %s", batch.reason, cfg.ToolCallRepairAttempts, batch.diagnostic), nil)
 		}
 		result := agytypes.Result{
-			ConversationID: sessionID, NativeTools: batch.binding != nil, ClientCalls: batch.calls, ClientCallError: batch.reason,
+			CanContinueEmpty: res.StopReason == "end_turn" && !sawToolCall && !batch.active() && strings.TrimSpace(text.String()) == "",
+			ConversationID:   sessionID, NativeTools: batch.binding != nil, ClientCalls: batch.calls, ClientCallError: batch.reason,
 			Status:   "SUCCESS",
 			Response: text.String(),
 			Thinking: thinking.String(),
