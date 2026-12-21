@@ -8,7 +8,7 @@
 | Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | Inline JSON-RPC `session/new` + `session/prompt` | `session/new` (with `_meta.antigravity.systemPrompt.append`) / `session/resume` / `session/prompt` |
 | Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | In-memory transcript-fingerprinted cache (30m idle TTL, max 256) | In-memory cache + disk index (`acp-sessions.json`, 7d TTL / 2048 cap) + soft affinity (`acp-affinity.json`) |
 | Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Private temp file (`stage`), middle `trim`, or HTTP `413` (`error`) | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`), middle `trim`, or HTTP `413` (`error`) |
-| Client tools | `<function_calls>` (`<invoke>`/`<parameter>`) | `<function_calls>` (`<invoke>`/`<parameter>`) | `<function_calls>` (`<invoke>`/`<parameter>`) |
+| Client tools | HTTP 400 | Native MCP | Native MCP |
 | Multimodal blocks | Current-turn `image_url` (`data:image/`, `https://`), `input_audio`, `video_url`/`input_video`, `file`/`input_file` (`@path`) | Images + `input_audio`, `file`/`input_file` (`resource_link`); current-turn video routes to `print` | Same as `acp-thin` |
 | Thinking output | From `agy` response when present | Streaming `agent_thought_chunk` -> `reasoning_content` (non-streaming ignored) | `agent_thought_chunk` -> `reasoning_content` (streaming & non-streaming) |
 | Inline `⚠` error guard | Enabled (`StreamGuard` + `PrintResultError`) | Enabled (`StreamGuard` + `ClassifyWarningReply`) | Enabled |
@@ -64,12 +64,17 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 ## Client-Side Tool Calling
 
-When OpenAI `tools[]` are provided, the plugin injects the client tool contract at the top of the prompt and translates tool invocations into OpenAI `tool_calls` with `finish_reason: "tool_calls"`:
+ACP registers the effective `tools[]` catalog with `agy` through `cliproxy-antigravity-mcp` over stdio. Equivalent catalogs reuse registrations within a worker. The helper declares tools; the client executes validated OpenAI `tool_calls` and returns results in the next request. Unknown names, undeclared arguments and simulated results are rejected. Keep the helper on PATH.
 
-- **`<function_calls>` protocol**: the model emits an internal leading `<function_calls>` block containing `<invoke name="...">` and `<parameter name="...">value</parameter>` entries; the client API receives standard OpenAI JSON `tool_calls` (always serializing `index`, including `0` for strict streaming clients). Prior assistant `tool_calls` are replayed in `<function_calls>` format (falling back to verbatim JSON if arguments are undecodable).
-- **Schema-aware parameter validation**: parameter names must be declared in the tool's `parameters.properties` and appear at most once per call. Top-level `type`, `enum`, `const`, `anyOf`, `oneOf`, and `allOf` constraints determine whether values decode as JSON scalars/containers or stay verbatim strings. If a complete JSON object or array parameter matching a container-only declared schema is missing its `</parameter>` end tag before the next parameter or `</invoke>`, the parser recovers it; free text, truncated JSON, wrong container kinds, duplicate/undeclared parameters, or invalid non-string values still cause a recognizable leading `<function_calls><invoke ...>` attempt to fail atomically with HTTP `502` `invalid_tool_call` (reason-only log, no raw arguments exposed). When a leading client tool-call block is followed by a simulated bridge turn (for example, a `role=tool` transcript header inside `<USER_REQUEST>`), the plugin rejects the entire reply rather than treating the model's claimed result as text or forwarding the original calls. Ordinary prose and closed examples followed by explanatory text remain plain text. Parameter tags are reserved (literal `</parameter>` cannot be escaped inside a value). At most one leading and one trailing line break (`LF` or `CRLF`) is trimmed from each value.
-- **`tool_choice` support**: validates `auto`, `none`, `required`, and `{"type":"function","function":{"name":...}}` (returning HTTP `400` on invalid values or undeclared functions). `none` omits tool declarations and disables tool extraction; `required` and named function selection inject per-turn prompt directives (`function` restricts extraction to that tool) while keeping `acp-fat` session reuse stable across `tool_choice` changes.
-- **Streaming prefix buffering & reconciliation**: `ToolStreamFilter` holds leading text while it may start a `<function_calls>` (or legacy ```` ```tool_calls ````) wrapper and reconciles the terminal response against held or delivered text.
+## Images
+
+Set `mode: acp` (or `acp-fat`) and `image_generation_enabled: true`. Send JSON to `POST /v1/images/generations`:
+
+```json
+{"model":"nano-banana","prompt":"A watercolor of a mountain lake","n":1,"output_format":"png"}
+```
+
+For `POST /v1/images/edits`, include one to four reference images and an optional `mask`. Use multipart `image` or `image[]` files, or JSON `images` with base64 data URLs or HTTPS URLs. Each output runs in a fresh ACP session without client MCP bindings. Requests share the overall timeout across outputs. The response contains `data[].b64_json` (PNG or JPEG). Streaming is unsupported. Request 1–4 outputs; each can consume quota.
 
 ## Web Search (`search_web`)
 

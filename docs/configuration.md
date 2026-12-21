@@ -35,6 +35,10 @@ plugins:
       acp_reference_repeated_results: false # reference identical large text tool results in replays
       acp_repair_jsx_spaces: false   # locally correct unescaped JSX space expressions in tool JSON
       acp_cache_metrics_file: ""     # optional content-free JSONL cache/session metrics
+      empty_response_repair_attempts: 1
+      image_generation_enabled: false
+      image_max_concurrency: 2
+      image_coordinator_model: ""
       tool_call_repair_attempts: 1   # ACP only; same-session correction turns for rejected tool calls (0-5)
       mode: "print"                  # print | acp | acp-thin | acp-fat (acp aliases acp-thin)
       acp_max_workers: 0             # 0 = unlimited; > 0 soft-caps resident workers with LRU idle eviction
@@ -85,6 +89,10 @@ plugins:
 | `acp_session_idle_ttl` | `30m` | Idle TTL for cached ACP sessions on requests declaring `tools[]` (`10s`–`168h`). Checked on both lookup and insertion. |
 | `acp_oneshot_session_ttl` | `30m` | Idle TTL for cached ACP sessions on tool-less turns (`10s`–`168h`). |
 | `acp_session_cache_size` | `256` | Maximum in-memory cached ACP sessions before LRU eviction (`16`–`10000`). Lowering it trims excess sessions immediately. |
+| `empty_response_repair_attempts` | `1` | ACP continuations after an empty `end_turn` (0–5). Uses the same session and deadline, consumes quota and adds usage across turns. Skips staged prompts, web search and tool or permission activity. |
+| `image_generation_enabled` | `false` | Advertise `nano-banana` and enable [image requests](modes-and-features.md#images) in ACP modes. |
+| `image_max_concurrency` | `2` | Concurrent image requests across accounts (1–16; 0 selects 2). |
+| `image_coordinator_model` | empty | Model directing `image-generator`. Empty prefers a lightweight available model. |
 | `tool_call_repair_attempts` | `1` | ACP only (0–5). Extra same-session turns for rejected tool calls before any answer text or calls have been sent; uses the original request timeout. Only a parsed tool call can replace the rejected reply, and additional turns can incur token charges. `0` disables repair. |
 | `acp_max_workers` | `0` | Optional soft cap on resident `agy acp` processes across accounts; idle workers are evicted least-recently-used first while busy workers keep running (`0` = unlimited). |
 | `strip_client_metadata` | `false` | Opt-in removal of standalone `x-anthropic-billing-header:`, `anthropic-version:`, and `anthropic-beta:` lines from `system` and `developer` messages across `print`, `acp` / `acp-thin`, `acp-fat` (including affinity fingerprints), and `count_tokens`. User messages are never modified. |

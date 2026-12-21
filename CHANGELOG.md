@@ -2,7 +2,17 @@
 
 All notable changes to this project will be documented here.
 
-## [Unreleased]
+## [0.17.0] - 2026-12-22
+
+### Added
+
+- Opt-in `nano-banana` image generation and editing in ACP modes (#105).
+- Native ACP client tools via the bundled `cliproxy-antigravity-mcp` helper. Put it on PATH. Workers reuse equivalent tool registrations. Print mode rejects client tools with HTTP 400.
+
+### Fixed
+
+- Continue empty ACP replies once by default and classify executor idle timeout banners as retryable HTTP 504 (#104). Tool correction has a separate budget, now one attempt by default.
+- Encode ABI v2 streaming payloads as bytes and quota values as floats. Match Gemini quota labels to native model IDs.
 
 - Align with CLIProxyAPI v8.1.35: classify MONETIZATION_DENIED as account billing and reserve host.model.catalog (ABI v2 method 23). Keep schema v13 (v12 fallback) because session binding is not implemented.
 
