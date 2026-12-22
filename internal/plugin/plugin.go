@@ -532,7 +532,7 @@ func PluginRegistrationFor(schemaVersion uint32) pluginabi.Registration {
 			Name:             "CLIProxy Antigravity",
 			Version:          config.Version,
 			Author:           "adeebahmad01 and contributors",
-			GitHubRepository: "https://github.com/adeebahmad01/cliproxy-antigravity",
+			GitHubRepository: "https://github.com/moraxyc/cliproxy-antigravity",
 			ConfigFields: []pluginabi.ConfigField{
 				{Name: "binary_path", Type: pluginabi.ConfigFieldTypeString, Default: defaults.BinaryPath, Description: "Path or command name for the official Antigravity CLI (default: agy)."},
 				{Name: "workdir", Type: pluginabi.ConfigFieldTypeString, Default: defaults.Workdir, Description: "Working directory used when agy executes requests."},
