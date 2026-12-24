@@ -40,7 +40,7 @@ Google Antigravity
 
 ## Requirements
 
-- **CLIProxyAPI v8** with dynamic-library plugin support (aligned with `v8.1.35`, negotiating plugin schema up to `v13` with `v12` fallback for versionless hosts; host schema v14–v16 session-binding capabilities are not adopted by this plugin; exports native plugin ABI v2 with the v1 table kept for older hosts; Linux `no-plugin` builds cannot load dynamic plugins)
+- **CLIProxyAPI v8** with dynamic-library plugin support (aligned with `v8.1.37`, negotiating plugin schema up to `v13` with `v12` fallback for versionless hosts; host schema v14–v16 session-binding capabilities are not adopted by this plugin; exports native plugin ABI v2 with the v1 table kept for older hosts; Linux `no-plugin` builds cannot load dynamic plugins)
 - **Official Antigravity CLI** installed and reachable as `agy` (`agy.exe` on Windows), or configured via `binary_path` (supports unified OAuth state from `agy` `1.5.30+` as well as legacy logins)
 - **At least one signed-in `agy` account** (see [Accounts & Quotas](docs/accounts-and-quotas.md))
 - Supported platforms: **Linux** (`amd64`, `arm64`), **macOS** (`amd64`, `arm64`), **Windows** (`amd64`, `arm64`)

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented here.
 
+## [Unreleased]
+
+### Changed
+
+- Align documented host baseline with CLIProxyAPI `v8.1.37`. Keep schema negotiation capped at `v13` (`v12` fallback) and ABI v2 unchanged because `sdk/pluginapi`, `internal/pluginhost`, error classification, and Claude 5.x / Gemini model capability rules require no contract changes.
+
 ## [0.17.0] - 2026-12-22
 
 ### Added
