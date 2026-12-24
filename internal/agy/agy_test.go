@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -248,6 +249,26 @@ func TestAgyArgsClaudeOmitsEffort(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Args() = %#v, want %#v", got, want)
+	}
+}
+
+func TestAgyArgsDenyNativeTools(t *testing.T) {
+	cfg := config.Default()
+	cfg.DenyNativeTools = true
+	args := strings.Join(Args(cfg, agytypes.Options{}), " ")
+	if !strings.Contains(args, `--settings {"permissions":{"deny":["command(*)","write_file(*)","mcp(*)","execute_url(*)"]}}`) {
+		t.Fatalf("expected deny settings, got %s", args)
+	}
+	if args := strings.Join(Args(cfg, agytypes.Options{WebSearch: true}), " "); !strings.Contains(args, "execute_url(*)") {
+		t.Fatalf("web search turns must still deny URL fetching, got %s", args)
+	}
+	cfg.DangerouslySkipPermissions = true
+	if args := strings.Join(Args(cfg, agytypes.Options{}), " "); strings.Contains(args, "--settings") {
+		t.Fatalf("skipped permissions need no deny list, got %s", args)
+	}
+	cfg = config.Default()
+	if args := strings.Join(Args(cfg, agytypes.Options{}), " "); strings.Contains(args, "--settings") {
+		t.Fatalf("deny list must be opt-in, got %s", args)
 	}
 }
 

@@ -15,6 +15,7 @@ plugins:
       workdir: "/absolute/path/to/your/workspace"
       print_timeout: "30m"
       dangerously_skip_permissions: false
+      deny_native_tools: false       # print-routed runs only; replaces settings.json permissions.deny for the run
       sandbox: false
       reasoning_effort: "high"       # low | medium | high | xhigh | max
       limits_tracking: true
@@ -64,6 +65,7 @@ plugins:
 | `workdir` | empty | Working directory passed to `agy` (supports `~` expansion). Required for ACP prompt/media staging and scoped image cache. |
 | `print_timeout` | `30m` | Duration passed to `--print-timeout` (also bounds `agy` execution timeout). |
 | `dangerously_skip_permissions` | `false` | Passes `--dangerously-skip-permissions` to auto-approve `agy` tool permission prompts. Keep `false` unless intended. |
+| `deny_native_tools` | `false` | Print-routed runs only (`mode: print`, and `mode: acp` turns routed to print such as `conversation_id` continuations or current-turn video), ignored when `dangerously_skip_permissions` is set. Passes `--settings` with a `permissions.deny` list for `agy`'s shell, file-write, MCP, and URL-fetch tools on every turn including web-search turns so a stray native call returns a tool error the model can recover from instead of cancelling the turn. `permissions.allow` from `settings.json` still applies, while this list replaces `permissions.deny` for the run. Requires an `agy` build supporting `--settings` (tested on 1.5.30). |
 | `sandbox` | `false` | Passes `--sandbox` to `agy`. |
 | `reasoning_effort` | empty | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Alias: `effort`. Empty uses per-model defaults. |
 | `limits_tracking` | `true` | Tracks Antigravity usage limits via `agy usage --json` (falling back to `/usage` on older CLI builds; consumes no tokens). |

@@ -51,15 +51,18 @@ type Config struct {
 	PrintTimeout               string
 	DangerouslySkipPermissions bool
 	Sandbox                    bool
-	DefaultReasoningEffort     string
-	LimitsTracking             bool
-	LimitsRefreshInterval      string
-	EnforceLimits              bool
-	AutoDisableTOS             bool
-	AutoDisableInvalidLicense  bool
-	ModelAPIMaxRetries         int
-	ModelAPIMaxRetriesSet      bool
-	AccountsDir                string
+	// DenyNativeTools passes print-mode agy a --settings deny list for its
+	// side-effecting native tools when permissions are not skipped.
+	DenyNativeTools           bool
+	DefaultReasoningEffort    string
+	LimitsTracking            bool
+	LimitsRefreshInterval     string
+	EnforceLimits             bool
+	AutoDisableTOS            bool
+	AutoDisableInvalidLicense bool
+	ModelAPIMaxRetries        int
+	ModelAPIMaxRetriesSet     bool
+	AccountsDir               string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error", or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
 	// inline prompt truncation cliff); set to 0 to disable.

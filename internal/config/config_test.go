@@ -428,6 +428,19 @@ func TestParseMaxPromptActionTrim(t *testing.T) {
 	}
 }
 
+func TestParseDenyNativeTools(t *testing.T) {
+	if Default().DenyNativeTools {
+		t.Fatal("deny_native_tools must default to false")
+	}
+	cfg, err := Parse([]byte("deny_native_tools: true\n"))
+	if err != nil || !cfg.DenyNativeTools {
+		t.Fatalf("got %v %v", cfg.DenyNativeTools, err)
+	}
+	if _, err := Parse([]byte("deny_native_tools: maybe\n")); err == nil {
+		t.Fatal("expected an error for a non-boolean value")
+	}
+}
+
 func TestParseStripClientMetadata(t *testing.T) {
 	if Default().StripClientMetadata {
 		t.Fatal("strip_client_metadata must default to false")

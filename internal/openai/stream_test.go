@@ -32,6 +32,41 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 	}
 }
 
+func TestEmptyPrintResponseErrorVariants(t *testing.T) {
+	cases := []struct {
+		name   string
+		staged int
+		denied []agytypes.DeniedAction
+		on     bool
+		want   []string
+		reject []string
+	}{
+		{name: "no denial, not staged", want: []string{"executed its own tools"}},
+		{name: "no denial, staged", staged: 10, want: []string{"may have blocked reading the staged temp file"}},
+		{name: "read denied, staged", staged: 10, denied: []agytypes.DeniedAction{{Action: "read_file", DisplayName: "Read"}}, want: []string{"Read (read_file)", "if the denied read was the staged prompt"}, reject: []string{"deny_native_tools"}},
+		{name: "command denied, staged", staged: 10, denied: []agytypes.DeniedAction{{Action: "command", DisplayName: "Bash"}}, want: []string{"Bash (command)", "deny_native_tools", "replaces the deny rules"}, reject: []string{"staged prompt file", "staged temp file"}},
+		{name: "read denied, unstaged", denied: []agytypes.DeniedAction{{Action: "read_file", DisplayName: "Read"}}, want: []string{"Read (read_file)"}, reject: []string{"staging"}},
+		{name: "option already on", denied: []agytypes.DeniedAction{{Action: "execute_url"}}, on: true, want: []string{"execute_url"}, reject: []string{"deny_native_tools"}},
+	}
+	for _, tc := range cases {
+		var pe *pluginabi.Error
+		err := EmptyPrintResponseError(tc.staged, tc.denied, tc.on)
+		if !errors.As(err, &pe) || pe.Code != "empty_assistant_response" || !pe.Retryable {
+			t.Fatalf("%s: got %#v", tc.name, err)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(pe.Message, w) {
+				t.Fatalf("%s: missing %q in %q", tc.name, w, pe.Message)
+			}
+		}
+		for _, r := range tc.reject {
+			if strings.Contains(pe.Message, r) {
+				t.Fatalf("%s: unexpected %q in %q", tc.name, r, pe.Message)
+			}
+		}
+	}
+}
+
 func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
 	tools := DeclaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"search","parameters":{"properties":{"query":{"type":"string"}}}}}]}`))
 	raw, err := MakeChatCompletion("gemini-3.8-flash-high", tools, agytypes.Result{

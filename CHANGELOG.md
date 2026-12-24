@@ -4,6 +4,14 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `deny_native_tools` (opt-in, print-routed runs): passes `agy` a per-run `permissions.deny` list for its shell, file-write, MCP, and URL-fetch tools so an accidental native tool call returns a tool error the model can recover from instead of cancelling the turn (#107).
+
+### Fixed
+
+- An empty print-mode turn now names the native tool `agy` soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged, and suggests `deny_native_tools` only for tools that option covers (#107).
+
 ### Changed
 
 - Align documented host baseline with CLIProxyAPI `v8.1.37`. Keep schema negotiation capped at `v13` (`v12` fallback) and ABI v2 unchanged because `sdk/pluginapi`, `internal/pluginhost`, error classification, and Claude 5.x / Gemini model capability rules require no contract changes.

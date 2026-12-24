@@ -31,6 +31,9 @@ func Args(cfg config.Config, opts agytypes.Options) []string {
 	if cfg.Sandbox {
 		args = append(args, "--sandbox")
 	}
+	if DeniesNativeTools(cfg) {
+		args = append(args, "--settings", nativeToolDenySettings())
+	}
 	model := strings.TrimSpace(opts.NativeModel)
 	effort := strings.TrimSpace(opts.ReasoningEffort)
 
@@ -52,6 +55,24 @@ func Args(cfg config.Config, opts agytypes.Options) []string {
 		args = append(args, "--effort", effort)
 	}
 	return args
+}
+
+func DeniesNativeTools(cfg config.Config) bool {
+	return cfg.DenyNativeTools && !cfg.DangerouslySkipPermissions
+}
+
+// nativeToolDenySettings denies agy's side-effecting native tools for one print
+// run. Print mode cancels the whole turn when a tool needs confirmation, while an
+// explicit deny rule returns a tool error the model can recover from in the same
+// turn. agy merges the allow list from settings.json, so staged-prompt reads stay
+// allowed, but this list replaces settings.json deny rules for the run.
+func nativeToolDenySettings() string {
+	deny := make([]string, 0, len(agytypes.NativeToolDenyRules))
+	for _, action := range agytypes.NativeToolDenyRules {
+		deny = append(deny, action+"(*)")
+	}
+	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"deny": deny}})
+	return string(raw)
 }
 
 func CommandTimeout(cfg config.Config) time.Duration {

@@ -50,22 +50,43 @@ type ClientCall struct {
 	Arguments json.RawMessage
 }
 type Result struct {
-	CanContinueEmpty bool               `json:"-"`
-	NativeTools      bool               `json:"-"`
-	ClientCalls      []ClientCall       `json:"-"`
-	ClientCallError  string             `json:"-"`
-	ConversationID   string             `json:"conversation_id"`
-	Status           string             `json:"status"`
-	Response         string             `json:"response"`
-	Thinking         string             `json:"thinking,omitempty"`
-	Error            string             `json:"error"`
-	DurationSeconds  float64            `json:"duration_seconds"`
-	NumTurns         int                `json:"num_turns"`
-	Usage            Usage              `json:"usage"`
-	PromptBytes      int                `json:"-"`
-	StagedBytes      int                `json:"-"`
-	SessionPath      string             `json:"-"`
-	CacheMetrics     *CacheMetricsUsage `json:"-"`
+	CanContinueEmpty bool         `json:"-"`
+	NativeTools      bool         `json:"-"`
+	ClientCalls      []ClientCall `json:"-"`
+	ClientCallError  string       `json:"-"`
+	ConversationID   string       `json:"conversation_id"`
+	Status           string       `json:"status"`
+	Response         string       `json:"response"`
+	Thinking         string       `json:"thinking,omitempty"`
+	Error            string       `json:"error"`
+	DurationSeconds  float64      `json:"duration_seconds"`
+	NumTurns         int          `json:"num_turns"`
+	Usage            Usage        `json:"usage"`
+	// DeniedActions lists native tool calls print mode soft-denied. agy
+	// cancels the turn on the first one, so it explains an empty response.
+	DeniedActions []DeniedAction     `json:"denied_actions"`
+	PromptBytes   int                `json:"-"`
+	StagedBytes   int                `json:"-"`
+	SessionPath   string             `json:"-"`
+	CacheMetrics  *CacheMetricsUsage `json:"-"`
+}
+
+type DeniedAction struct {
+	Action      string `json:"action"`
+	DisplayName string `json:"display_name"`
+}
+
+// NativeToolDenyRules are the agy actions deny_native_tools refuses. Web search
+// turns forbid URL fetching too, so the list is the same for every turn.
+var NativeToolDenyRules = []string{"command", "write_file", "mcp", "execute_url"}
+
+func CoveredByNativeToolDeny(action string) bool {
+	for _, rule := range NativeToolDenyRules {
+		if action == rule {
+			return true
+		}
+	}
+	return false
 }
 
 type StreamEvent struct {
@@ -81,10 +102,11 @@ type StreamEvent struct {
 	Result *Result `json:"result"`
 
 	// Some older builds can emit a terminal result without an event wrapper.
-	Status   string `json:"status"`
-	Response string `json:"response"`
-	Error    string `json:"error"`
-	Usage    Usage  `json:"usage"`
+	Status        string         `json:"status"`
+	Response      string         `json:"response"`
+	Error         string         `json:"error"`
+	Usage         Usage          `json:"usage"`
+	DeniedActions []DeniedAction `json:"denied_actions"`
 }
 
 type Options struct {

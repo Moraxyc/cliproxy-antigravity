@@ -126,6 +126,76 @@ func TestPrepareAgyExecutionStagesByDefaultAndRespectsZeroDisable(t *testing.T) 
 	}
 }
 
+// Issue #106: a staged print turn that agy cancels after soft-denying a native
+// Bash call must name the denied tool, not blame the staged file read.
+func TestStagedEmptyResponseReportsDeniedNativeTool(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	useTempStagingDir(t)
+	bin := filepath.Join(t.TempDir(), "agy")
+	script := "#!/bin/sh\ncat >/dev/null 2>&1\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	SetConfig(config.Config{BinaryPath: bin, MaxPromptBytes: 4096, MaxPromptAction: config.PromptActionStage})
+	t.Cleanup(func() { SetConfig(config.Default()) })
+
+	_, err := ExecuteNonStream(stagedRequest(t, 8000))
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe.Code != "empty_assistant_response" || !pe.Retryable {
+		t.Fatalf("expected retryable empty_assistant_response, got %#v", err)
+	}
+	if !strings.Contains(pe.Message, "Bash (command)") || !strings.Contains(pe.Message, "deny_native_tools") {
+		t.Fatalf("expected the denied native tool in the message, got %q", pe.Message)
+	}
+	if strings.Contains(pe.Message, "staged temp file") {
+		t.Fatalf("must not blame the staged file read, got %q", pe.Message)
+	}
+}
+
+func TestStreamEmptyResponseReportsDeniedNativeTool(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	for _, tc := range []struct {
+		name   string
+		output string
+	}{
+		{
+			name:   "result event",
+			output: `{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}`,
+		},
+		{
+			name:   "legacy wrapperless terminal event",
+			output: `{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "agy")
+			script := "#!/bin/sh\ncat >/dev/null\ncat <<'NDJSON'\n" + tc.output + "\nNDJSON\n"
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			prevEmit, prevClose := openai.StreamEmitChunk, openai.StreamClose
+			t.Cleanup(func() { openai.StreamEmitChunk, openai.StreamClose = prevEmit, prevClose })
+			openai.StreamEmitChunk = func(string, []byte) error { return nil }
+			var closeErr error
+			openai.StreamClose = func(_ string, err error) { closeErr = err }
+			ExecuteStream(pluginabi.ExecutorRequest{StreamID: "s-denied", Model: "agy/default", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}, AgyExecution{
+				cfg:         config.Config{BinaryPath: bin, PrintTimeout: "3s"},
+				opts:        agytypes.Options{OutputFormat: "stream-json"},
+				prompt:      "hi",
+				stagedBytes: 9000,
+			})
+			var pe *pluginabi.Error
+			if !errors.As(closeErr, &pe) || pe.Code != "empty_assistant_response" || !strings.Contains(pe.Message, "Bash (command)") || strings.Contains(pe.Message, "staged temp file") {
+				t.Fatalf("expected denied-tool diagnosis, got %#v", closeErr)
+			}
+		})
+	}
+}
+
 func TestStagedEmptyResponseIncludesRemediationAndPromptHeaders(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("stub is a shell script")

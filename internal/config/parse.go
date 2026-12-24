@@ -290,6 +290,12 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: sandbox must be true or false", lineNo)
 			}
 			cfg.Sandbox = parsed
+		case "deny_native_tools":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: deny_native_tools must be true or false", lineNo)
+			}
+			cfg.DenyNativeTools = parsed
 		case "reasoning_effort", "effort":
 			effort := NormalizeEffort(value)
 			if effort == "" {

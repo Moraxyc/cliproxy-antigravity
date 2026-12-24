@@ -221,8 +221,8 @@ func ExecuteNonStream(req pluginabi.ExecutorRequest) (pluginabi.ExecutorResponse
 	payload, err := openai.MakeChatCompletionForPayload(req.Model, req.Payload, result)
 	if err != nil {
 		var pe *pluginabi.Error
-		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
-			return pluginabi.ExecutorResponse{}, openai.EmptyResponseErrorForStaged(run.stagedBytes)
+		if errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+			return pluginabi.ExecutorResponse{}, openai.EmptyPrintResponseError(run.stagedBytes, result.DeniedActions, agy.DeniesNativeTools(cfg))
 		}
 		return pluginabi.ExecutorResponse{}, err
 	}
@@ -386,7 +386,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		default:
 			if event.Status != "" {
 				rememberEntitlement(event.Error, event.Response)
-				terminal = &agytypes.Result{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
+				terminal = &agytypes.Result{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID, DeniedActions: event.DeniedActions}
 				updateConversationID(event.ConversationID)
 			}
 		}
@@ -472,11 +472,7 @@ func ExecuteStreamContext(parentCtx context.Context, req pluginabi.ExecutorReque
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
-		if run.stagedBytes > 0 {
-			out.CloseError(openai.EmptyResponseErrorForStaged(run.stagedBytes))
-		} else {
-			out.CloseError(openai.EmptyResponseError())
-		}
+		out.CloseError(openai.EmptyPrintResponseError(run.stagedBytes, terminal.DeniedActions, agy.DeniesNativeTools(cfg)))
 		return
 	}
 	if isToolCall {
