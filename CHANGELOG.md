@@ -14,7 +14,7 @@ All notable changes to this project will be documented here.
 
 ### Changed
 
-- Align documented host baseline with CLIProxyAPI `v8.1.38`. Keep schema negotiation capped at `v13` (`v12` fallback) and ABI v2 unchanged because `sdk/pluginapi`, error classification, and model capability rules have no contract changes, and the host's `internal/pluginhost` upstream target observation is transparent to this plugin.
+- Align the documented host baseline with CLIProxyAPI `v8.1.39`. The host's credential refresh and model catalog changes preserve the plugin RPC and ABI v2 contracts. Keep schema `v13` (`v12` fallback) because the plugin does not implement session binding (`v14`–`v16`).
 
 ## [0.17.0] - 2026-12-22
 
