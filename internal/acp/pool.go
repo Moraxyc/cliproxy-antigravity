@@ -170,6 +170,7 @@ func evictIdleLocked(keep string, max int) []*acpClient {
 	if overflow > len(candidates) {
 		overflow = len(candidates)
 	}
+	workerEvictions.Add(uint64(overflow))
 	for _, c := range candidates[:overflow] {
 		delete(acpPool.clients, c.key)
 		evicted = append(evicted, c)

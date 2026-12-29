@@ -33,6 +33,9 @@ type Conv struct {
 	// rejected tool batch; a lineage parks once so a repeating failure starts fresh.
 	note   string
 	parked bool
+	// fingerprint holds short hashes of the transcript that stored this session.
+	// Used only for replay diagnostics and never contains request content.
+	fingerprint transcriptFingerprint
 }
 
 // Notes for the next attempt after a rejected tool batch. Neither claims the
@@ -74,11 +77,55 @@ func newConvLRU(limit int) *simplelru.LRU[string, *Conv] {
 
 var acpConvs = struct {
 	sync.Mutex
-	lru *simplelru.LRU[string, *Conv]
-	cap int
+	lru      *simplelru.LRU[string, *Conv]
+	inFlight map[*Conv]string
+	cap      int
 }{
-	lru: newConvLRU(config.DefaultACPSessionCacheSize),
-	cap: config.DefaultACPSessionCacheSize,
+	lru:      newConvLRU(config.DefaultACPSessionCacheSize),
+	inFlight: map[*Conv]string{},
+	cap:      config.DefaultACPSessionCacheSize,
+}
+
+func setConvFingerprint(c *Conv, fp transcriptFingerprint) {
+	if c == nil {
+		return
+	}
+	acpConvs.Lock()
+	c.fingerprint = fp
+	acpConvs.Unlock()
+}
+
+func convFingerprintCopy(c *Conv) transcriptFingerprint {
+	if c == nil {
+		return transcriptFingerprint{}
+	}
+	acpConvs.Lock()
+	fp := c.fingerprint
+	acpConvs.Unlock()
+	return fp
+}
+
+func evictionReason(c *Conv) string {
+	if c != nil && c.client != nil && !c.client.alive() {
+		return "worker_lost"
+	}
+	return "session_evicted"
+}
+
+func forgetInFlightConv(c *Conv) {
+	if c == nil {
+		return
+	}
+	acpConvs.Lock()
+	delete(acpConvs.inFlight, c)
+	if c.sessionID != "" {
+		for v := range acpConvs.inFlight {
+			if v.sessionID == c.sessionID {
+				delete(acpConvs.inFlight, v)
+			}
+		}
+	}
+	acpConvs.Unlock()
 }
 
 func convAlive(c *Conv, poolGen uint64) bool {
@@ -90,7 +137,13 @@ func convAlive(c *Conv, poolGen uint64) bool {
 
 func closeEvictedConvs(evict []*Conv) {
 	for _, v := range evict {
+		forgetInFlightConv(v)
+	}
+	for _, v := range evict {
 		v := v
+		if v == nil || v.client == nil {
+			continue
+		}
 		pluginabi.SafeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
 	}
 }
@@ -124,20 +177,19 @@ func TakeConv(key string) *Conv {
 		acpConvs.lru.Remove(key)
 	}
 	evict := sweepConvsLocked(nil, now, poolGen)
-	acpConvs.Unlock()
-	if !ok || c == nil {
-		closeEvictedConvs(evict)
-		return nil
+	if ok && c != nil {
+		if c.expired(now) || !convAlive(c, poolGen) {
+			evict = append(evict, c)
+			c = nil
+		} else {
+			acpConvs.inFlight[c] = key
+		}
 	}
-	alive := convAlive(c, poolGen)
-	if alive && c.expired(now) {
-		evict = append(evict, c)
-		c = nil
+	acpConvs.Unlock()
+	for _, v := range evict {
+		rememberClosedConv(v, evictionReason(v))
 	}
 	closeEvictedConvs(evict)
-	if !alive || c == nil {
-		return nil
-	}
 	return c
 }
 
@@ -171,6 +223,9 @@ func SetConvCacheSize(limit int) {
 	syncConvLRUCapLocked(limit)
 	trimConvLRULocked(limit, &evict)
 	acpConvs.Unlock()
+	for _, v := range evict {
+		rememberClosedConv(v, evictionReason(v))
+	}
 	closeEvictedConvs(evict)
 }
 
@@ -186,25 +241,41 @@ func PutConv(key string, c *Conv) {
 	now := time.Now()
 	c.lastUsed = now
 	var evict []*Conv
+	var replaced []*Conv
 	acpConvs.Lock()
 	limit := convLimitLocked()
 	if old, ok := acpConvs.lru.Peek(key); ok && old != nil && old != c {
-		evict = append(evict, old)
+		replaced = append(replaced, old)
+	}
+	for v, k := range acpConvs.inFlight {
+		if v == c || k == key || (c.sessionID != "" && v.sessionID == c.sessionID) {
+			delete(acpConvs.inFlight, v)
+		}
 	}
 	acpConvs.lru.Add(key, c)
+	fp := c.fingerprint
 	evict = append(evict, sweepConvsLocked(c, now, poolGen)...)
 	trimConvLRULocked(limit, &evict)
 	acpConvs.Unlock()
-	closeEvictedConvs(evict)
+	forgetClosedConv(fp)
+	for _, v := range evict {
+		rememberClosedConv(v, evictionReason(v))
+	}
+	closeEvictedConvs(append(replaced, evict...))
 }
 
 // RestoreConv puts an unused conversation back unless a newer entry already replaced key.
 func RestoreConv(key string, c *Conv) {
+	if c == nil {
+		return
+	}
 	if !convAlive(c, PoolGeneration()) {
+		forgetInFlightConv(c)
 		return
 	}
 	var evict []*Conv
 	acpConvs.Lock()
+	delete(acpConvs.inFlight, c)
 	limit := convLimitLocked()
 	if existing, ok := acpConvs.lru.Peek(key); !ok || existing == nil {
 		c.lastUsed = time.Now()
@@ -221,8 +292,10 @@ func DropAllConvs() {
 	limit := acpSessionCacheSize()
 	acpConvs.Lock()
 	acpConvs.lru = newConvLRU(limit)
+	acpConvs.inFlight = map[*Conv]string{}
 	acpConvs.cap = limit
 	acpConvs.Unlock()
+	clearClosedConvs()
 }
 
 // CloseAllConvs clears the in-memory session cache and closes live sessions without stopping residents.
@@ -231,8 +304,10 @@ func CloseAllConvs() {
 	acpConvs.Lock()
 	old := acpConvs.lru.Values()
 	acpConvs.lru = newConvLRU(limit)
+	acpConvs.inFlight = map[*Conv]string{}
 	acpConvs.cap = limit
 	acpConvs.Unlock()
+	clearClosedConvs()
 	for _, v := range old {
 		v := v
 		if v != nil && v.client != nil && v.client.in != nil && v.client.alive() {

@@ -50,6 +50,9 @@ type Plan struct {
 	cfg           config.Config
 	debug         string
 	cacheMetric   string
+	lookupKey     string
+	fingerprint   transcriptFingerprint
+	replay        replayDiagnostic
 	followupSaved int
 	callbackID    string
 	mediaRefs     []string
@@ -319,6 +322,7 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		})
 	}
 	if conv != nil || resumeID != "" {
+		plan.lookupKey = key
 		note := ""
 		if conv != nil {
 			note = conv.note
@@ -345,6 +349,8 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 			return plan, nil
 		}
 	}
+	plan.fingerprint = fingerprintTranscript(plan.scope, cfg.AccountHome, cfg.Workdir, opts, plan.tools, chatReq.Messages[:last+1], true)
+	plan.replay = classifyReplayMiss(plan.fingerprint)
 	if tc.Mode == "none" {
 		plan.tools = nil
 	}
@@ -452,6 +458,9 @@ func (p *Plan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []
 	}
 	history := append(append([]openai.Message(nil), p.messages...), assistant)
 	key := ConvKey(p.scope, p.tools, history)
+	fp := fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history, true)
+	setConvFingerprint(conv, fp)
+	forgetClosedConv(fp)
 	if p.debug != "" {
 		convDebug(p.debug, map[string]any{
 			"event": "store", "profile": config.ModeACPFat, "key": key[:12],

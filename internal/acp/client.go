@@ -128,6 +128,8 @@ func (m acpModelSet) has(id string) bool {
 	return false
 }
 
+var errACPWorkerExited = errors.New("agy acp exited")
+
 type acpClient struct {
 	manifestMu sync.Mutex
 	manifests  map[string]stagedManifest
@@ -344,7 +346,7 @@ func (c *acpClient) shutdown(reason error) {
 func (c *acpClient) markDead(reason error) {
 	c.deadOnce.Do(func() {
 		if reason == nil {
-			reason = errors.New("agy acp exited")
+			reason = errACPWorkerExited
 		}
 		c.deadErr = reason
 		close(c.dead)
@@ -383,7 +385,7 @@ func (c *acpClient) readLoop(out io.Reader) {
 		if r := recover(); r != nil {
 			log.Printf("cliproxy-antigravity: acp reader panic: %v", r)
 		}
-		c.markDead(errors.New("agy acp exited"))
+		c.markDead(errACPWorkerExited)
 		// agy spawns a language-server child in its process group; reap the whole group.
 		proc.KillProcessTree(c.cmd)
 		_ = c.cmd.Wait()

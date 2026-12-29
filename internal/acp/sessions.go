@@ -30,6 +30,9 @@ const (
 type savedACPSession struct {
 	SessionID string    `json:"session_id"`
 	Saved     time.Time `json:"saved"`
+	// Active marks a checkpoint written while a turn is in progress so a restart
+	// mid-turn can still resume the session (bounded by acpSessionIndexTTL).
+	Active bool `json:"active,omitempty"`
 }
 
 type savedACPAffinity struct {
@@ -282,7 +285,27 @@ func (idx *persistentIndex[T]) reload() {
 }
 
 func SaveSession(key, sessionID string) {
-	acpSessionIndex.put(key, savedACPSession{SessionID: sessionID, Saved: time.Now()})
+	acpSessionIndex.put(key, savedACPSession{SessionID: sessionID, Saved: time.Now(), Active: false})
+}
+
+// SaveActiveSession checkpoints an in-flight session so a plugin restart during
+// a turn can still recover it through session/resume.
+func SaveActiveSession(key, sessionID string) {
+	if key == "" || sessionID == "" {
+		return
+	}
+	acpSessionIndex.put(key, savedACPSession{SessionID: sessionID, Saved: time.Now(), Active: true})
+}
+
+// ClearActiveSession removes any in-flight active checkpoint for sessionID once
+// a turn fails terminally and the session is closed.
+func ClearActiveSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	acpSessionIndex.removeWhere(func(v savedACPSession) bool {
+		return v.Active && v.SessionID == sessionID
+	})
 }
 
 // TakeSavedSession removes and returns the session stored under key, so two requests never

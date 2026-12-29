@@ -42,6 +42,8 @@ type thinPlan struct {
 	cfg               config.Config
 	debug             string
 	cacheMetric       string
+	fingerprint       transcriptFingerprint
+	replay            replayDiagnostic
 	followupSaved     int
 	callbackID        string
 	mediaRefs         []string
@@ -241,6 +243,8 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 			return plan, nil
 		}
 	}
+	plan.fingerprint = fingerprintTranscript(plan.scope, cfg.AccountHome, cfg.Workdir, opts, plan.tools, chatReq.Messages[:last+1], false)
+	plan.replay = classifyReplayMiss(plan.fingerprint)
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
 	}
@@ -310,6 +314,9 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 	}
 	history := append(append([]openai.Message(nil), p.messages...), assistant)
 	key := ThinConvKey(p.scope, p.tools, history)
+	fp := fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history, false)
+	setConvFingerprint(conv, fp)
+	forgetClosedConv(fp)
 	if p.debug != "" {
 		convDebug(p.debug, map[string]any{
 			"event": "store", "profile": config.ModeACPThin, "key": key[:12],
@@ -417,6 +424,7 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 	var violation *agy.StructuredTOSError
 	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || (plan.reuse != nil && sessionGone(err))) {
+		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
 		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, false, holdForRepair)
@@ -426,7 +434,11 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		if outcome == "" {
 			outcome = "fresh"
 		}
-		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow)
+		diag := plan.replay
+		if (outcome == "full_replay" || outcome == "retry_full_replay") && diag.Reason == "" {
+			diag.Reason = "lookup_miss"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow, diag)
 	}
 	if err == nil && conv != nil && (opts.HasTools && cfg.ToolCallRepairAttempts > 0 || cfg.EmptyResponseRepairAttempts > 0) {
 		restoreOpts := opts
@@ -509,7 +521,11 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 	if holdForRepair != nil {
 		holdForRepair(c)
 	}
-	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics, parked: reuse != nil && reuse.parked}, nil, false
+	nextConv := &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics, parked: reuse != nil && reuse.parked}
+	if reuse != nil {
+		nextConv.fingerprint = convFingerprintCopy(reuse)
+	}
+	return result, nextConv, nil, false
 }
 
 func executeThinNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {

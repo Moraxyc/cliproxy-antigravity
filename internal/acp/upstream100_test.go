@@ -268,8 +268,8 @@ func intPointer(v int) *int { return &v }
 
 func TestAppendACPCacheMetricRecordsSafeTurnUsage(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "lookup_reuse", &acpCacheMetricsUsage{InputTokens: intPointer(7), CachedReadTokens: intPointer(5)}, nil)
-	appendACPCacheMetric(path, "retry_full_replay", nil, nil)
+	appendACPCacheMetric(path, "lookup_reuse", &acpCacheMetricsUsage{InputTokens: intPointer(7), CachedReadTokens: intPointer(5)}, nil, replayDiagnostic{})
+	appendACPCacheMetric(path, "retry_full_replay", nil, nil, replayDiagnostic{Reason: "worker_lost"})
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -295,8 +295,8 @@ func TestAppendACPCacheMetricRecordsSafeTurnUsage(t *testing.T) {
 	if _, exists := replay["prompt_tokens"]; exists {
 		t.Fatalf("missing usage represented as zero: %#v", replay)
 	}
-	appendACPCacheMetric(t.TempDir()+"/empty.jsonl", "full_replay", &acpCacheMetricsUsage{}, nil)
-	appendACPCacheMetric(t.TempDir()+"/zero.jsonl", "fresh", &acpCacheMetricsUsage{InputTokens: intPointer(0), CachedReadTokens: intPointer(0)}, nil)
+	appendACPCacheMetric(t.TempDir()+"/empty.jsonl", "full_replay", &acpCacheMetricsUsage{}, nil, replayDiagnostic{Reason: "no_session"})
+	appendACPCacheMetric(t.TempDir()+"/zero.jsonl", "fresh", &acpCacheMetricsUsage{InputTokens: intPointer(0), CachedReadTokens: intPointer(0)}, nil, replayDiagnostic{})
 }
 
 func TestMetricsRejectPublicFileAndSymlink(t *testing.T) {
@@ -308,12 +308,12 @@ func TestMetricsRejectPublicFileAndSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(path, 0644)
-	appendACPCacheMetric(path, "fresh", nil, nil)
+	appendACPCacheMetric(path, "fresh", nil, nil, replayDiagnostic{})
 	_ = os.Chmod(path, 0600)
 	if err := os.Symlink(path, path+".link"); err != nil {
 		t.Fatal(err)
 	}
-	appendACPCacheMetric(path+".link", "fresh", nil, nil)
+	appendACPCacheMetric(path+".link", "fresh", nil, nil, replayDiagnostic{})
 	if b, err := os.ReadFile(path); err != nil || len(b) != 0 {
 		t.Fatalf("unsafe metrics write: %v", err)
 	}

@@ -316,7 +316,13 @@ func runACPStream(
 }
 
 func closeConvSession(conv *Conv) {
-	if conv != nil {
+	if conv == nil {
+		return
+	}
+	rememberClosedConv(conv, "error_reset")
+	forgetInFlightConv(conv)
+	ClearActiveSession(conv.sessionID)
+	if conv.client != nil && conv.client.in != nil {
 		pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 	}
 }

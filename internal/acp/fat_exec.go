@@ -86,6 +86,7 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	var violation *agy.StructuredTOSError
 	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
 		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
+		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
 		plan.executed = "replay"
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
@@ -96,7 +97,11 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		if outcome == "" {
 			outcome = "fresh"
 		}
-		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow)
+		diag := plan.replay
+		if (outcome == "full_replay" || outcome == "retry_full_replay") && diag.Reason == "" {
+			diag.Reason = "lookup_miss"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow, diag)
 	}
 	if err == nil && conv != nil && (opts.HasTools && cfg.ToolCallRepairAttempts > 0 || cfg.EmptyResponseRepairAttempts > 0) {
 		restoreOpts := opts
@@ -171,6 +176,9 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 		}
 	}
 
+	if plan.lookupKey != "" && (reuse != nil || resumeID != "") {
+		SaveActiveSession(plan.lookupKey, sessionID)
+	}
 	sink := c.registerWithCallback(sessionID, plan.callbackID)
 	turnCfg := cfg
 	turnCfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
@@ -187,6 +195,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 		err = ErrClientGone
 	}
 	if err != nil {
+		ClearActiveSession(sessionID)
 		c.closeSession(sessionID)
 		return result, nil, err, retryable
 	}
@@ -194,7 +203,11 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 	if holdForRepair != nil {
 		holdForRepair(c)
 	}
-	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics, parked: reuse != nil && reuse.parked}, nil, false
+	nextConv := &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics, parked: reuse != nil && reuse.parked}
+	if reuse != nil {
+		nextConv.fingerprint = convFingerprintCopy(reuse)
+	}
+	return result, nextConv, nil, false
 }
 
 func executeFatNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
