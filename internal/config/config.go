@@ -31,6 +31,8 @@ const (
 	ModeACPThin                = "acp-thin"
 	ModeACPFat                 = "acp-fat"
 	ModePrint                  = "print"
+	ToolProtocolNative         = "native"
+	ToolProtocolXML            = "xml"
 	PromptActionStage          = "stage"
 	PromptActionError          = "error"
 	PromptActionTrim           = "trim"
@@ -74,6 +76,7 @@ type Config struct {
 	StreamKeepaliveInterval     string
 	ACPDeferStreamStart         bool
 	Mode                        string
+	ACPToolProtocol             string
 	ACPStreamGracePeriod        time.Duration
 	ACPFirstResponseTimeout     time.Duration
 	ACPSmallPromptTimeout       time.Duration
@@ -109,6 +112,7 @@ func Default() Config {
 		MaxPromptAction:             PromptActionStage,
 		StreamKeepaliveInterval:     DefaultStreamKeepalive,
 		Mode:                        ModePrint,
+		ACPToolProtocol:             ToolProtocolNative,
 		ACPSessionIdleTTL:           DefaultACPSessionIdleTTL,
 		ACPOneShotSessionTTL:        DefaultACPSessionIdleTTL,
 		ACPSessionCacheSize:         DefaultACPSessionCacheSize,
@@ -140,6 +144,20 @@ func (c Config) IsACPThin() bool {
 
 func (c Config) IsACPFat() bool {
 	return c.EffectiveMode() == ModeACPFat
+}
+
+// EffectiveACPToolProtocol normalizes acp_tool_protocol; defaults to native.
+func (c Config) EffectiveACPToolProtocol() string {
+	switch strings.ToLower(strings.TrimSpace(c.ACPToolProtocol)) {
+	case ToolProtocolXML:
+		return ToolProtocolXML
+	default:
+		return ToolProtocolNative
+	}
+}
+
+func (c Config) UseNativeMCPTools() bool {
+	return c.EffectiveACPToolProtocol() == ToolProtocolNative
 }
 
 // ACPSettingsChanged reports a change that running resident agy processes cannot pick up.

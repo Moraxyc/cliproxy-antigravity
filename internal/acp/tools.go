@@ -14,6 +14,9 @@ import (
 )
 
 func prepareBinding(cfg config.Config, payload []byte, req *openai.CompletionRequest) (*toolBinding, error) {
+	if !cfg.UseNativeMCPTools() {
+		return nil, nil
+	}
 	specs := openai.EffectiveTools(payload)
 	if len(specs) == 0 {
 		return nil, nil

@@ -384,7 +384,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {
 			p.stagedPaths = append(p.stagedPaths, path)
 			stagedBytes = len(staged)
-			text = FollowUpHandoffPromptWithSearch(path, staged, allowToolsFollow, p.chatReq.WebSearch, media.PathsFromBlocks(attachments)...)
+			text = FollowUpHandoffPromptForProtocol(path, staged, allowToolsFollow, p.binding != nil, p.chatReq.WebSearch, media.PathsFromBlocks(attachments)...)
 		} else {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
 		}

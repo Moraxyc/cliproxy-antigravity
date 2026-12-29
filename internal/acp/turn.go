@@ -17,6 +17,11 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
+// acpPermissionCancelDelay waits briefly for agy's own CancelCascadeInvocation
+// triggered by the rejected permission before sending a fallback session/cancel,
+// avoiding concurrent ForceStopCascadeTree races on agy >= 1.6.
+var acpPermissionCancelDelay = 500 * time.Millisecond
+
 var (
 	ErrClientGone         = errors.New("client stream closed")
 	errACPCancelConfirmed = errors.New("ACP confirmed cancellation before answer text")
@@ -167,7 +172,20 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	if len(bindings) > 0 {
 		batch.binding = bindings[0]
 	}
+	var fallbackCancelTimer *time.Timer
+	var fallbackCancel <-chan time.Time
+	var drainTimeoutTimer *time.Timer
 	var drainTimeout <-chan time.Time
+	toolIntercepted := false
+	turnFinished := false
+	defer func() {
+		if fallbackCancelTimer != nil {
+			fallbackCancelTimer.Stop()
+		}
+		if drainTimeoutTimer != nil {
+			drainTimeoutTimer.Stop()
+		}
+	}()
 	cancelTurn := func() error {
 		// Never send cancel ahead of the prompt on a busy worker.
 		select {
@@ -204,9 +222,12 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				}
 			case "tool_call", "tool_call_update", "permission":
 				sawToolCall = true
-				if batch.add(u) && u.Kind == "permission" && drainTimeout == nil && ctx.Err() == nil {
-					c.notify("session/cancel", map[string]any{"sessionId": sessionID})
-					drainTimeout = time.After(acpCancelGrace)
+				if batch.add(u) && u.Kind == "permission" && !toolIntercepted && ctx.Err() == nil {
+					toolIntercepted = true
+					if !turnFinished {
+						fallbackCancelTimer = time.NewTimer(acpPermissionCancelDelay)
+						fallbackCancel = fallbackCancelTimer.C
+					}
 				}
 			case "agent_thought_chunk":
 				if u.Text == "" || !captureThought {
@@ -232,7 +253,20 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	var out acpPromptOutcome
 	for {
 		select {
+		case <-fallbackCancel:
+			fallbackCancel = nil
+			select {
+			case out = <-done:
+			default:
+				if ctx.Err() == nil {
+					c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+					drainTimeoutTimer = time.NewTimer(acpCancelGrace)
+					drainTimeout = drainTimeoutTimer.C
+				}
+				continue
+			}
 		case <-drainTimeout:
+			drainTimeout = nil
 			select {
 			case out = <-done:
 			default:
@@ -287,6 +321,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			}
 			return agytypes.Result{}, agy.ClassifyError(errCtx, ""), false
 		}
+		turnFinished = true
 		if err := handle(sink.drain()); err != nil {
 			return agytypes.Result{}, ErrClientGone, false
 		}
@@ -323,7 +358,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				return agytypes.Result{}, agy.ClassifyError(err, ""), false
 			}
 		}
-		if res.StopReason == "cancelled" && !(batch.active() && drainTimeout != nil) {
+		if res.StopReason == "cancelled" && !(batch.active() && toolIntercepted) {
 			return agytypes.Result{}, pluginabi.NewRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
 		}
 		if res.StopReason == "refusal" {

@@ -377,6 +377,14 @@ func Parse(raw []byte) (Config, error) {
 			default:
 				return Config{}, fmt.Errorf("line %d: mode must be print, acp, acp-thin, or acp-fat", lineNo)
 			}
+		case "acp_tool_protocol":
+			proto := strings.ToLower(value)
+			switch proto {
+			case ToolProtocolNative, ToolProtocolXML:
+				cfg.ACPToolProtocol = proto
+			default:
+				return Config{}, fmt.Errorf("line %d: acp_tool_protocol must be native or xml", lineNo)
+			}
 		case "conv_debug_file":
 			cfg.ConvDebugFile = ExpandHome(value)
 		case "acp_cache_metrics_file":

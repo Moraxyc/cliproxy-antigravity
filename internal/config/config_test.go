@@ -492,3 +492,27 @@ func TestParseAutoDisableAndModelAPIMaxRetries(t *testing.T) {
 		}
 	}
 }
+
+func TestParseACPToolProtocol(t *testing.T) {
+	def := Default()
+	if def.EffectiveACPToolProtocol() != ToolProtocolNative || !def.UseNativeMCPTools() {
+		t.Fatalf("default acp_tool_protocol = %q, want native", def.EffectiveACPToolProtocol())
+	}
+	cfgXML, err := Parse([]byte("acp_tool_protocol: XML\n"))
+	if err != nil {
+		t.Fatalf("Parse xml: %v", err)
+	}
+	if cfgXML.EffectiveACPToolProtocol() != ToolProtocolXML || cfgXML.UseNativeMCPTools() {
+		t.Fatalf("xml config = %q, want xml", cfgXML.EffectiveACPToolProtocol())
+	}
+	cfgNative, err := Parse([]byte("acp_tool_protocol: native\n"))
+	if err != nil {
+		t.Fatalf("Parse native: %v", err)
+	}
+	if cfgNative.EffectiveACPToolProtocol() != ToolProtocolNative || !cfgNative.UseNativeMCPTools() {
+		t.Fatalf("native config = %q, want native", cfgNative.EffectiveACPToolProtocol())
+	}
+	if _, err := Parse([]byte("acp_tool_protocol: json\n")); err == nil {
+		t.Fatal("expected invalid acp_tool_protocol to fail")
+	}
+}

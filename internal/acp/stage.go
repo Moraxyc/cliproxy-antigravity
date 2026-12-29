@@ -117,6 +117,10 @@ func RemoveStagedPrompt(cfg config.Config, path string) {
 }
 
 func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, webSearch bool, mediaPaths ...string) string {
+	return FollowUpHandoffPromptForProtocol(path, staged, hasTools, true, webSearch, mediaPaths...)
+}
+
+func FollowUpHandoffPromptForProtocol(path, staged string, hasTools, nativeTools, webSearch bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the client's next messages (%d bytes) are stored in the file %s .\n", len(staged), path)
 	b.WriteString("For this turn only, the bridge wrote this file, overriding the earlier rule against reading files.\n")
@@ -126,7 +130,11 @@ func FollowUpHandoffPromptWithSearch(path, staged string, hasTools, webSearch bo
 	}
 	b.WriteString("This file continues this conversation: treat its messages as if they had been sent inline, then answer the latest user request.\n")
 	if hasTools {
-		b.WriteString(openai.NativeReminder)
+		if nativeTools {
+			b.WriteString(openai.NativeReminder)
+		} else {
+			b.WriteString("When a client tool call is required, reply ONLY with the <function_calls> block instructed earlier.\n")
+		}
 	}
 	b.WriteString(openai.HandoffHostBoundaryWithSearch(hasTools, len(mediaPaths) > 0, webSearch))
 	return b.String()

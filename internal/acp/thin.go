@@ -80,7 +80,7 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool, me
 	p.staged = append(p.staged, path)
 	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
 	if followUp {
-		return FollowUpHandoffPromptWithSearch(path, staged, hasTools, p.chatReq.WebSearch, mediaPaths...), len(staged), nil
+		return FollowUpHandoffPromptForProtocol(path, staged, hasTools, p.binding != nil, p.chatReq.WebSearch, mediaPaths...), len(staged), nil
 	}
 	return openai.FileHandoffPromptWithSearch(path, staged, hasTools, p.chatReq.WebSearch, mediaPaths...), len(staged), nil
 }
