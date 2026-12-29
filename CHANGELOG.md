@@ -4,17 +4,27 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
 ### Added
 
 - `deny_native_tools` (opt-in, print-routed runs): passes `agy` a per-run `permissions.deny` list for its shell, file-write, MCP, and URL-fetch tools so an accidental native tool call returns a tool error the model can recover from instead of cancelling the turn (#107).
-
-### Fixed
-
-- An empty print-mode turn now names the native tool `agy` soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged, and suggests `deny_native_tools` only for tools that option covers (#107).
+- `skills/cpa-image-gen`: stdlib-only agent skill for generating and editing raster images through a CPA server's `nano-banana` endpoint (#112).
+- Keep the ACP session once per lineage after a rejected client tool batch across `acp-thin` and `acp-fat`, so exact retries, partial-text continuations, and client failure notices (`failure_reuse` / `failure_notice_reuse`) reuse the warm session instead of replaying full history (#110).
+- Cache replay miss diagnostics (`worker_evictions`, `replay_reason`, `divergence`, `divergence_index`, `divergence_hash`) in `acp_cache_metrics_file` and `active` in-flight checkpoints in `acp-sessions.json` (#110).
 
 ### Changed
 
-- Align the documented host baseline with CLIProxyAPI `v8.1.40`. Host credential `last_refresh` and pool cooldown updates preserve the plugin RPC and ABI v2 contracts. Keep schema `v13` (`v12` fallback) because the plugin does not implement session binding (`v14`–`v16`).
+- Rejected ACP client tool calls now return HTTP `422` (`invalid_tool_call`) instead of `502`, avoiding host credential cooldowns and cross-account retries on malformed tool output (#110).
+- Reported ACP `usage` covers only the newest turn, excluding hidden empty-continuation and tool-repair turns from client quota/cost accounting while logging cumulative usage when `acp_cache_metrics_file` is enabled (#110).
+- Align the documented host baseline with CLIProxyAPI `v8.1.40`. Host credential `last_refresh` and pool cooldown updates preserve the plugin RPC and ABI v2 contracts. Keep schema `v13` (`v12` fallback) because the plugin does not implement session binding (`v14`–`v16`). Upstream XML-only tool recovery options (`acp_recovery_timeout`, `acp_repair_parameter_tags`) and `acp_session_index_file` are omitted because this fork uses native MCP client tools and `acp-sessions.json`.
+
+### Fixed
+
+- Wait up to 5 seconds (`acpSettleWindow`) before stopping a worker that just finished a turn on eviction, reload, or shutdown so `agy` finishes persisting turns for `session/resume` (#110).
+- Image generation quota exhaustion from `image-generator` (text or RPC error) now returns retryable HTTP `429` `agy_rate_limit` with `retry_after_seconds=0` (model-scoped, no internal retry, no account-wide cooldown), and upstream capacity errors return retryable HTTP `503` `agy_service_unavailable` (#110).
+- Match plural `resets after` duration hints alongside `reset after` and `resets in` (#110).
+- An empty print-mode turn now names the native tool `agy` soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged, and suggests `deny_native_tools` only for tools that option covers (#107).
 
 ## [0.17.0] - 2026-12-22
 
