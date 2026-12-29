@@ -9,8 +9,7 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
-const legacyNoReadPreamble = "You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n" +
-	"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
+const legacyNoReadPreamble = "Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
 	"You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 
 func TestRequestsWebSearch(t *testing.T) {

@@ -280,7 +280,7 @@ func WriteReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []
 		b.WriteByte('\n')
 		return
 	}
-	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response. If a read still reports a partial read, continue it with the ByteOffset it names. ")
+	b.WriteString("Read exactly that one file in full before answering using the read_file ranges below. If a read still reports a partial read, continue from the ByteOffset it names. ")
 	b.WriteString(mediaTail)
 	b.WriteByte('\n')
 	for _, c := range chunks {

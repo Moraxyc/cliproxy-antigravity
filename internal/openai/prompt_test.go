@@ -526,7 +526,7 @@ func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
 	}
 	handoff := FileHandoffPromptWithSearch("/tmp/p.txt", text, true, false)
-	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
+	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || strings.Contains(handoff, "in parallel") {
 		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
 	}
 	splitHandoff := FileHandoffPromptSystemSplitWithSearch("/tmp/p.txt", text, true, false, "/tmp/media.pdf")

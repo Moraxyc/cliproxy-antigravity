@@ -238,7 +238,6 @@ func RenderChatPromptWithLayout(req CompletionRequest, convID, workdir string, s
 		hasMedia := len(mediaPaths) > 0
 		var b strings.Builder
 		if convID == "" {
-			b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 			b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
 			b.WriteString(ReadPolicyWithSearch(staged, hasTools, hasMedia, req.WebSearch))
 		} else if hasMedia {
@@ -401,7 +400,6 @@ func RenderChatPromptSplitWithLayout(req CompletionRequest, workdir string, atta
 	}
 
 	var sysB strings.Builder
-	sysB.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 	sysB.WriteString("Follow the system and developer instructions below, then answer the latest user request. Return only the assistant response.\n")
 	sysB.WriteString(HybridReadPolicyWithSearch(hasTools, hasResourceLinks(attachments), req.WebSearch))
 	if hasTools {
