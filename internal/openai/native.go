@@ -3,6 +3,7 @@ package openai
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/agytypes"
@@ -49,7 +50,8 @@ func ResultCalls(r agytypes.Result, tools []json.RawMessage) ([]ToolCall, bool, 
 		return DecodeToolReply(r.Response, tools)
 	}
 	if r.ClientCallError != "" {
-		return nil, false, pluginabi.NewError("invalid_tool_call", "Invalid client tool call: "+r.ClientCallError, 502)
+		// A malformed tool call is not an account outage; CLIProxyAPI cools credentials on 502.
+		return nil, false, pluginabi.NewError("invalid_tool_call", "Invalid client tool call: "+r.ClientCallError, http.StatusUnprocessableEntity)
 	}
 	var calls []ToolCall
 	for i, c := range r.ClientCalls {

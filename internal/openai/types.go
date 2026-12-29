@@ -323,6 +323,7 @@ func MakeChatCompletion(requestedModel string, tools []json.RawMessage, result a
 }
 
 func OpenAIUsage(usage agytypes.Usage) map[string]any {
+	usage = usage.Reported()
 	total := usage.TotalTokens
 	if total == 0 {
 		total = usage.InputTokens + usage.OutputTokens

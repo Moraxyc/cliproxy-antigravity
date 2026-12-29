@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -381,6 +382,9 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 			next, session, err, _ := runThinOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, false, nil)
 			return next, session, err
 		})
+	}
+	if u := result.Usage; cfg.ACPCacheMetricsFile != "" && u.Latest != nil {
+		log.Printf("cliproxy-antigravity: ACP cumulative usage prompt_tokens=%d cached_tokens=%d output_tokens=%d thinking_tokens=%d latest_prompt_tokens=%d", u.InputTokens, u.CacheReadTokens, u.OutputTokens, u.ThinkingTokens, u.Latest.InputTokens)
 	}
 	if err != nil {
 		return agytypes.Result{}, nil, agy.HandleTOSFailover(cfg.AccountHome, err)

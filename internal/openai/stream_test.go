@@ -131,6 +131,29 @@ func TestMakeChatChunkIncludesConversationID(t *testing.T) {
 	}
 }
 
+func TestOpenAIUsageReportsLatestTurnOnly(t *testing.T) {
+	usage := agytypes.Usage{InputTokens: 100, OutputTokens: 10, CacheReadTokens: 80, TotalTokens: 110}
+	usage.AddTurn(agytypes.Usage{InputTokens: 120, OutputTokens: 25, ThinkingTokens: 5, CacheReadTokens: 100, TotalTokens: 145})
+	got := OpenAIUsage(usage)
+	if got["prompt_tokens"] != 120 || got["completion_tokens"] != 25 || got["total_tokens"] != 145 {
+		t.Fatalf("OpenAIUsage reported cumulative instead of latest: %#v", got)
+	}
+	if details, _ := got["prompt_tokens_details"].(map[string]any); details["cached_tokens"] != 100 {
+		t.Fatalf("cached_tokens = %#v, want 100", details)
+	}
+}
+
+func TestResultCallsReturns422OnInvalidNativeCall(t *testing.T) {
+	_, ok, err := ResultCalls(agytypes.Result{NativeTools: true, ClientCallError: "unknown_client_tool"}, nil)
+	if ok || err == nil {
+		t.Fatalf("expected error, got ok=%v err=%v", ok, err)
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != "invalid_tool_call" || pe.HTTPStatus != http.StatusUnprocessableEntity {
+		t.Fatalf("got %s/%d, want invalid_tool_call/422", pe.Code, pe.HTTPStatus)
+	}
+}
+
 func TestMakeChatUsageChunkHasEmptyChoices(t *testing.T) {
 	raw := MakeChatChunk("id", 1, "agy/test", map[string]any{}, nil, map[string]any{"total_tokens": 1}, "")
 	if !json.Valid(raw) || !strings.Contains(string(raw), `"choices":[]`) {

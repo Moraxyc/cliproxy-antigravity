@@ -74,6 +74,9 @@ func TestRepairToolCall(t *testing.T) {
 		if result.Usage.InputTokens != 2 || result.Usage.OutputTokens != 4 || result.Usage.TotalTokens != 20 {
 			t.Fatalf("usage not accumulated: %+v", result.Usage)
 		}
+		if reported := result.Usage.Reported(); reported.InputTokens != 1 || reported.OutputTokens != 2 || reported.TotalTokens != 10 {
+			t.Fatalf("reported usage = %+v, want latest turn %+v", reported, usage)
+		}
 		if len(notes) != 1 || !strings.Contains(notes[0], "No tool was executed") || strings.Contains(notes[0], "line one") {
 			t.Fatalf("unsafe repair note: %q", notes)
 		}
@@ -85,8 +88,8 @@ func TestRepairToolCall(t *testing.T) {
 			calls++
 			return agytypes.Result{Response: "not a correction", Usage: usage}, conv, nil
 		})
-		if calls != 2 || err == nil || pluginabi.AsError(err).Code != "invalid_tool_call" || conv != nil {
-			t.Fatalf("expected exhausted rejection: calls=%d conv=%v err=%v", calls, conv, err)
+		if calls != 2 || err == nil || pluginabi.AsError(err).Code != "invalid_tool_call" || pluginabi.AsError(err).HTTPStatus != 422 || conv != nil {
+			t.Fatalf("expected exhausted 422 rejection: calls=%d conv=%v err=%v", calls, conv, err)
 		}
 		if result.Usage.TotalTokens != 30 {
 			t.Fatalf("usage = %+v, want 30 total", result.Usage)

@@ -39,7 +39,9 @@ func repairTurn(ctx context.Context, callbackID string, cfg config.Config, tools
 			return result, nil, agy.ClassifyError(err, "")
 		}
 		next, session, err := run(ctx, []media.PromptBlock{{"type": "text", "text": note}}, conv)
-		addUsage(&next.Usage, result.Usage)
+		usage := result.Usage
+		usage.AddTurn(next.Usage)
+		next.Usage = usage
 		if err != nil {
 			return next, session, err
 		}
@@ -107,7 +109,7 @@ func repairToolCall(ctx context.Context, callbackID string, cfg config.Config, t
 			return next, session, err
 		}
 		conv = session
-		addUsage(&usage, next.Usage)
+		usage.AddTurn(next.Usage)
 		reason = "expected_tool_call"
 		var valid bool
 		if result.NativeTools {

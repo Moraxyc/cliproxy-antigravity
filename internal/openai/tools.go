@@ -307,7 +307,7 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
 				setReason()
 				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s body_offset=%d token=%s)", reason, pos.offset, pos.token)
-				return nil, false, pluginabi.NewError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
+				return nil, false, pluginabi.NewError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusUnprocessableEntity)
 			}
 			break
 		}

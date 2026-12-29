@@ -20,11 +20,38 @@ const (
 )
 
 type Usage struct {
-	InputTokens     int `json:"input_tokens"`
-	OutputTokens    int `json:"output_tokens"`
-	ThinkingTokens  int `json:"thinking_tokens"`
-	CacheReadTokens int `json:"cache_read_tokens"`
-	TotalTokens     int `json:"total_tokens"`
+	// Retain cumulative counters internally, but report only the newest turn's
+	// usage to CLIProxyAPI so hidden ACP repair/continuation turns do not
+	// multiply prompt token accounting.
+	Latest          *Usage `json:"-"`
+	InputTokens     int    `json:"input_tokens"`
+	OutputTokens    int    `json:"output_tokens"`
+	ThinkingTokens  int    `json:"thinking_tokens"`
+	CacheReadTokens int    `json:"cache_read_tokens"`
+	TotalTokens     int    `json:"total_tokens"`
+}
+
+// AddTurn accumulates next into u while preserving the newest turn in u.Latest.
+func (u *Usage) AddTurn(next Usage) {
+	latest := next
+	if next.Latest != nil {
+		latest = *next.Latest
+	}
+	latest.Latest = nil
+	u.InputTokens += next.InputTokens
+	u.OutputTokens += next.OutputTokens
+	u.ThinkingTokens += next.ThinkingTokens
+	u.CacheReadTokens += next.CacheReadTokens
+	u.TotalTokens += next.TotalTokens
+	u.Latest = &latest
+}
+
+// Reported returns the usage exposed to CLIProxyAPI and OpenAI clients.
+func (u Usage) Reported() Usage {
+	if u.Latest != nil {
+		return *u.Latest
+	}
+	return u
 }
 
 // IncludePrintCache converts native print usage, which reports cache reads
