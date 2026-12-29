@@ -241,12 +241,14 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: %w", lineNo, err)
 			}
 			cfg.Workdir = cleaned
-		case "acp_stream_grace_period", "acp_first_response_timeout", "acp_small_prompt_timeout", "acp_inactivity_timeout":
+		case "acp_recovery_timeout", "acp_stream_grace_period", "acp_first_response_timeout", "acp_small_prompt_timeout", "acp_inactivity_timeout":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < 0 {
 				return Config{}, fmt.Errorf("line %d: %s must be a non-negative duration", lineNo, key)
 			}
 			switch key {
+			case "acp_recovery_timeout":
+				cfg.ACPRecoveryTimeout = d
 			case "acp_stream_grace_period":
 				cfg.ACPStreamGracePeriod = d
 			case "acp_small_prompt_timeout":
@@ -395,6 +397,12 @@ func Parse(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: acp_repair_jsx_spaces must be true or false", lineNo)
 			}
 			cfg.ACPRepairJSXSpaces = parsed
+		case "acp_repair_parameter_tags":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: acp_repair_parameter_tags must be true or false", lineNo)
+			}
+			cfg.ACPRepairParameterTags = parsed
 		case "acp_reference_repeated_results":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

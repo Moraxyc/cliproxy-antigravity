@@ -102,7 +102,9 @@ func TestToolTagWhitespaceAndDiagnostics(t *testing.T) {
 	if reason != "invalid_parameter_tag" || pos.offset != len(open+param) || pos.token != "text" {
 		t.Fatalf("unexpected diagnostic: %s %+v", reason, pos)
 	}
-	for _, bad := range []string{param + param, `<parameter name="code" extra="x">x</parameter>`, "<parameter name=\"code\">unclosed" + param} {
+	// Literal <parameter ...> inside a closed string parameter stays data (PR #110),
+	// while duplicate parameters, extra attributes, and unclosed string parameters are rejected.
+	for _, bad := range []string{param + param, `<parameter name="code" extra="x">x</parameter>`, `<parameter name="code">unclosed`} {
 		if _, valid, err := DecodeToolReply(wrap(bad), tools); valid || err == nil {
 			t.Fatal("accepted ambiguous tool call")
 		}
@@ -495,7 +497,6 @@ func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 		{"raw text", `<parameter name="note">private`, "invalid_unclosed_parameter_value"},
 		{"duplicate after missing close", `<parameter name="change">{}<parameter name="change">{}</parameter>`, "duplicate_parameter"},
 		{"undeclared after missing close", `<parameter name="change">{}<parameter name="extra">private</parameter>`, "undeclared_parameter"},
-		{"parameter delimiter inside JSON string", `<parameter name="change">{"text":"private <parameter name=\"x\">"}`, "invalid_unclosed_parameter_value"},
 		{"invoke delimiter inside JSON string", `<parameter name="change">{"text":"private </invoke>"}`, "invalid_unclosed_parameter_value"},
 		{"invalid second invoke", `<parameter name="change">{}</invoke><invoke name="edit"><parameter name="change">{`, "invalid_unclosed_parameter_value"},
 	} {

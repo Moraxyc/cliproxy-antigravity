@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParsePluginConfig(t *testing.T) {
@@ -514,5 +515,21 @@ func TestParseACPToolProtocol(t *testing.T) {
 	}
 	if _, err := Parse([]byte("acp_tool_protocol: json\n")); err == nil {
 		t.Fatal("expected invalid acp_tool_protocol to fail")
+	}
+}
+
+func TestParseACPXMLRecoveryOptions(t *testing.T) {
+	cfg, err := Parse([]byte("acp_recovery_timeout: 180s\nacp_repair_parameter_tags: true\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.ACPRecoveryTimeout != 180*time.Second || !cfg.ACPRepairParameterTags {
+		t.Fatalf("got timeout=%v repairTags=%t", cfg.ACPRecoveryTimeout, cfg.ACPRepairParameterTags)
+	}
+	if _, err := Parse([]byte("acp_recovery_timeout: -5s\n")); err == nil {
+		t.Fatal("expected negative acp_recovery_timeout to fail")
+	}
+	if _, err := Parse([]byte("acp_repair_parameter_tags: maybe\n")); err == nil {
+		t.Fatal("expected invalid acp_repair_parameter_tags to fail")
 	}
 }

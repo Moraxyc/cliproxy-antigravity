@@ -72,12 +72,14 @@ type Config struct {
 	MaxPromptAction             string
 	ACPReferenceRepeatedResults bool
 	ACPRepairJSXSpaces          bool
+	ACPRepairParameterTags      bool
 	ACPHybridStaging            bool
 	StreamKeepaliveInterval     string
 	ACPDeferStreamStart         bool
 	Mode                        string
 	ACPToolProtocol             string
 	ACPStreamGracePeriod        time.Duration
+	ACPRecoveryTimeout          time.Duration
 	ACPFirstResponseTimeout     time.Duration
 	ACPSmallPromptTimeout       time.Duration
 	ACPInactivityTimeout        time.Duration
