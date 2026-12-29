@@ -76,6 +76,20 @@ Set `mode: acp` (or `acp-fat`) and `image_generation_enabled: true`. Send JSON t
 
 For `POST /v1/images/edits`, include one to four reference images and an optional `mask`. Use multipart `image` or `image[]` files, or JSON `images` with base64 data URLs or HTTPS URLs. Each output runs in a fresh ACP session without client MCP bindings. Requests share the overall timeout across outputs. The response contains `data[].b64_json` (PNG or JPEG). Streaming is unsupported. Request 1–4 outputs; each can consume quota.
 
+### Agent skill: `cpa-image-gen`
+
+The [`skills/cpa-image-gen`](../skills/cpa-image-gen/SKILL.md) skill lets coding agents generate and edit images through a CPA server's `nano-banana` endpoint instead of shelling out to a local `agy` CLI. Copy or symlink `skills/cpa-image-gen` into `~/.agents/skills/`, set `CPA_API_BASE_URL` to your trusted CPA server (no default endpoint), and set `CPA_API_KEY` to a key issued for that server:
+
+```bash
+export CPA_API_BASE_URL="https://your-cpa.example/v1"
+export CPA_API_KEY="YOUR_CLIPROXY_API_KEY"
+python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
+  -o public/hero.png \
+  -p "Clean editorial illustration of a developer workspace in morning light, minimal style, no text"
+```
+
+The script is stdlib-only (Python 3.8+), refuses cross-origin or downgrade redirects before forwarding the bearer token, checks the returned image's magic-byte signature against `.png`/`.jpg`/`.jpeg`, and prints only the verified absolute output path.
+
 ## Web Search (`search_web`)
 
 CLIProxyAPI drops built-in search tools when translating requests to Chat Completions, so the plugin inspects the untranslated `OriginalRequest` (including `{"request": {...}}` envelopes):
