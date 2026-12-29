@@ -437,6 +437,21 @@ func TestExtractRetryAfterSecondsResetsInAndMaxPrecedence(t *testing.T) {
 			msg:  `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota resets in 2steps or reset in 3models."}}`,
 			want: 0,
 		},
+		{
+			name: "quota will reset after phrase",
+			msg:  "You have exhausted your capacity on this model. Your quota will reset after 4h43m57s.",
+			want: 4*3600 + 43*60 + 57,
+		},
+		{
+			name: "plural resets after phrase",
+			msg:  "Model quota exceeded; resets after 15m.",
+			want: 15 * 60,
+		},
+		{
+			name: "unicode prefix before resets in",
+			msg:  "İ ⚠ 配额已满，resets in 2m30s.",
+			want: 150,
+		},
 	}
 
 	for _, tc := range cases {

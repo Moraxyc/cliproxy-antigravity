@@ -48,7 +48,7 @@ type StructuredError struct {
 var nonValidationStrictPolicyReasonRe = regexp.MustCompile(`(?i)\b(?:ACCOUNT_SUSPENDED|USER_SUSPENDED|ACCOUNT_DISABLED|USER_DISABLED|AI_POLICY_REQUIRED|AI_POLICY_SOFT_BLOCK_BANNER|AI_POLICY_SOFT_BLOCK_CLI|UNSUPPORTED_CLIENT|SECURITY_POLICY_VIOLATED|BILLING_DISABLED|SERVICE_DISABLED|PROJECT_DISABLED|CONSUMER_INVALID|ACCOUNT_STATE_INVALID|USER_PROJECT_DENIED|INELIGIBLE_ACCOUNT|INELIGIBLE_BYOM_DOWNGRADE|ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER|GEMINI_ENTERPRISE_LICENSE_NOT_VALID|GEMINI_ENTERPRISE_LICENSE_REQUIRED)\b`)
 
 var (
-	resetDurationTriggerRe = regexp.MustCompile(`(?i)\b(?:resets?\s+in|reset\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+`)
+	resetDurationTriggerRe = regexp.MustCompile(`(?i)\b(?:resets?\s+in|resets?\s+after|retry\s+(?:after|in)|try\s+again\s+in|available\s+in)\s+`)
 	resetAtPhraseRe        = regexp.MustCompile(`(?i)(?:resets?\s+at|reset[_ ]?time[:= ]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
 	jsonDelayStringRe      = regexp.MustCompile(`(?i)\\?"(?:retry_?delay|quota_?reset_?delay)\\?"\s*:\s*\\?"([^"\\]+)(\\?")?`)
 	jsonDelayNumberRe      = regexp.MustCompile(`(?i)\\?"(?:retry_?delay|quota_?reset_?delay)\\?"\s*:\s*(\d+(?:\.\d+)?)`)
