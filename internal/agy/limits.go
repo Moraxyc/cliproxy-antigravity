@@ -64,6 +64,27 @@ func (b LimitBucket) Exhausted(now time.Time) bool {
 	return ok && reset.After(now)
 }
 
+// AllGroupsExhausted reports whether every known quota group already has an
+// exhausted bucket whose reset time is still in the future.
+func (l *Limits) AllGroupsExhausted(now time.Time) bool {
+	if l == nil || len(l.Groups) == 0 {
+		return false
+	}
+	for _, g := range l.Groups {
+		exhausted := false
+		for _, b := range g.Buckets {
+			if b.Exhausted(now) {
+				exhausted = true
+				break
+			}
+		}
+		if !exhausted {
+			return false
+		}
+	}
+	return true
+}
+
 func (b LimitBucket) ResetAt() (time.Time, bool) {
 	if strings.TrimSpace(b.ResetTime) == "" {
 		return time.Time{}, false
@@ -342,6 +363,44 @@ func MarkAccountLimitsStale(cfg config.Config) {
 	c.Unlock()
 }
 
+const terminalUsageErrorBackoff = 15 * time.Minute
+
+func isTerminalUsageError(err error) bool {
+	if err == nil {
+		return false
+	}
+	pe := pluginabi.AsError(err)
+	if pe == nil {
+		return false
+	}
+	switch pe.Code {
+	case ErrorCodeTOSViolation, ErrorCodeTOSDisabled, ErrorCodeVerificationRequired, "agy_permission_denied":
+		return true
+	default:
+		return false
+	}
+}
+
+// skipBackgroundRefreshLocked avoids re-running short-lived agy usage probes
+// for accounts that are already cooling down, backed off on a terminal account
+// error, or known exhausted across all quota groups until reset. Explicit
+// invalidations (stale/invalidated) and binary changes always refresh.
+func (c *limitsCache) skipBackgroundRefreshLocked(cfg config.Config, now time.Time) bool {
+	if c.stale || c.invalidated || c.binaryPath != cfg.BinaryPath || c.fetchedAt.IsZero() {
+		return false
+	}
+	if AccountCoolingError(cfg) != nil {
+		return true
+	}
+	if c.lastErr != nil && isTerminalUsageError(c.lastErr) && now.Sub(c.fetchedAt) < terminalUsageErrorBackoff {
+		return true
+	}
+	if c.limits != nil && c.lastErr == nil && c.limits.AllGroupsExhausted(now) {
+		return true
+	}
+	return false
+}
+
 func (c *limitsCache) needsRefreshLocked(cfg config.Config) bool {
 	return c.stale || c.invalidated || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)
 }
@@ -443,7 +502,7 @@ func CurrentLimitsContext(ctx context.Context, cfg config.Config) (*Limits, time
 func CachedLimits(cfg config.Config) *Limits {
 	c := limitsCacheFor(cfg)
 	c.Lock()
-	needs := c.needsRefreshLocked(cfg)
+	needs := c.needsRefreshLocked(cfg) && !c.skipBackgroundRefreshLocked(cfg, time.Now())
 	var cached *Limits
 	if c.binaryPath == cfg.BinaryPath {
 		cached = c.limits
@@ -470,6 +529,9 @@ func lookupLimits(cfg config.Config, wait time.Duration) (*Limits, time.Time, er
 	}
 refresh:
 	for attempts := 0; attempts < 2 && (c.stale || c.invalidated || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)); attempts++ {
+		if wait == 0 && c.skipBackgroundRefreshLocked(cfg, time.Now()) {
+			break
+		}
 		done := c.startFlight(context.Background(), cfg)
 		if wait == 0 {
 			break

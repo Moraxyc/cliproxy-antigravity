@@ -787,3 +787,98 @@ func TestRateLimitInvalidatesBothProcessHomeSnapshots(t *testing.T) {
 		check(i + 2)
 	}
 }
+
+func TestBackgroundLimitsRefreshSuppressedForExhaustedCoolingAndTerminalErrors(t *testing.T) {
+	InvalidateLimits()
+	AccountCooldowns.Reset()
+	t.Cleanup(func() {
+		InvalidateLimits()
+		AccountCooldowns.Reset()
+	})
+
+	future := time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
+	zero := 0.0
+	exhaustedLimits := Limits{
+		Groups: []LimitGroup{{
+			Name:        "Gemini",
+			Description: "Models within this group: gemini-4-neon",
+			Buckets:     []LimitBucket{{Window: "7d", RemainingFraction: &zero, ResetTime: future}},
+		}},
+	}
+
+	var calls int
+	prevFetch := FetchLimitsFunc
+	FetchLimitsFunc = func(cfg config.Config) (Limits, error) {
+		calls++
+		return exhaustedLimits, nil
+	}
+	t.Cleanup(func() { FetchLimitsFunc = prevFetch })
+
+	cfg := config.Default()
+	cfg.AccountHome = t.TempDir()
+	cfg.LimitsRefreshInterval = "1m"
+
+	if _, _, err := CurrentLimits(cfg); err != nil {
+		t.Fatalf("CurrentLimits: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	c.fetchedAt = time.Now().Add(-5 * time.Minute)
+	c.Unlock()
+	if got := CachedLimits(cfg); got == nil {
+		t.Fatal("expected cached exhausted limits")
+	}
+	if calls != 1 {
+		t.Fatalf("exhausted account triggered extra background usage probe: calls=%d", calls)
+	}
+
+	MarkAccountLimitsStale(cfg)
+	if _, _, err := CurrentLimits(cfg); err != nil {
+		t.Fatalf("CurrentLimits after invalidation: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("invalidated cache did not refresh: calls=%d", calls)
+	}
+
+	cfgErr := config.Default()
+	cfgErr.AccountHome = t.TempDir()
+	cfgErr.LimitsRefreshInterval = "1m"
+	FetchLimitsFunc = func(cfg config.Config) (Limits, error) {
+		calls++
+		return Limits{}, pluginabi.NewError("agy_permission_denied", "Terms of Service", http.StatusForbidden)
+	}
+	_, _, _ = CurrentLimits(cfgErr)
+	beforeErr := calls
+	ce := limitsCacheFor(cfgErr)
+	ce.Lock()
+	ce.fetchedAt = time.Now().Add(-5 * time.Minute)
+	ce.Unlock()
+	_ = CachedLimits(cfgErr)
+	if calls != beforeErr {
+		t.Fatalf("terminal ToS/permission error triggered background refresh within 15m: calls=%d want %d", calls, beforeErr)
+	}
+
+	cfgCool := config.Default()
+	cfgCool.AccountHome = t.TempDir()
+	cfgCool.LimitsRefreshInterval = "1m"
+	half := 0.5
+	FetchLimitsFunc = func(cfg config.Config) (Limits, error) {
+		calls++
+		return Limits{Groups: []LimitGroup{{Name: "G", Buckets: []LimitBucket{{Window: "5h", RemainingFraction: &half}}}}}, nil
+	}
+	_, _, _ = CurrentLimits(cfgCool)
+	beforeCool := calls
+	AccountCooldowns.Set(cfgCool.AccountHome, 10*time.Minute, ErrorCodeLicenseUnavailable)
+	cc := limitsCacheFor(cfgCool)
+	cc.Lock()
+	cc.fetchedAt = time.Now().Add(-5 * time.Minute)
+	cc.Unlock()
+	_ = CachedLimits(cfgCool)
+	if calls != beforeCool {
+		t.Fatalf("cooling account triggered background refresh: calls=%d want %d", calls, beforeCool)
+	}
+}
