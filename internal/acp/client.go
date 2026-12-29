@@ -31,7 +31,7 @@ const (
 	acpSessionTimeout   = 60 * time.Second
 	acpCloseTimeout     = 5 * time.Second
 	acpWriteTimeout     = 10 * time.Second
-	acpModelCacheTTL    = 10 * time.Minute
+	acpModelCacheTTL    = time.Hour
 	acpStderrTailBytes  = 4096
 	acpCancelGrace      = 3 * time.Second
 	acpPermissionCancel = "cancelled"
@@ -810,6 +810,11 @@ func (c *acpClient) resumeSession(ctx context.Context, cwd, sessionID string, bi
 	}
 	_ = json.Unmarshal(raw, &info)
 	info.SessionID = sessionID
+	if set := info.modelSet(); len(set.Bases)+len(set.Variants) > 0 {
+		c.mu.Lock()
+		c.models = set
+		c.mu.Unlock()
+	}
 	return info, nil
 }
 

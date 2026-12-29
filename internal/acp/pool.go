@@ -86,7 +86,7 @@ func ResetQuiesceForTest() {
 }
 
 func acpArgs(cfg config.Config) []string {
-	args := []string{"acp"}
+	args := []string{"acp", "--disable-telemetry"}
 	if cfg.DangerouslySkipPermissions {
 		args = append(args, "--dangerously-skip-permissions")
 	}

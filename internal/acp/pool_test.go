@@ -242,3 +242,28 @@ func TestRetireAccountOnError(t *testing.T) {
 	RetireAccountOnError(cfgB, &pluginabi.Error{Code: agy.ErrorCodeVerificationRequired, HTTPStatus: http.StatusForbidden, Retryable: true, CredentialScoped: true})
 	waitClientDead(t, resB, "verification-blocked account B worker")
 }
+
+func TestACPArgsDisablesTelemetry(t *testing.T) {
+	args := acpArgs(config.Default())
+	if len(args) < 2 || args[0] != "acp" || args[1] != "--disable-telemetry" {
+		t.Fatalf("acpArgs = %v, want acp --disable-telemetry ...", args)
+	}
+}
+
+func TestListModelsUsesWarmCacheFromResumeWithoutThrowawaySession(t *testing.T) {
+	c := &acpClient{
+		dead: make(chan struct{}),
+		models: acpModelSet{
+			Bases:   []acpModelOption{{ID: "gemini-4-neon", Name: "Gemini 4 Neon"}},
+			Fetched: time.Now().Add(-30 * time.Minute),
+		},
+	}
+	t.Cleanup(func() { close(c.dead) })
+	got, err := c.listModels(t.Context(), "/tmp")
+	if err != nil {
+		t.Fatalf("listModels returned error instead of using 1h cache: %v", err)
+	}
+	if len(got.Bases) != 1 || got.Bases[0].ID != "gemini-4-neon" {
+		t.Fatalf("unexpected cached models: %+v", got)
+	}
+}
