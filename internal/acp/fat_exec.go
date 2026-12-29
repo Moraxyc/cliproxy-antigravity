@@ -102,7 +102,7 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
 		_, staged, _ := plan.activeStats()
-		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, plan.parkConv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runFatOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, "", false, nil)
 			return next, session, err
 		})
@@ -194,7 +194,7 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 	if holdForRepair != nil {
 		holdForRepair(c)
 	}
-	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics}, nil, false
+	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics, parked: reuse != nil && reuse.parked}, nil, false
 }
 
 func executeFatNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
@@ -208,8 +208,26 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 	}
 	defer plan.Release()
 
+	var parked *Conv
+	plan.parkConv = func(c *Conv) bool {
+		if parked != nil || c == nil {
+			return false
+		}
+		parked = c
+		return true
+	}
+	defer func() {
+		if parked != nil {
+			closeConvSession(parked)
+		}
+	}()
 	result, conv, err := Run(parentCtx, cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
+		if parked != nil {
+			c := parked
+			parked = nil
+			plan.parkFailed(c, "")
+		}
 		ClearAffinityOnFatalError(cfg, err)
 		return agytypes.Result{}, err
 	}
@@ -223,7 +241,7 @@ func executeFatNonStreamContext(parentCtx context.Context, req pluginabi.Executo
 	}
 	toolCalls, isToolCall, toolErr := openai.ResultCalls(result, openai.EffectiveTools(req.Payload))
 	if toolErr != nil {
-		closeConvSession(conv)
+		plan.parkFailed(conv, "")
 		return agytypes.Result{}, toolErr
 	}
 	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
@@ -286,13 +304,15 @@ func (s *FatStream) Execute(parentCtx context.Context) {
 			_, stagedBytes, _ := s.plan.activeStats()
 			return stagedBytes
 		},
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, parkConv func(*Conv) bool, onGrace func() error) (agytypes.Result, *Conv, error) {
 			s.plan.prepareRepair = prepareRepair
+			s.plan.parkConv = parkConv
 			streamOpts := s.opts
 			streamOpts.OnStreamGrace = onGrace
 			return Run(ctx, s.cfg, streamOpts, s.plan, onDelta, onThought, onPromptStart, canRetry)
 		},
 		s.plan.retainConv,
+		s.plan.parkFailed,
 		s.Release,
 	)
 }

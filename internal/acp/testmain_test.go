@@ -25,6 +25,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "a real agy is reachable at %s; tests must use a fake binary\n", found)
 		os.Exit(1)
 	}
+	SetSettleWindowForTest(0)
 	code := m.Run()
 	_ = os.RemoveAll(home)
 	os.Exit(code)

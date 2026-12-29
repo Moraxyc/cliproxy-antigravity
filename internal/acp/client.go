@@ -135,6 +135,7 @@ type acpClient struct {
 	home       string
 	busy       atomic.Int64
 	lastUsed   atomic.Int64 // unix nanos of last reserve/release, for LRU worker eviction
+	lastDone   atomic.Int64 // unix nanos when the last prompt turn ended
 	cmd        *exec.Cmd
 	in         io.WriteCloser
 	writeCh    chan acpWriteReq
@@ -273,6 +274,65 @@ func (c *acpClient) alive() bool {
 	default:
 		return true
 	}
+}
+
+// agy writes a finished turn to disk asynchronously. A worker killed immediately
+// after a turn leaves an incomplete on-disk history for session/resume.
+var acpSettleWindowNanos atomic.Int64
+
+func init() {
+	acpSettleWindowNanos.Store(int64(5 * time.Second))
+}
+
+// SetSettleWindowForTest overrides the worker shutdown settle window and returns the previous value.
+func SetSettleWindowForTest(d time.Duration) time.Duration {
+	return time.Duration(acpSettleWindowNanos.Swap(int64(d)))
+}
+
+// shutdownSettled waits up to acpSettleWindow after the worker's last finished
+// turn before stopping it, bounded to twice the window.
+func (c *acpClient) shutdownSettled(reason error) {
+	window := time.Duration(acpSettleWindowNanos.Load())
+	if window <= 0 {
+		c.shutdown(reason)
+		return
+	}
+	deadline := time.Now().Add(2 * window)
+	for c.alive() {
+		last := c.lastDone.Load()
+		if last == 0 {
+			break
+		}
+		settleUntil := time.Unix(0, last).Add(window)
+		if settleUntil.After(deadline) {
+			settleUntil = deadline
+		}
+		wait := time.Until(settleUntil)
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-c.dead:
+			timer.Stop()
+			c.shutdown(reason)
+			return
+		case <-timer.C:
+		}
+	}
+	c.shutdown(reason)
+}
+
+func shutdownSettledAll(clients []*acpClient, reason error) {
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		if c == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(c *acpClient) { defer wg.Done(); c.shutdownSettled(reason) }(c)
+	}
+	wg.Wait()
 }
 
 func (c *acpClient) shutdown(reason error) {

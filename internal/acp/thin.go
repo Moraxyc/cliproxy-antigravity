@@ -29,6 +29,7 @@ import (
 type thinPlan struct {
 	binding           *toolBinding
 	prepareRepair     func() bool
+	parkConv          func(*Conv) bool
 	full              []media.PromptBlock
 	hasFull           bool
 	follow            []media.PromptBlock
@@ -190,9 +191,14 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 	// sent again in case agy never read them (for example a staged file that has since been removed).
 	rkey := RetryKey(plan.scope, plan.tools, chatReq.Messages, false)
 	if conv := TakeConv(rkey); conv != nil {
+		note := emptyRetryNote
 		plan.cacheMetric = "retry_reuse"
+		if conv.note != "" {
+			note = conv.note
+			plan.cacheMetric = "failure_reuse"
+		}
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "profile": config.ModeACPThin, "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
+		if err := plan.planFollowUp(conv, last, note); err != nil {
 			RestoreConv(rkey, conv)
 			return nil, err
 		}
@@ -201,7 +207,11 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 	key := ThinConvKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := TakeConv(key)
 	if conv != nil {
-		plan.cacheMetric = "lookup_reuse"
+		if conv.note != "" {
+			plan.cacheMetric = "failure_reuse"
+		} else {
+			plan.cacheMetric = "lookup_reuse"
+		}
 	} else {
 		plan.cacheMetric = "full_replay"
 	}
@@ -213,11 +223,23 @@ func planThinRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg c
 		})
 	}
 	if conv != nil {
-		if err := plan.planFollowUp(conv, last, ""); err != nil {
+		if err := plan.planFollowUp(conv, last, conv.note); err != nil {
 			RestoreConv(key, conv)
 			return nil, err
 		}
 		return plan, nil
+	}
+	if last > 0 && !strings.EqualFold(strings.TrimSpace(chatReq.Messages[last-1].Role), "assistant") && openai.LastAssistantIndex(chatReq.Messages[:last]) >= 0 && !openai.HasToolCalls(chatReq.Messages[last].ToolCalls) {
+		nkey := RetryKey(plan.scope, plan.tools, chatReq.Messages[:last], false)
+		if conv := TakeConv(nkey); conv != nil {
+			plan.cacheMetric = "failure_notice_reuse"
+			convDebug(plan.debug, map[string]any{"event": "lookup-notice", "profile": config.ModeACPThin, "key": nkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+			if err := plan.planFollowUp(conv, last-1, failedNoticeNote); err != nil {
+				RestoreConv(nkey, conv)
+				return nil, err
+			}
+			return plan, nil
+		}
 	}
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
@@ -274,6 +296,7 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 		pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}
+	conv.note, conv.parked = "", false
 	assistant := openai.Message{Role: "assistant"}
 	if isToolCall {
 		if emittedContent != "" {
@@ -293,6 +316,37 @@ func (p *thinPlan) retainConv(conv *Conv, reply, emittedContent string, toolCall
 			"n": len(history), "tools": len(p.tools), "scope": p.scope, "msgs": describeMessages(history, false),
 		})
 	}
+	PutConv(key, conv)
+}
+
+func (p *thinPlan) parkFailed(conv *Conv, emitted string) {
+	if conv == nil {
+		return
+	}
+	fullPromptStaged := (p.reuse == nil || p.executedFull) && p.fullStagedBytes > 0
+	if conv.parked || !convAlive(conv, PoolGeneration()) || !canKeepEmptyRetry(p.messages, fullPromptStaged) {
+		closeConvSession(conv)
+		return
+	}
+	conv.parked = true
+	conv.lastUsage = nil
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
+	var key string
+	if strings.TrimSpace(emitted) == "" {
+		conv.note = failedRetryNote
+		key = RetryKey(p.scope, p.tools, p.messages, false)
+	} else {
+		conv.note = failedContinueNote
+		assistant := openai.Message{Role: "assistant"}
+		assistant.Content, _ = json.Marshal(emitted)
+		history := append(append([]openai.Message(nil), p.messages...), assistant)
+		key = ThinConvKey(p.scope, p.tools, history)
+	}
+	convDebug(p.debug, map[string]any{"event": "park-failed", "profile": config.ModeACPThin, "key": key[:12], "emitted": len(emitted), "n": len(p.messages)})
 	PutConv(key, conv)
 }
 
@@ -378,7 +432,7 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
 		staged := plan.activeStagedBytes
-		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, plan.parkConv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runThinOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, false, nil)
 			return next, session, err
 		})
@@ -455,7 +509,7 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 	if holdForRepair != nil {
 		holdForRepair(c)
 	}
-	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics}, nil, false
+	return result, &Conv{client: c, sessionID: sessionID, lastUsage: result.CacheMetrics, parked: reuse != nil && reuse.parked}, nil, false
 }
 
 func executeThinNonStream(req pluginabi.ExecutorRequest, cfg config.Config, opts agytypes.Options) (agytypes.Result, error) {
@@ -469,8 +523,26 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 	}
 	defer plan.Release()
 
+	var parked *Conv
+	plan.parkConv = func(c *Conv) bool {
+		if parked != nil || c == nil {
+			return false
+		}
+		parked = c
+		return true
+	}
+	defer func() {
+		if parked != nil {
+			closeConvSession(parked)
+		}
+	}()
 	result, conv, err := runThin(parentCtx, cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
+		if parked != nil {
+			c := parked
+			parked = nil
+			plan.parkFailed(c, "")
+		}
 		return agytypes.Result{}, err
 	}
 	if acpErr := ClassifyWarningReplyForTurn(cfg, conv, result.Response); acpErr != nil {
@@ -481,7 +553,7 @@ func executeThinNonStreamContext(parentCtx context.Context, req pluginabi.Execut
 	}
 	toolCalls, isToolCall, toolErr := openai.ResultCalls(result, openai.EffectiveTools(req.Payload))
 	if toolErr != nil {
-		closeConvSession(conv)
+		plan.parkFailed(conv, "")
 		return agytypes.Result{}, toolErr
 	}
 	plan.retainConv(conv, result.Response, "", toolCalls, isToolCall)
@@ -498,13 +570,15 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 
 	runACPStream(
 		parentCtx, req, cfg, opts, true, func() int { return plan.activeStagedBytes },
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, onGrace func() error) (agytypes.Result, *Conv, error) {
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, parkConv func(*Conv) bool, onGrace func() error) (agytypes.Result, *Conv, error) {
 			plan.prepareRepair = prepareRepair
+			plan.parkConv = parkConv
 			streamOpts := opts
 			streamOpts.OnStreamGrace = onGrace
 			return runThin(ctx, cfg, streamOpts, plan, onDelta, onThought, onPromptStart, canRetry)
 		},
 		plan.retainConv,
+		plan.parkFailed,
 		plan.Release,
 	)
 }

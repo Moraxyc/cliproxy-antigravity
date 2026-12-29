@@ -29,7 +29,19 @@ type Conv struct {
 	lastUsed  time.Time
 	lastUsage *acpCacheMetricsUsage
 	idleTTL   time.Duration
+	// note prefixes the next follow-up. parked marks a session kept after a
+	// rejected tool batch; a lineage parks once so a repeating failure starts fresh.
+	note   string
+	parked bool
 }
+
+// Notes for the next attempt after a rejected tool batch. Neither claims the
+// rejected calls ran: the client received none of them.
+const (
+	failedRetryNote    = "[The previous attempt at this turn failed before reaching the client, and no tool call from it was executed. The same messages follow again; answer them now.]\n\n"
+	failedContinueNote = "[Your previous reply failed: the client received only its leading text, and no tool call from it was executed. Continue from the messages below.]\n\n"
+	failedNoticeNote   = "[The previous attempt at this turn failed before reaching the client, and no tool call from it was executed. The client's messages since then follow; answer the latest one.]\n\n"
+)
 
 func (c *Conv) ttl() time.Duration {
 	if c != nil && c.idleTTL > 0 {

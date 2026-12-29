@@ -346,6 +346,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				result.CacheMetrics = &metricsUsage
 			}
 		}
+		c.lastDone.Store(time.Now().UnixNano())
 		return result, nil, false
 	}
 }

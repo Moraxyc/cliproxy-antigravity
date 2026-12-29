@@ -25,7 +25,7 @@ func addUsage(usage *agytypes.Usage, next agytypes.Usage) {
 	usage.TotalTokens += next.TotalTokens
 }
 
-func repairTurn(ctx context.Context, callbackID string, cfg config.Config, tools []json.RawMessage, allowEmpty bool, result agytypes.Result, conv *Conv, prepare func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
+func repairTurn(ctx context.Context, callbackID string, cfg config.Config, tools []json.RawMessage, allowEmpty bool, result agytypes.Result, conv *Conv, prepare func() bool, parkConv func(*Conv) bool, run repairRunner) (agytypes.Result, *Conv, error) {
 	const note = "The previous turn ended without a reply to the client. Continue from the current state and provide the requested answer using the original response format. Do not repeat completed actions."
 	for i := 0; allowEmpty && i < cfg.EmptyResponseRepairAttempts && result.CanContinueEmpty; i++ {
 		if prepare != nil && !prepare() {
@@ -48,7 +48,7 @@ func repairTurn(ctx context.Context, callbackID string, cfg config.Config, tools
 		result, conv = next, session
 	}
 	if len(tools) > 0 && cfg.ToolCallRepairAttempts > 0 {
-		return repairToolCall(ctx, callbackID, cfg, tools, result, conv, prepare, run)
+		return repairToolCall(ctx, callbackID, cfg, tools, result, conv, prepare, parkConv, run)
 	}
 	return result, conv, nil
 }
@@ -56,7 +56,7 @@ func repairTurn(ctx context.Context, callbackID string, cfg config.Config, tools
 // repairToolCall keeps rejected output inside its ACP session. Correction turns
 // are buffered entirely: neither malformed markup nor a prose apology can
 // replace a client tool call.
-func repairToolCall(ctx context.Context, callbackID string, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, prepareRepair func() bool, run repairRunner) (agytypes.Result, *Conv, error) {
+func repairToolCall(ctx context.Context, callbackID string, cfg config.Config, tools []json.RawMessage, result agytypes.Result, conv *Conv, prepareRepair func() bool, parkConv func(*Conv) bool, run repairRunner) (agytypes.Result, *Conv, error) {
 	var reason string
 	var rejected error
 	if result.NativeTools {
@@ -129,6 +129,8 @@ func repairToolCall(ctx context.Context, callbackID string, cfg config.Config, t
 		report(attempt, before, reason)
 	}
 	log.Printf("cliproxy-antigravity: client tool repair exhausted after %d attempt(s)", cfg.ToolCallRepairAttempts)
-	closeConvSession(conv)
+	if parkConv == nil || !parkConv(conv) {
+		closeConvSession(conv)
+	}
 	return agytypes.Result{ConversationID: result.ConversationID, Usage: usage}, nil, rejected
 }

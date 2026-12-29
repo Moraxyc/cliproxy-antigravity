@@ -26,6 +26,7 @@ import (
 type Plan struct {
 	binding           *toolBinding
 	prepareRepair     func() bool
+	parkConv          func(*Conv) bool
 	full              []media.PromptBlock
 	systemPrompt      string
 	fullMode          int // 0=unset, 1=inline, 2=split
@@ -276,9 +277,14 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 	// transcript, so only an exact retry of that turn resumes it.
 	rkey := RetryKey(plan.scope, plan.tools, chatReq.Messages, true)
 	if conv := TakeConv(rkey); conv != nil {
+		note := emptyRetryNote
 		plan.cacheMetric = "retry_reuse"
+		if conv.note != "" {
+			note = conv.note
+			plan.cacheMetric = "failure_reuse"
+		}
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "profile": config.ModeACPFat, "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if err := plan.planFollowUp(conv, "", last, tc, emptyRetryNote); err != nil {
+		if err := plan.planFollowUp(conv, "", last, tc, note); err != nil {
 			RestoreConv(rkey, conv)
 			return nil, err
 		}
@@ -297,7 +303,11 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		hitSize = len(conv.sessionID)
 	}
 	if conv != nil || resumeID != "" {
-		plan.cacheMetric = "lookup_reuse"
+		if conv != nil && conv.note != "" {
+			plan.cacheMetric = "failure_reuse"
+		} else {
+			plan.cacheMetric = "lookup_reuse"
+		}
 	} else {
 		plan.cacheMetric = "full_replay"
 	}
@@ -309,7 +319,11 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 		})
 	}
 	if conv != nil || resumeID != "" {
-		if err := plan.planFollowUp(conv, resumeID, last, tc, ""); err != nil {
+		note := ""
+		if conv != nil {
+			note = conv.note
+		}
+		if err := plan.planFollowUp(conv, resumeID, last, tc, note); err != nil {
 			if conv != nil {
 				RestoreConv(key, conv)
 			} else {
@@ -318,6 +332,18 @@ func PlanRequest(req pluginabi.ExecutorRequest, opts agytypes.Options, cfg confi
 			return nil, err
 		}
 		return plan, nil
+	}
+	if last > 0 && !strings.EqualFold(strings.TrimSpace(chatReq.Messages[last-1].Role), "assistant") && openai.LastAssistantIndex(chatReq.Messages[:last]) >= 0 && !openai.HasToolCalls(chatReq.Messages[last].ToolCalls) {
+		nkey := RetryKey(plan.scope, plan.tools, chatReq.Messages[:last], true)
+		if conv := TakeConv(nkey); conv != nil {
+			plan.cacheMetric = "failure_notice_reuse"
+			convDebug(plan.debug, map[string]any{"event": "lookup-notice", "profile": config.ModeACPFat, "key": nkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+			if err := plan.planFollowUp(conv, "", last-1, tc, failedNoticeNote); err != nil {
+				RestoreConv(nkey, conv)
+				return nil, err
+			}
+			return plan, nil
+		}
 	}
 	if tc.Mode == "none" {
 		plan.tools = nil
@@ -412,6 +438,7 @@ func (p *Plan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []
 		pluginabi.SafeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}
+	conv.note, conv.parked = "", false
 	assistant := openai.Message{Role: "assistant"}
 	if isToolCall {
 		if emittedContent != "" {
@@ -436,4 +463,35 @@ func (p *Plan) retainConv(conv *Conv, reply, emittedContent string, toolCalls []
 	if home := config.SessionHome(p.cfg.AccountHome); home != "" {
 		SaveAffinity(TranscriptKey(p.tools, history), home)
 	}
+}
+
+func (p *Plan) parkFailed(conv *Conv, emitted string) {
+	if conv == nil {
+		return
+	}
+	fullPromptStaged := (p.executed == "replay" || (p.executed == "" && p.reuse == nil && p.resumeID == "")) && p.fullStaged != ""
+	if conv.parked || !convAlive(conv, PoolGeneration()) || !canKeepEmptyRetry(p.messages, fullPromptStaged) {
+		closeConvSession(conv)
+		return
+	}
+	conv.parked = true
+	conv.lastUsage = nil
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
+	var key string
+	if strings.TrimSpace(emitted) == "" {
+		conv.note = failedRetryNote
+		key = RetryKey(p.scope, p.tools, p.messages, true)
+	} else {
+		conv.note = failedContinueNote
+		assistant := openai.Message{Role: "assistant"}
+		assistant.Content, _ = json.Marshal(emitted)
+		history := append(append([]openai.Message(nil), p.messages...), assistant)
+		key = ConvKey(p.scope, p.tools, history)
+	}
+	convDebug(p.debug, map[string]any{"event": "park-failed", "profile": config.ModeACPFat, "key": key[:12], "emitted": len(emitted), "n": len(p.messages)})
+	PutConv(key, conv)
 }

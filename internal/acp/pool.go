@@ -135,7 +135,7 @@ func closeEvictedClients(evicted []*acpClient, reason string) {
 	for _, c := range evicted {
 		c := c
 		pluginabi.SafeGo("evictACP", func() {
-			c.shutdown(errors.New(reason))
+			c.shutdownSettled(errors.New(reason))
 		})
 	}
 }
@@ -351,7 +351,7 @@ func RetireAccount(home, reason string) {
 			for c.busy.Load() > 0 {
 				time.Sleep(50 * time.Millisecond)
 			}
-			c.shutdown(errors.New(reason))
+			c.shutdownSettled(errors.New(reason))
 		})
 	}
 }
@@ -405,7 +405,7 @@ func RetireExcept(keep map[string]bool) {
 			for c.busy.Load() > 0 {
 				time.Sleep(time.Second)
 			}
-			c.shutdown(errors.New("agy acp account disabled"))
+			c.shutdownSettled(errors.New("agy acp account disabled"))
 		})
 	}
 }
@@ -485,9 +485,7 @@ func DetachGeneration() []*acpClient {
 }
 
 func CloseDetached(clients []*acpClient) {
-	for _, c := range clients {
-		c.shutdown(errors.New("agy acp pool closed"))
-	}
+	shutdownSettledAll(clients, errors.New("agy acp pool closed"))
 }
 
 func retirePool() {
@@ -507,12 +505,14 @@ func retirePool() {
 	acpPool.temps = map[*acpClient]struct{}{}
 	acpPool.sysAppendSupport = map[string]bool{}
 	acpPool.Unlock()
+	all := make([]*acpClient, 0, len(clients)+len(draining))
 	for _, c := range clients {
-		c.shutdown(errors.New("agy acp pool retired"))
+		all = append(all, c)
 	}
 	for c := range draining {
-		c.shutdown(errors.New("agy acp pool retired"))
+		all = append(all, c)
 	}
+	shutdownSettledAll(all, errors.New("agy acp pool retired"))
 	for c := range temps {
 		c.shutdown(errors.New("agy acp pool retired"))
 	}

@@ -76,7 +76,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, _ func(string) error, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, _ func(string) error, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought(strings.Repeat("a", limit)); err != nil {
 					return agytypes.Result{}, nil, err
@@ -91,6 +91,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{}, nil, agy.ClassifyError(errors.New("rate limit exceeded; resets in 10s"), "")
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		pe := pluginabi.AsError(*closeErr)
@@ -113,7 +114,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought(strings.Repeat("a", limit)); err != nil {
 					return agytypes.Result{}, nil, err
@@ -134,6 +135,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{Response: "done"}, nil, nil
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		if *closeErr != nil {
@@ -157,7 +159,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("thinking"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -171,6 +173,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{Response: "⚠ Individual"}, nil, nil
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		if *closeErr != nil {
@@ -196,7 +199,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, _, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, _, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("only thought"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -204,6 +207,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{Response: ""}, nil, nil
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		pe := pluginabi.AsError(*closeErr)
@@ -225,7 +229,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(runCtx context.Context, _, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(runCtx context.Context, _, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("partial thought"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -235,6 +239,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{}, nil, pluginabi.NewError(pluginabi.ErrorCodeConnectionLifecycle, "canceled", pluginabi.StatusClientClosedRequest)
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		pe := pluginabi.AsError(*closeErr)
@@ -255,7 +260,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("stale-attempt-1"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -273,6 +278,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{Response: "ok"}, nil, nil
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		if *closeErr != nil {
@@ -298,7 +304,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				time.Sleep(20 * time.Millisecond)
 				if err := onThought("immediate"); err != nil {
@@ -313,6 +319,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				return agytypes.Result{Response: "ok"}, nil, nil
 			},
 			func(*Conv, string, string, []openai.ToolCall, bool) {},
+			nil,
 			nil,
 		)
 		if *closeErr != nil {

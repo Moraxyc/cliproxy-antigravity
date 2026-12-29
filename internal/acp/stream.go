@@ -18,10 +18,12 @@ type acpStreamRunner func(
 	onThought func(string) error,
 	onPromptStart func(),
 	canRetry, prepareRepair func() bool,
+	parkConv func(*Conv) bool,
 	onGrace func() error,
 ) (agytypes.Result, *Conv, error)
 
 type acpRetainFunc func(conv *Conv, fullResponse, retainedContent string, toolCalls []openai.ToolCall, isToolCall bool)
+type acpParkFunc func(conv *Conv, emitted string)
 
 // runACPStream executes the shared ACP streaming lifecycle for both acp-thin and acp-fat.
 func runACPStream(
@@ -33,6 +35,7 @@ func runACPStream(
 	stagedBytes func() int,
 	run acpStreamRunner,
 	retain acpRetainFunc,
+	park acpParkFunc,
 	release func(),
 ) {
 	out := openai.NewChatStream(req, "")
@@ -126,6 +129,32 @@ func runACPStream(
 		}
 	}
 
+	var parked *Conv
+	registerParked := func(c *Conv) bool {
+		if parked != nil || c == nil {
+			return false
+		}
+		parked = c
+		return true
+	}
+	defer func() {
+		if parked != nil {
+			closeConvSession(parked)
+		}
+	}()
+	parkPending := func() {
+		if parked == nil {
+			return
+		}
+		c := parked
+		parked = nil
+		if park != nil {
+			park(c, filter.EmittedText())
+		} else {
+			closeConvSession(c)
+		}
+	}
+
 	result, conv, err := run(
 		acpCtx,
 		onDelta,
@@ -154,6 +183,7 @@ func runACPStream(
 			filter = openai.NewToolStreamFilter(allowTools)
 			return true
 		},
+		registerParked,
 		onGrace,
 	)
 	out.StopKeepalive()
@@ -169,6 +199,7 @@ func runACPStream(
 		return
 	}
 	if err != nil {
+		parkPending()
 		handled := agy.HandleExecutionError(cfg, opts.NativeModel, err)
 		ClearAffinityOnFatalError(cfg, handled)
 		RetireAccountOnError(cfg, handled)
@@ -232,7 +263,11 @@ func runACPStream(
 		toolCalls, isToolCall, toolErr = openai.ResultCalls(result, nil)
 	}
 	if toolErr != nil {
-		closeConvSession(conv)
+		if park != nil {
+			park(conv, filter.EmittedText())
+		} else {
+			closeConvSession(conv)
+		}
 		out.CloseError(toolErr)
 		return
 	}
