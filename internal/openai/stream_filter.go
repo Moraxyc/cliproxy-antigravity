@@ -9,13 +9,20 @@ import (
 type ToolPrefixState int
 
 const (
-	toolPrefixPending ToolPrefixState = iota
-	toolPrefixMatch
-	toolPrefixNone
+	ToolPrefixPending ToolPrefixState = iota
+	ToolPrefixMatch
+	ToolPrefixNone
+	toolPrefixPending = ToolPrefixPending
+	toolPrefixMatch   = ToolPrefixMatch
+	toolPrefixNone    = ToolPrefixNone
 )
 
-// toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
-// or is still too short to tell (e.g. a lone "`").
+// ToolCallPrefixState reports whether streamed text starts a tool-call block,
+// cannot start one, or is still too short to tell (e.g. a lone "`").
+func ToolCallPrefixState(text string) ToolPrefixState {
+	return toolCallPrefixState(text)
+}
+
 func toolCallPrefixState(text string) ToolPrefixState {
 	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
 	if trimmed == "" {
@@ -43,10 +50,17 @@ type ToolStreamFilter struct {
 	emitted      int
 	decisionPend bool
 	isToolStream bool
+	holdMixed    bool
 }
 
 func NewToolStreamFilter(hasTools bool) *ToolStreamFilter {
 	return &ToolStreamFilter{decisionPend: hasTools}
+}
+
+// NewToolStreamFilterWithMixed also holds back protocol frame markers that
+// appear after leading prose in XML tool mode.
+func NewToolStreamFilterWithMixed(hasTools, holdMixed bool) *ToolStreamFilter {
+	return &ToolStreamFilter{decisionPend: hasTools, holdMixed: hasTools && holdMixed}
 }
 
 func (f *ToolStreamFilter) Text() string {
@@ -86,8 +100,15 @@ func (f *ToolStreamFilter) Feed(delta string) string {
 		return ""
 	}
 	full := f.buf.String()
-	out := full[f.emitted:]
-	f.emitted = len(full)
+	end := len(full)
+	if f.holdMixed {
+		end = MixedTextEnd(full, f.emitted)
+		if end == f.emitted {
+			return ""
+		}
+	}
+	out := full[f.emitted:end]
+	f.emitted = end
 	return out
 }
 

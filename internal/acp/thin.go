@@ -30,6 +30,11 @@ type thinPlan struct {
 	binding           *toolBinding
 	prepareRepair     func() bool
 	parkConv          func(*Conv) bool
+	recovery          *acpRecovery
+	setMixedCalls     func([]openai.ToolCall)
+	isStream          bool
+	stagedLayout      *acpStagedLayout
+	stagedRead        bool
 	full              []media.PromptBlock
 	hasFull           bool
 	follow            []media.PromptBlock
@@ -78,6 +83,7 @@ func (p *thinPlan) applyPromptLimit(text string, messages int, followUp bool, me
 		return "", 0, pluginabi.NewError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
 	}
 	p.staged = append(p.staged, path)
+	p.stagedLayout = newACPStagedLayout(staged)
 	pluginabi.HostLog(p.callbackID, "info", fmt.Sprintf("staged oversized acp-thin %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(staged), limit, messages, toolCount, p.opts.NativeModel), map[string]any{"mode": config.ModeACPThin, "prompt_bytes": len(staged), "max_prompt_bytes": limit, "model": p.opts.NativeModel})
 	if followUp {
 		return FollowUpHandoffPromptForProtocol(path, staged, hasTools, p.binding != nil, p.chatReq.WebSearch, mediaPaths...), len(staged), nil
@@ -422,12 +428,21 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		return result, nil, cancelConfirmedError(ctx)
 	}
 	var violation *agy.StructuredTOSError
-	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
-		(retryable || (plan.reuse != nil && sessionGone(err))) {
+	canReplay := err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil
+	if plan.recovery != nil && canReplay && !boundedReplayMessages(plan.hasFull, plan.messages) {
+		canReplay = false
+	}
+	if canReplay && (retryable || (plan.reuse != nil && sessionGone(err)) || (!opts.WebSearch && plan.recovery.retryIdle(ctx, result, err))) {
 		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
+		ctx = plan.recovery.begin(ctx)
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
+		previousUsage := result.Usage
 		result, conv, err, _ = runThinOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, false, holdForRepair)
+		if plan.recovery != nil {
+			previousUsage.AddTurn(result.Usage)
+			result.Usage = previousUsage
+		}
 	}
 	if err == nil && result.Status == "SUCCESS" {
 		outcome := plan.cacheMetric
@@ -440,14 +455,30 @@ func runThin(parentCtx context.Context, cfg config.Config, opts agytypes.Options
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow, diag)
 	}
-	if err == nil && conv != nil && (opts.HasTools && cfg.ToolCallRepairAttempts > 0 || cfg.EmptyResponseRepairAttempts > 0) {
+	if err == nil && conv != nil {
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
 		staged := plan.activeStagedBytes
-		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, plan.parkConv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		rc := &xmlRecoveryContext{
+			callbackID:    plan.callbackID,
+			tools:         plan.tools,
+			messages:      plan.messages,
+			webSearch:     plan.chatReq.WebSearch,
+			hasTools:      opts.HasTools && len(plan.tools) > 0,
+			isStream:      plan.isStream,
+			recovery:      plan.recovery,
+			prepareRepair: plan.prepareRepair,
+			parkConv:      plan.parkConv,
+			setMixedCalls: plan.setMixedCalls,
+		}
+		result, conv, err = repairTurnWithRecovery(ctx, cfg, rc, staged == 0 && !plan.chatReq.WebSearch, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runThinOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, false, nil)
 			return next, session, err
 		})
+	}
+	if err == nil && plan.recovery != nil && plan.recovery.ctx != nil && plan.recovery.ctx.Err() != nil {
+		closeConvSession(conv)
+		return result, nil, plan.recovery.check()
 	}
 	if u := result.Usage; cfg.ACPCacheMetricsFile != "" && u.Latest != nil {
 		log.Printf("cliproxy-antigravity: ACP cumulative usage prompt_tokens=%d cached_tokens=%d output_tokens=%d thinking_tokens=%d latest_prompt_tokens=%d", u.InputTokens, u.CacheReadTokens, u.OutputTokens, u.ThinkingTokens, u.Latest.InputTokens)
@@ -498,13 +529,30 @@ func runThinOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, 
 		}
 	}
 
+	if recErr := plan.recovery.check(); recErr != nil {
+		c.closeSession(sessionID)
+		return agytypes.Result{}, nil, recErr, false
+	}
 	sink := c.register(sessionID)
+	if plan.recovery != nil && !opts.WebSearch && len(plan.staged) > 0 && plan.stagedLayout != nil {
+		sink.stagedReads = &acpStagedReads{path: plan.staged[len(plan.staged)-1], pending: make(map[string]acpReadEvent), layout: plan.stagedLayout}
+	}
 	turnCfg := cfg
 	turnCfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
 	if onPromptStart != nil && turnCfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
 	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, onThought != nil, turnCfg, opts.OnStreamGrace, plan.binding)
+	if result.Completion.StagedRead {
+		plan.stagedRead = true
+	}
+	if plan.recovery != nil {
+		if err != nil && err != errACPCancelConfirmed && err != ErrClientGone {
+			plan.recovery.begin(ctx)
+		} else if err == nil && plan.recovery.ctx != nil && plan.recovery.ctx.Err() != nil {
+			err = plan.recovery.check()
+		}
+	}
 	if err == errACPCancelConfirmed {
 		if retainOnCancel && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -586,12 +634,15 @@ func executeThinStreamContext(parentCtx context.Context, req pluginabi.ExecutorR
 
 	runACPStream(
 		parentCtx, req, cfg, opts, true, func() int { return plan.activeStagedBytes },
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, parkConv func(*Conv) bool, onGrace func() error) (agytypes.Result, *Conv, error) {
-			plan.prepareRepair = prepareRepair
-			plan.parkConv = parkConv
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
+			plan.prepareRepair = hooks.prepareRepair
+			plan.parkConv = hooks.parkConv
+			plan.recovery = hooks.recovery
+			plan.setMixedCalls = hooks.setMixedCalls
+			plan.isStream = true
 			streamOpts := opts
-			streamOpts.OnStreamGrace = onGrace
-			return runThin(ctx, cfg, streamOpts, plan, onDelta, onThought, onPromptStart, canRetry)
+			streamOpts.OnStreamGrace = hooks.onGrace
+			return runThin(ctx, cfg, streamOpts, plan, onDelta, onThought, onPromptStart, hooks.canRetry)
 		},
 		plan.retainConv,
 		plan.parkFailed,

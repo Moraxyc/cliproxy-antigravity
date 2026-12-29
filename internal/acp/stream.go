@@ -12,14 +12,21 @@ import (
 	"github.com/adeebahmad01/cliproxy-antigravity/internal/pluginabi"
 )
 
+type acpStreamHooks struct {
+	canRetry      func() bool
+	prepareRepair func() bool
+	parkConv      func(*Conv) bool
+	onGrace       func() error
+	recovery      *acpRecovery
+	setMixedCalls func([]openai.ToolCall)
+}
+
 type acpStreamRunner func(
 	ctx context.Context,
 	onDelta func(string) error,
 	onThought func(string) error,
 	onPromptStart func(),
-	canRetry, prepareRepair func() bool,
-	parkConv func(*Conv) bool,
-	onGrace func() error,
+	hooks acpStreamHooks,
 ) (agytypes.Result, *Conv, error)
 
 type acpRetainFunc func(conv *Conv, fullResponse, retainedContent string, toolCalls []openai.ToolCall, isToolCall bool)
@@ -46,6 +53,7 @@ func runACPStream(
 		effectiveTools = nil
 	}
 	allowTools := len(effectiveTools) > 0
+	allowXMLTools := allowTools && !cfg.UseNativeMCPTools()
 	acpCtx, acpCancel := context.WithCancel(parentCtx)
 	defer acpCancel()
 	startKeepalive := func() {
@@ -66,7 +74,8 @@ func runACPStream(
 	}
 
 	guard := &StreamGuard{}
-	filter := openai.NewToolStreamFilter(allowTools)
+	filter := openai.NewToolStreamFilterWithMixed(allowTools, allowXMLTools)
+	var reasoningGuard acpReasoningGuard
 	graceElapsed := false
 	releaseReasoning := func() error {
 		if !deferred || strings.TrimSpace(thoughts.String()) == "" || (guard.Text() != "" && streamHeldForLeadingBanner(guard.Text())) {
@@ -82,7 +91,42 @@ func runACPStream(
 	if deferred && cfg.ACPStreamGracePeriod > 0 {
 		onGrace = func() error { graceElapsed = true; return releaseReasoning() }
 	}
+	emitThoughtRaw := func(thought string) error {
+		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.HasSent() {
+			if strings.TrimSpace(thought) == "" {
+				return nil
+			}
+			startKeepalive()
+		}
+		if deferred {
+			const maxDeferredThoughtBytes = 64 << 10
+			if len(thought) <= maxDeferredThoughtBytes-thoughts.Len() {
+				thoughts.WriteString(thought)
+				if graceElapsed {
+					return releaseReasoning()
+				}
+				return nil
+			}
+			if err := flushThoughts(); err != nil {
+				return err
+			}
+			startKeepalive()
+		}
+		return out.Emit(map[string]any{"reasoning_content": thought}, nil, nil)
+	}
+	flushReasoningGuard := func() error {
+		if !forwardThought || !allowXMLTools {
+			return nil
+		}
+		if pending := reasoningGuard.drain(); pending != "" {
+			return emitThoughtRaw(pending)
+		}
+		return nil
+	}
 	onDelta := func(delta string) error {
+		if err := flushReasoningGuard(); err != nil {
+			return err
+		}
 		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.HasSent() {
 			if strings.TrimSpace(delta) == "" {
 				return nil
@@ -105,30 +149,34 @@ func runACPStream(
 	var onThought func(string) error
 	if forwardThought {
 		onThought = func(thought string) error {
-			if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.HasSent() {
-				if strings.TrimSpace(thought) == "" {
+			if allowXMLTools {
+				thought = reasoningGuard.visible(thought)
+				if thought == "" {
 					return nil
 				}
-				startKeepalive()
 			}
-			if deferred {
-				const maxDeferredThoughtBytes = 64 << 10
-				if len(thought) <= maxDeferredThoughtBytes-thoughts.Len() {
-					thoughts.WriteString(thought)
-					if graceElapsed {
-						return releaseReasoning()
-					}
-					return nil
-				}
-				if err := flushThoughts(); err != nil {
-					return err
-				}
-				startKeepalive()
-			}
-			return out.Emit(map[string]any{"reasoning_content": thought}, nil, nil)
+			return emitThoughtRaw(thought)
 		}
 	}
 
+	var recovery *acpRecovery
+	if cfg.ACPRecoveryTimeout > 0 && !cfg.UseNativeMCPTools() {
+		recovery = &acpRecovery{timeout: cfg.ACPRecoveryTimeout, probe: out.Probe}
+		defer recovery.close()
+		recovery.reset = func() bool {
+			if out.HasSent() || filter.EmittedText() != "" || !deferred {
+				return false
+			}
+			guard = &StreamGuard{}
+			filter = openai.NewToolStreamFilterWithMixed(allowTools, allowXMLTools)
+			thoughts.Reset()
+			reasoningGuard = acpReasoningGuard{}
+			graceElapsed = false
+			return true
+		}
+	}
+
+	var mixedCalls []openai.ToolCall
 	var parked *Conv
 	registerParked := func(c *Conv) bool {
 		if parked != nil || c == nil {
@@ -154,6 +202,12 @@ func runACPStream(
 			closeConvSession(c)
 		}
 	}
+	closeFailure := func(failure error) {
+		if recovery != nil && pluginabi.AsError(failure).Code == "invalid_tool_call" {
+			failure = pluginabi.NewError("request_scoped", "Could not safely complete this step. No actions from the rejected batch were sent.", http.StatusUnprocessableEntity)
+		}
+		out.CloseError(failure)
+	}
 
 	result, conv, err := run(
 		acpCtx,
@@ -162,7 +216,8 @@ func runACPStream(
 		func() {
 			if !out.HasSent() {
 				guard = &StreamGuard{}
-				filter = openai.NewToolStreamFilter(allowTools)
+				filter = openai.NewToolStreamFilterWithMixed(allowTools, allowXMLTools)
+				reasoningGuard = acpReasoningGuard{}
 				if cfg.ACPDeferStreamStart {
 					deferred = true
 					thoughts.Reset()
@@ -172,19 +227,21 @@ func runACPStream(
 				startKeepalive()
 			}
 		},
-		func() bool { return !out.HasSent() },
-		func() bool {
-			// Reasoning and keepalives commit the stream, not the answer.
-			// Discard only the rejected markup held by the stream filters.
-			if filter.EmittedText() != "" {
-				return false
-			}
-			guard = &StreamGuard{}
-			filter = openai.NewToolStreamFilter(allowTools)
-			return true
+		acpStreamHooks{
+			canRetry: func() bool { return !out.HasSent() },
+			prepareRepair: func() bool {
+				if filter.EmittedText() != "" {
+					return false
+				}
+				guard = &StreamGuard{}
+				filter = openai.NewToolStreamFilterWithMixed(allowTools, allowXMLTools)
+				return true
+			},
+			parkConv:      registerParked,
+			onGrace:       onGrace,
+			recovery:      recovery,
+			setMixedCalls: func(calls []openai.ToolCall) { mixedCalls = calls },
 		},
-		registerParked,
-		onGrace,
 	)
 	out.StopKeepalive()
 	if release != nil {
@@ -209,12 +266,18 @@ func runACPStream(
 				handled = pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, pe.Message, http.StatusBadGateway)
 			}
 		}
-		out.CloseError(handled)
+		closeFailure(handled)
+		return
+	}
+	if flushErr := flushReasoningGuard(); flushErr != nil {
+		closeConvSession(conv)
+		out.CloseError(flushErr)
 		return
 	}
 
+	continued := recovery != nil && recovery.continued
 	checkResponse := result.Response
-	if strings.TrimSpace(checkResponse) == "" {
+	if len(mixedCalls) == 0 && !continued && strings.TrimSpace(checkResponse) == "" {
 		if filter.Len() > 0 {
 			checkResponse = filter.Text()
 		} else {
@@ -230,7 +293,7 @@ func runACPStream(
 		out.CloseError(handled)
 		return
 	}
-	if strings.TrimSpace(checkResponse) == "" && len(result.ClientCalls) == 0 && result.ClientCallError == "" {
+	if strings.TrimSpace(checkResponse) == "" && len(mixedCalls) == 0 && len(result.ClientCalls) == 0 && result.ClientCallError == "" {
 		retain(conv, checkResponse, "", nil, false)
 		if stagedBytes != nil {
 			if n := stagedBytes(); n > 0 {
@@ -241,26 +304,52 @@ func runACPStream(
 		out.CloseError(openai.EmptyResponseError())
 		return
 	}
-	if rem := guard.Flush(); rem != "" {
-		if pending := filter.Feed(rem); pending != "" {
-			if deferred {
-				if err := flushThoughts(); err != nil {
+	if len(mixedCalls) == 0 && !continued {
+		if rem := guard.Flush(); rem != "" {
+			if pending := filter.Feed(rem); pending != "" {
+				if deferred {
+					if err := flushThoughts(); err != nil {
+						out.CloseError(err)
+						return
+					}
+				}
+				if err := out.Emit(map[string]any{"content": pending}, nil, nil); err != nil {
 					out.CloseError(err)
 					return
 				}
-			}
-			if err := out.Emit(map[string]any{"content": pending}, nil, nil); err != nil {
-				out.CloseError(err)
-				return
 			}
 		}
 	}
 	if result.NativeTools {
 		effectiveTools = nil
 	}
-	fullResponse, toolCalls, isToolCall, pendingContent, toolErr := filter.ReconcileTerminal(result.Response, effectiveTools)
-	if result.NativeTools && toolErr == nil {
-		toolCalls, isToolCall, toolErr = openai.ResultCalls(result, nil)
+	var (
+		fullResponse   string
+		toolCalls      []openai.ToolCall
+		isToolCall     bool
+		pendingContent string
+		toolErr        error
+	)
+	switch {
+	case len(mixedCalls) > 0:
+		fullResponse = result.Response
+		toolCalls = mixedCalls
+		isToolCall = true
+		if len(result.Response) > len(filter.EmittedText()) {
+			pendingContent = result.Response[len(filter.EmittedText()):]
+		}
+	case continued:
+		fullResponse = result.Response
+		if pending, extends := strings.CutPrefix(result.Response, filter.EmittedText()); extends {
+			pendingContent = pending
+		} else if len(result.Response) > len(filter.EmittedText()) {
+			pendingContent = result.Response[len(filter.EmittedText()):]
+		}
+	default:
+		fullResponse, toolCalls, isToolCall, pendingContent, toolErr = filter.ReconcileTerminal(result.Response, effectiveTools)
+		if result.NativeTools && toolErr == nil {
+			toolCalls, isToolCall, toolErr = openai.ResultCalls(result, nil)
+		}
 	}
 	if toolErr != nil {
 		if park != nil {
@@ -268,7 +357,7 @@ func runACPStream(
 		} else {
 			closeConvSession(conv)
 		}
-		out.CloseError(toolErr)
+		closeFailure(toolErr)
 		return
 	}
 	if deferred {
@@ -279,13 +368,23 @@ func runACPStream(
 	}
 	var retainedContent string
 	if isToolCall {
-		retainedContent = filter.EmittedText()
+		if len(mixedCalls) > 0 {
+			retainedContent = result.Response
+		} else {
+			retainedContent = filter.EmittedText()
+		}
 	}
 	retain(conv, fullResponse, retainedContent, toolCalls, isToolCall)
 
 	finishReason := "stop"
 	if isToolCall {
 		finishReason = "tool_calls"
+		if pendingContent != "" {
+			if err := out.Emit(map[string]any{"content": pendingContent}, nil, nil); err != nil {
+				out.CloseError(err)
+				return
+			}
+		}
 		if err := out.Emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {
 			out.CloseError(err)
 			return

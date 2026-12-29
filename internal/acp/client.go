@@ -60,6 +60,7 @@ type acpReply struct {
 
 type acpUpdate struct {
 	toolEvent
+	tool    *acpReadEvent
 	Kind    string
 	Text    string
 	Content json.RawMessage
@@ -74,7 +75,8 @@ type acpWriteReq struct {
 
 // acpSink queues one session's updates without blocking the shared reader.
 type acpSink struct {
-	observedUpdate bool // Owned by runTurn; a started image job must not be replayed.
+	observedUpdate bool             // Owned by runTurn; a started image job must not be replayed.
+	stagedReads    *acpStagedReads  // Owned by runTurn consuming updates.
 	mu             sync.Mutex
 	callbackID     string
 	items          []acpUpdate
@@ -434,6 +436,9 @@ func (c *acpClient) dispatch(msg acpMessage) {
 			return
 		}
 		u := acpUpdate{toolEvent: p.Update.toolEvent, Kind: p.Update.Kind, Content: p.Update.Content, Used: p.Update.Used, Size: p.Update.Size}
+		if u.Kind == "tool_call" || u.Kind == "tool_call_update" {
+			u.tool = readEvent(msg.Params)
+		}
 		var block struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -489,6 +494,17 @@ func (c *acpClient) answerAgentRequest(msg acpMessage) {
 			sink.push(acpUpdate{Kind: "permission", toolEvent: p.ToolCall})
 		}
 		return
+	}
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(msg.Params, &p) == nil && p.SessionID != "" {
+		c.mu.Lock()
+		sink := c.sessions[p.SessionID]
+		c.mu.Unlock()
+		if sink != nil {
+			sink.push(acpUpdate{Kind: "unsupported_agent_request"})
+		}
 	}
 	_ = c.writeWithTimeout(context.Background(), map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "not supported by cliproxy-antigravity"}}, acpCancelGrace)
 }

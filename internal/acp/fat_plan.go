@@ -27,6 +27,11 @@ type Plan struct {
 	binding           *toolBinding
 	prepareRepair     func() bool
 	parkConv          func(*Conv) bool
+	recovery          *acpRecovery
+	setMixedCalls     func([]openai.ToolCall)
+	isStream          bool
+	stagedLayout      *acpStagedLayout
+	stagedRead        bool
 	full              []media.PromptBlock
 	systemPrompt      string
 	fullMode          int // 0=unset, 1=inline, 2=split
@@ -65,11 +70,11 @@ func BuildBlocks(chatReq openai.CompletionRequest, opts agytypes.Options, cfg co
 }
 
 func BuildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, err error) {
-	blocks, systemPrompt, mediaPaths, stagedPath, _, _, err = buildBlocksFor(chatReq, opts, cfg, splitSystem, "")
+	blocks, systemPrompt, mediaPaths, stagedPath, _, _, _, err = buildBlocksFor(chatReq, opts, cfg, splitSystem, "")
 	return blocks, systemPrompt, mediaPaths, stagedPath, err
 }
 
-func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, promptBytes int, stagedBytes int, err error) {
+func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg config.Config, splitSystem bool, callbackID string) (blocks []media.PromptBlock, systemPrompt string, mediaPaths []string, stagedPath string, promptBytes int, stagedBytes int, stagedLayout *acpStagedLayout, err error) {
 	var attachments []media.PromptBlock
 	var layout *openai.ReplayLayout
 	if cfg.ACPHybridStaging && cfg.MaxPromptAction == config.PromptActionStage && cfg.MaxPromptBytes > 0 && opts.ConversationID == "" && openai.LastAssistantIndex(chatReq.Messages) >= 0 {
@@ -85,7 +90,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		prompt, err = openai.RenderChatPromptWithLayout(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments, nil, openai.CurrentTurnStart(chatReq.Messages), layout)
 	}
 	if err != nil {
-		return nil, "", nil, "", 0, 0, err
+		return nil, "", nil, "", 0, 0, nil, err
 	}
 	tc, _ := openai.ParseToolChoice(chatReq.ToolChoice, chatReq.Tools)
 	hasTools := len(chatReq.Tools) > 0 && tc.Mode != "none"
@@ -94,7 +99,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == config.PromptActionError && totalBytes > cfg.MaxPromptBytes {
 		media.ReleaseRefs(media.PathsFromBlocks(attachments))
 		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", totalBytes, cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "prompt_bytes": totalBytes, "system_prompt_bytes": len(systemPrompt), "user_prompt_bytes": len(prompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
-		return nil, "", nil, "", 0, 0, openai.PromptTooLargeError(totalBytes, cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+		return nil, "", nil, "", 0, 0, nil, openai.PromptTooLargeError(totalBytes, cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 	}
 	if splitSystem && cfg.MaxPromptBytes > 0 && len(systemPrompt) > cfg.MaxPromptBytes {
 		pluginabi.HostLog(callbackID, "warn", fmt.Sprintf("acp-fat systemPrompt.append is %d bytes (> max_prompt_bytes=%d, messages=%d, tools=%d, model=%s); user prompt stays inline unless it also exceeds max_prompt_bytes", len(systemPrompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "system_prompt_bytes": len(systemPrompt), "max_prompt_bytes": cfg.MaxPromptBytes, "model": opts.NativeModel})
@@ -103,7 +108,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
 		trimmedSys, trimmedUsr, dropped, trimErr := trimMiddleForACP(chatReq, opts, cfg, cfg.MaxPromptBytes, splitSystem)
 		if trimErr != nil {
-			return nil, "", nil, "", 0, 0, trimErr
+			return nil, "", nil, "", 0, 0, nil, trimErr
 		}
 		if dropped > 0 {
 			pluginabi.HostLog(callbackID, "info", fmt.Sprintf("trimmed oversized acp prompt (%d -> %d bytes, max_prompt_bytes=%d, dropped %d of %d messages, tools=%d, model=%s)", len(prompt), len(trimmedUsr), cfg.MaxPromptBytes, dropped, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel), map[string]any{"mode": config.ModeACPFat, "prompt_bytes": len(trimmedUsr), "max_prompt_bytes": cfg.MaxPromptBytes, "dropped_messages": dropped, "model": opts.NativeModel})
@@ -128,7 +133,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 				stagedBytes = tailBytes
 				text := inline
 				blocks = []media.PromptBlock{{"type": "text", "text": text}}
-				return append(blocks, attachments...), systemPrompt, mediaPaths, stagedPath, promptBytes, stagedBytes, nil
+				return append(blocks, attachments...), systemPrompt, mediaPaths, stagedPath, promptBytes, stagedBytes, nil, nil
 			}
 		}
 	}
@@ -141,9 +146,10 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		stagedPath, err = stagePrompt(callbackID, cfg, opts, staged, len(chatReq.Messages), len(chatReq.Tools))
 		if err != nil {
 			media.ReleaseRefs(media.PathsFromBlocks(attachments))
-			return nil, "", nil, "", 0, 0, err
+			return nil, "", nil, "", 0, 0, nil, err
 		}
 		stagedBytes = len(staged)
+		stagedLayout = newACPStagedLayout(staged)
 		if splitSystem {
 			text = openai.FileHandoffPromptSystemSplitWithSearch(stagedPath, staged, hasTools, chatReq.WebSearch, mediaPaths...)
 		} else {
@@ -151,7 +157,7 @@ func buildBlocksFor(chatReq openai.CompletionRequest, opts agytypes.Options, cfg
 		}
 	}
 	blocks = []media.PromptBlock{{"type": "text", "text": text}}
-	return append(blocks, attachments...), systemPrompt, mediaPaths, stagedPath, promptBytes, stagedBytes, nil
+	return append(blocks, attachments...), systemPrompt, mediaPaths, stagedPath, promptBytes, stagedBytes, stagedLayout, nil
 }
 
 // StagePrompt writes an oversized prompt for agy to read, or returns 413 so the client compacts
@@ -193,7 +199,7 @@ func (p *Plan) ensureFullFor(splitSystem bool) ([]media.PromptBlock, string, err
 		return p.full, p.systemPrompt, nil
 	}
 	p.clearFullArtifacts()
-	full, systemPrompt, paths, staged, promptBytes, stagedBytes, err := buildBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem, p.callbackID)
+	full, systemPrompt, paths, staged, promptBytes, stagedBytes, stagedLayout, err := buildBlocksFor(p.chatReq, p.opts, p.cfg, splitSystem, p.callbackID)
 	if err != nil {
 		p.fullMode = 0
 		p.full = nil
@@ -207,6 +213,7 @@ func (p *Plan) ensureFullFor(splitSystem bool) ([]media.PromptBlock, string, err
 	p.fullMode = want
 	p.fullMedia = paths
 	p.fullStaged = staged
+	p.stagedLayout = stagedLayout
 	p.fullPromptBytes = promptBytes
 	p.fullStagedBytes = stagedBytes
 	return p.full, p.systemPrompt, nil
@@ -383,6 +390,7 @@ func (p *Plan) planFollowUp(conv *Conv, resumeID string, last int, tc openai.Too
 		var path string
 		if path, err = stagePrompt(p.callbackID, p.cfg, p.opts, staged, len(following), len(p.tools)); err == nil {
 			p.stagedPaths = append(p.stagedPaths, path)
+			p.stagedLayout = newACPStagedLayout(staged)
 			stagedBytes = len(staged)
 			text = FollowUpHandoffPromptForProtocol(path, staged, allowToolsFollow, p.binding != nil, p.chatReq.WebSearch, media.PathsFromBlocks(attachments)...)
 		} else {

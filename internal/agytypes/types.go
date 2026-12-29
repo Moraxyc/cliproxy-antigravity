@@ -72,15 +72,33 @@ type CacheMetricsUsage struct {
 	CachedReadTokens *int `json:"cachedReadTokens"`
 }
 
+// TurnCompletion records ACP turn activity counts without storing payloads.
+type TurnCompletion struct {
+	UnsupportedRequest bool
+	StagedReadOnly     bool
+	StagedRead         bool
+	Stop               string
+	ThoughtBytes       int
+	Calls              int
+	Updates            int
+	Permissions        int
+}
+
+func (c TurnCompletion) CanContinue() bool {
+	return (c.Stop == "" || c.Stop == "end_turn") && !c.UnsupportedRequest && c.Calls == 0 && c.Updates == 0 && c.Permissions == 0
+}
+
 type ClientCall struct {
 	ID, Name  string
 	Arguments json.RawMessage
 }
 type Result struct {
-	CanContinueEmpty bool         `json:"-"`
-	NativeTools      bool         `json:"-"`
-	ClientCalls      []ClientCall `json:"-"`
-	ClientCallError  string       `json:"-"`
+	CanContinueEmpty   bool           `json:"-"`
+	NativeTools        bool           `json:"-"`
+	ClientCalls        []ClientCall   `json:"-"`
+	ClientCallError    string         `json:"-"`
+	Completion         TurnCompletion `json:"-"`
+	ConfirmedReference bool           `json:"-"`
 	ConversationID   string       `json:"conversation_id"`
 	Status           string       `json:"status"`
 	Response         string       `json:"response"`

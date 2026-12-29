@@ -84,13 +84,22 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 	// chunk reached the client.
 	continued := plan.reuse != nil || plan.resumeID != ""
 	var violation *agy.StructuredTOSError
-	if err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil &&
-		(retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err))) {
+	canReplay := err != nil && !errors.As(err, &violation) && canRetryTurn() && ctx.Err() == nil
+	if plan.recovery != nil && canReplay && !boundedReplayMessages(plan.fullMode != 0, plan.messages) {
+		canReplay = false
+	}
+	if canReplay && (retryable || errors.Is(err, ErrResumeFailed) || (continued && sessionGone(err)) || (!opts.WebSearch && plan.recovery.retryIdle(ctx, result, err))) {
 		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
+		ctx = plan.recovery.begin(ctx)
 		plan.executed = "replay"
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
+		previousUsage := result.Usage
 		result, conv, err, _ = runFatOnce(ctx, cfg, opts, plan, wrappedDelta, wrappedThought, onPromptStart, nil, nil, "", false, holdForRepair)
+		if plan.recovery != nil {
+			previousUsage.AddTurn(result.Usage)
+			result.Usage = previousUsage
+		}
 	}
 	if err == nil && result.Status == "SUCCESS" {
 		outcome := plan.cacheMetric
@@ -103,14 +112,30 @@ func Run(parentCtx context.Context, cfg config.Config, opts agytypes.Options, pl
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.CacheMetrics, follow, diag)
 	}
-	if err == nil && conv != nil && (opts.HasTools && cfg.ToolCallRepairAttempts > 0 || cfg.EmptyResponseRepairAttempts > 0) {
+	if err == nil && conv != nil {
 		restoreOpts := opts
 		restoreOpts.OnStreamGrace = nil
 		_, staged, _ := plan.activeStats()
-		result, conv, err = repairTurn(ctx, plan.callbackID, cfg, plan.tools, staged == 0 && !plan.chatReq.WebSearch, result, conv, plan.prepareRepair, plan.parkConv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
+		rc := &xmlRecoveryContext{
+			callbackID:    plan.callbackID,
+			tools:         plan.tools,
+			messages:      plan.messages,
+			webSearch:     plan.chatReq.WebSearch,
+			hasTools:      opts.HasTools && len(plan.tools) > 0,
+			isStream:      plan.isStream,
+			recovery:      plan.recovery,
+			prepareRepair: plan.prepareRepair,
+			parkConv:      plan.parkConv,
+			setMixedCalls: plan.setMixedCalls,
+		}
+		result, conv, err = repairTurnWithRecovery(ctx, cfg, rc, staged == 0 && !plan.chatReq.WebSearch, result, conv, func(ctx context.Context, blocks []media.PromptBlock, conv *Conv) (agytypes.Result, *Conv, error) {
 			next, session, err, _ := runFatOnce(ctx, cfg, restoreOpts, plan, nil, nil, onPromptStart, blocks, conv, "", false, nil)
 			return next, session, err
 		})
+	}
+	if err == nil && plan.recovery != nil && plan.recovery.ctx != nil && plan.recovery.ctx.Err() != nil {
+		closeConvSession(conv)
+		return result, nil, plan.recovery.check()
 	}
 	if u := result.Usage; cfg.ACPCacheMetricsFile != "" && u.Latest != nil {
 		log.Printf("cliproxy-antigravity: ACP cumulative usage prompt_tokens=%d cached_tokens=%d output_tokens=%d thinking_tokens=%d latest_prompt_tokens=%d", u.InputTokens, u.CacheReadTokens, u.OutputTokens, u.ThinkingTokens, u.Latest.InputTokens)
@@ -179,13 +204,37 @@ func runFatOnce(ctx context.Context, cfg config.Config, opts agytypes.Options, p
 	if plan.lookupKey != "" && (reuse != nil || resumeID != "") {
 		SaveActiveSession(plan.lookupKey, sessionID)
 	}
+	if recErr := plan.recovery.check(); recErr != nil {
+		ClearActiveSession(sessionID)
+		c.closeSession(sessionID)
+		return agytypes.Result{}, nil, recErr, false
+	}
 	sink := c.registerWithCallback(sessionID, plan.callbackID)
+	if plan.recovery != nil && !opts.WebSearch && plan.stagedLayout != nil {
+		stagedPath := plan.fullStaged
+		if len(plan.stagedPaths) > 0 {
+			stagedPath = plan.stagedPaths[len(plan.stagedPaths)-1]
+		}
+		if stagedPath != "" {
+			sink.stagedReads = &acpStagedReads{path: stagedPath, pending: make(map[string]acpReadEvent), layout: plan.stagedLayout}
+		}
+	}
 	turnCfg := cfg
 	turnCfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
 	if onPromptStart != nil && turnCfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
 	result, err, retryable := runTurn(ctx, c, sessionID, sink, blocks, onDelta, onThought, true, turnCfg, opts.OnStreamGrace, plan.binding)
+	if result.Completion.StagedRead {
+		plan.stagedRead = true
+	}
+	if plan.recovery != nil {
+		if err != nil && err != errACPCancelConfirmed && err != ErrClientGone {
+			plan.recovery.begin(ctx)
+		} else if err == nil && plan.recovery.ctx != nil && plan.recovery.ctx.Err() != nil {
+			err = plan.recovery.check()
+		}
+	}
 	if err == errACPCancelConfirmed {
 		if retainOnCancel && plan.fullStaged == "" && len(plan.stagedPaths) == 0 {
 			c.unregister(sessionID)
@@ -317,12 +366,15 @@ func (s *FatStream) Execute(parentCtx context.Context) {
 			_, stagedBytes, _ := s.plan.activeStats()
 			return stagedBytes
 		},
-		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry, prepareRepair func() bool, parkConv func(*Conv) bool, onGrace func() error) (agytypes.Result, *Conv, error) {
-			s.plan.prepareRepair = prepareRepair
-			s.plan.parkConv = parkConv
+		func(ctx context.Context, onDelta, onThought func(string) error, onPromptStart func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
+			s.plan.prepareRepair = hooks.prepareRepair
+			s.plan.parkConv = hooks.parkConv
+			s.plan.recovery = hooks.recovery
+			s.plan.setMixedCalls = hooks.setMixedCalls
+			s.plan.isStream = true
 			streamOpts := s.opts
-			streamOpts.OnStreamGrace = onGrace
-			return Run(ctx, s.cfg, streamOpts, s.plan, onDelta, onThought, onPromptStart, canRetry)
+			streamOpts.OnStreamGrace = hooks.onGrace
+			return Run(ctx, s.cfg, streamOpts, s.plan, onDelta, onThought, onPromptStart, hooks.canRetry)
 		},
 		s.plan.retainConv,
 		s.plan.parkFailed,

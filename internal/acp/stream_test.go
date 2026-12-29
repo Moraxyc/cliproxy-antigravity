@@ -76,12 +76,12 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, _ func(string) error, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, _ func(string) error, onThought func(string) error, onPromptStart func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought(strings.Repeat("a", limit)); err != nil {
 					return agytypes.Result{}, nil, err
 				}
-				if !canRetry() {
+				if !hooks.canRetry() {
 					t.Fatal("canRetry should remain true at exact 64 KiB deferred thought")
 				}
 				time.Sleep(25 * time.Millisecond)
@@ -114,7 +114,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought(strings.Repeat("a", limit)); err != nil {
 					return agytypes.Result{}, nil, err
@@ -125,7 +125,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 				if err := onThought("Z"); err != nil {
 					return agytypes.Result{}, nil, err
 				}
-				if canRetry() || stream.Len() == 0 {
+				if hooks.canRetry() || stream.Len() == 0 {
 					t.Fatal("expected stream to flush once reasoning exceeded 64 KiB")
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -159,7 +159,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), _ acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("thinking"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -199,7 +199,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, _, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, _, onThought func(string) error, onPromptStart func(), _ acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("only thought"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -229,7 +229,7 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(runCtx context.Context, _, onThought func(string) error, onPromptStart func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(runCtx context.Context, _, onThought func(string) error, onPromptStart func(), _ acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("partial thought"); err != nil {
 					return agytypes.Result{}, nil, err
@@ -260,12 +260,12 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				if err := onThought("stale-attempt-1"); err != nil {
 					return agytypes.Result{}, nil, err
 				}
-				if !canRetry() {
+				if !hooks.canRetry() {
 					t.Fatal("canRetry should still be true before flush")
 				}
 				onPromptStart()
@@ -304,13 +304,13 @@ func TestRunACPStreamDeferThresholdAndBoundaries(t *testing.T) {
 			agytypes.Options{},
 			true,
 			nil,
-			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta, onThought func(string) error, onPromptStart func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
 				onPromptStart()
 				time.Sleep(20 * time.Millisecond)
 				if err := onThought("immediate"); err != nil {
 					return agytypes.Result{}, nil, err
 				}
-				if canRetry() || stream.Len() == 0 {
+				if hooks.canRetry() || stream.Len() == 0 {
 					t.Fatal("expected immediate emission when acp_defer_stream_start=false")
 				}
 				if err := onDelta("ok"); err != nil {

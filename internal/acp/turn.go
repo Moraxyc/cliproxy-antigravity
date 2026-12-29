@@ -168,6 +168,7 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 	lastUsedTokens := 0
 
 	sawToolCall := false
+	var completion acpCompletion
 	var batch toolBatch
 	if len(bindings) > 0 {
 		batch.binding = bindings[0]
@@ -214,6 +215,10 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 				continue
 			}
 			sink.observedUpdate = true
+			completion.observe(u)
+			if sink.stagedReads != nil {
+				sink.stagedReads.observe(u)
+			}
 			watch.observe(u)
 			switch u.Kind {
 			case "usage_update":
@@ -367,13 +372,24 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 		if batch.reason != "" {
 			pluginabi.HostLog(sink.callbackID, "warn", fmt.Sprintf("ACP client tool rejected final_reason=%s repair_limit=%d %s", batch.reason, cfg.ToolCallRepairAttempts, batch.diagnostic), nil)
 		}
+		completion.stop = res.StopReason
+		if reads := sink.stagedReads; reads != nil && completion.calls > 0 && len(reads.pending) == 0 && !completion.unsupportedRequest && completion.permissions == 0 && completion.stop == "end_turn" && reads.complete() {
+			completion.stagedReadOnly = true
+		}
+		if reads := sink.stagedReads; reads != nil && reads.complete() {
+			completion.stagedRead = true
+		}
 		result := agytypes.Result{
-			CanContinueEmpty: res.StopReason == "end_turn" && !sawToolCall && !batch.active() && strings.TrimSpace(text.String()) == "",
+			CanContinueEmpty: res.StopReason == "end_turn" && !completion.unsupportedRequest && !sawToolCall && !batch.active() && strings.TrimSpace(text.String()) == "",
 			ConversationID:   sessionID, NativeTools: batch.binding != nil, ClientCalls: batch.calls, ClientCallError: batch.reason,
-			Status:   "SUCCESS",
-			Response: text.String(),
-			Thinking: thinking.String(),
-			Usage:    clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
+			Completion:       completion.summary(),
+			Status:           "SUCCESS",
+			Response:         text.String(),
+			Thinking:         thinking.String(),
+			Usage:            clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
+		}
+		if strings.TrimSpace(result.Response) == "" && len(result.ClientCalls) == 0 && result.ClientCallError == "" {
+			completion.logEmpty()
 		}
 		if cfg.ACPCacheMetricsFile != "" {
 			var metricsUsage acpCacheMetricsUsage

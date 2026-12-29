@@ -77,6 +77,16 @@ func (s *ChatStream) HasSent() bool {
 	return s.sentRole
 }
 
+// Probe checks stream liveness via a zero-byte host emit without committing output.
+func (s *ChatStream) Probe() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.emitChunk == nil {
+		return errors.New("stream already closed")
+	}
+	return s.emitChunk(s.streamID, nil)
+}
+
 func (s *ChatStream) sendLocked(delta map[string]any, finishReason *string, usage map[string]any, measurements []pluginabi.UsageMeasurement) error {
 	chunk := MakeChatChunk(s.completionID, s.created, s.model, delta, finishReason, usage, s.conversationID)
 	if !s.rawChunks {

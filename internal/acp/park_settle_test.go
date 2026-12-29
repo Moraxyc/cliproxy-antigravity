@@ -311,8 +311,8 @@ func TestRunACPStreamParksOnExhaustedRepairAndDirectToolError(t *testing.T) {
 			config.Default(),
 			agytypes.Options{HasTools: true},
 			true, nil,
-			func(_ context.Context, _ func(string) error, _ func(string) error, _ func(), _ func() bool, _ func() bool, parkConv func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
-				if !parkConv(conv) {
+			func(_ context.Context, _ func(string) error, _ func(string) error, _ func(), hooks acpStreamHooks) (agytypes.Result, *Conv, error) {
+				if !hooks.parkConv(conv) {
 					t.Fatal("parkConv returned false")
 				}
 				return agytypes.Result{}, nil, pluginabi.NewError("invalid_tool_call", "bad", 422)
@@ -343,7 +343,7 @@ func TestRunACPStreamParksOnExhaustedRepairAndDirectToolError(t *testing.T) {
 			config.Default(),
 			agytypes.Options{HasTools: true},
 			true, nil,
-			func(_ context.Context, onDelta func(string) error, _ func(string) error, _ func(), _ func() bool, _ func() bool, _ func(*Conv) bool, _ func() error) (agytypes.Result, *Conv, error) {
+			func(_ context.Context, onDelta func(string) error, _ func(string) error, _ func(), _ acpStreamHooks) (agytypes.Result, *Conv, error) {
 				_ = onDelta("Checking file.")
 				return agytypes.Result{Status: "SUCCESS", Response: "Checking file.", NativeTools: true, ClientCallError: "unknown_client_tool"}, conv, nil
 			},
