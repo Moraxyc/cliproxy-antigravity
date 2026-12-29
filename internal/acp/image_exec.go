@@ -487,14 +487,26 @@ func generateOneImageAttempt(ctx context.Context, cfg config.Config, coordinator
 	turnCfg.ACPFirstResponseTimeout = 0
 	result, err, retryable := runTurn(ctx, client, sessionID, sink, blocks, nil, nil, false, turnCfg, nil)
 	if err != nil {
-		return nil, "", agytypes.Usage{}, "", agy.HandleTOSFailover(cfg.AccountHome, err), retryable && !sink.observedUpdate
+		err = normalizeImageQuotaError(agy.HandleTOSFailover(cfg.AccountHome, err))
+		return nil, "", agytypes.Usage{}, "", err, retryable && !sink.observedUpdate && !isImageQuotaError(err)
 	}
 
 	if err := ClassifyWarningReply(result.Response); err != nil {
-		return nil, "", agytypes.Usage{}, "", agy.HandleTOSFailover(cfg.AccountHome, err), false
+		err = normalizeImageQuotaError(agy.HandleTOSFailover(cfg.AccountHome, err))
+		return nil, "", agytypes.Usage{}, "", err, false
 	}
 	_, imgBytes, imgMIME, decodedImg, err := findAndDecodeGeneratedImage(brainDir, result.Response, inputHashes...)
 	if err != nil {
+		if isImageMissingError(err) {
+			if isImageQuotaFailureResponse(result.Response) {
+				quotaErr := imageQuotaErrorFromResponse(result.Response)
+				agy.NoteAccountCooldownFromError(cfg.AccountHome, quotaErr)
+				return nil, "", agytypes.Usage{}, "", quotaErr, false
+			}
+			if isImageCapacityFailureResponse(result.Response) {
+				return nil, "", agytypes.Usage{}, "", imageCapacityErrorFromResponse(result.Response), false
+			}
+		}
 		return nil, "", agytypes.Usage{}, "", err, false
 	}
 	imgBytes, imgMIME, err = transcodeDecodedImage(imgBytes, decodedImg, imgMIME, outputFormat)
@@ -502,4 +514,99 @@ func generateOneImageAttempt(ctx context.Context, cfg config.Config, coordinator
 		return nil, "", agytypes.Usage{}, "", err, false
 	}
 	return imgBytes, imgMIME, result.Usage, effectiveModel, nil, false
+}
+
+func isImageQuotaError(err error) bool {
+	var pe *pluginabi.Error
+	return errors.As(err, &pe) && pe.Code == "agy_rate_limit"
+}
+
+func isImageMissingError(err error) bool {
+	var pe *pluginabi.Error
+	return errors.As(err, &pe) && pe.Code == "agy_image_missing"
+}
+
+func isImageQuotaFailureResponse(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, positive := range []string{
+		"image generation quota exceeded", "image generation quota exhausted", "image generation quota reached",
+		"image generation quota has been exhausted", "image generation quota is exhausted",
+		"quota exceeded", "quota exhausted", "quota reached",
+		"quota has been exhausted", "quota has been exceeded", "quota is exhausted", "quota is exceeded",
+	} {
+		if strings.Contains(lower, positive) {
+			return true
+		}
+	}
+	for _, negated := range []string{
+		"not exhausted", "not exceeded", "not reached",
+		"did not exhaust", "did not exceed", "has not been exhausted", "has not been exceeded",
+		"hasn't been exhausted", "hasn't been exceeded",
+		"quota not ", "quota is not", "quota was not",
+	} {
+		if strings.Contains(lower, negated) {
+			return false
+		}
+	}
+	quota := strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") || strings.Contains(lower, "resourceexhausted")
+	exhausted := strings.Contains(lower, "exhausted") || strings.Contains(lower, "exceeded") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "429")
+	return quota && exhausted
+}
+
+func hasImageQuotaEvidence(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "image generation quota") ||
+		strings.Contains(lower, "image quota") ||
+		strings.Contains(lower, "image-generator") ||
+		strings.Contains(lower, "image_generator") ||
+		strings.Contains(lower, "generate_image") ||
+		strings.Contains(lower, "nano-banana")
+}
+
+func normalizeImageQuotaError(err error) error {
+	var pe *pluginabi.Error
+	if !errors.As(err, &pe) || pe.Code != "agy_rate_limit" || pe.RetryAfterSeconds == 0 || !isImageQuotaFailureResponse(pe.Message) || !hasImageQuotaEvidence(pe.Message) {
+		return err
+	}
+	normalized := *pe
+	normalized.RetryAfterSeconds = 0
+	return &normalized
+}
+
+func imageQuotaErrorFromResponse(text string) error {
+	// Image quota is model-scoped and can be exhausted on one image model while
+	// another still serves. Do not attach the long reset as retry_after_seconds:
+	// the host would cool the whole credential instead of retrying on another model.
+	msg := strings.TrimSpace(text)
+	if msg == "" {
+		msg = "Antigravity image generation quota exceeded"
+	}
+	return pluginabi.NewRetryableError("agy_rate_limit", msg, http.StatusTooManyRequests)
+}
+
+func isImageCapacityFailureResponse(text string) bool {
+	lower := strings.ToLower(text)
+	if lower == "" {
+		return false
+	}
+	if agy.IsServerCapacityMessage(text) {
+		return true
+	}
+	for _, negated := range []string{"not a server capacity error", "not a capacity error", "not server capacity", "no capacity error", "without a capacity error"} {
+		if strings.Contains(lower, negated) {
+			return false
+		}
+	}
+	return strings.Contains(lower, "server capacity error")
+}
+
+func imageCapacityErrorFromResponse(text string) error {
+	msg := strings.TrimSpace(text)
+	if msg == "" {
+		msg = "Antigravity image generation upstream is unavailable"
+	}
+	return pluginabi.NewRetryableErrorAfter("agy_service_unavailable", msg, http.StatusServiceUnavailable, 120)
 }

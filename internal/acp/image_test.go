@@ -98,6 +98,10 @@ while IFS= read -r line; do
         echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"img-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"started"}}}}'
         exit 1
       fi
+      if [ -n "$IMG_RPC_ERROR_MESSAGE" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s"}}\n' "$id" "$IMG_RPC_ERROR_MESSAGE"
+        exit 1
+      fi
       if [ "$IMG_TOS_FAIL_EXIT" = "1" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Terms of Service violation","data":{"reason":"TOS_VIOLATION","status":"PERMISSION_DENIED"}}}\n' "$id"
         exit 1
@@ -105,6 +109,17 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       bdir="$HOME/.gemini/antigravity-cli/brain/$sid"
       mkdir -p "$bdir"
+      if [ -n "$IMG_QUOTA_RESPONSE" ] && { [ -z "$IMG_QUOTA_ONCE_MARKER" ] || [ ! -f "$IMG_QUOTA_ONCE_MARKER" ]; }; then
+        if [ -n "$IMG_QUOTA_ONCE_MARKER" ]; then : > "$IMG_QUOTA_ONCE_MARKER"; fi
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" "$IMG_QUOTA_RESPONSE"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
+        continue
+      fi
+      if [ -n "$IMG_CAPACITY_RESPONSE" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" "$IMG_CAPACITY_RESPONSE"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
+        continue
+      fi
       ext="${IMG_FIXTURE_EXT:-png}"
       out="$bdir/generated-$session_n.$ext"
       cp "$IMG_FIXTURE_PATH" "$out"
@@ -1176,4 +1191,224 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 		return nil, "", pluginabi.NewError("agy_image_transcode_failed", "generated image failed decode validation: "+err.Error(), http.StatusBadGateway)
 	}
 	return transcodeDecodedImage(data, img, currentMIME, targetFormat)
+}
+
+func TestImageGenerationQuotaExhaustedReturnsRateLimitWithoutRetryAndDoesNotCoolAccount(t *testing.T) {
+	agy.AccountCooldowns.Reset()
+	t.Cleanup(agy.AccountCooldowns.Reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, config.ModeACP, pngFixture, "png")
+	t.Setenv("IMG_QUOTA_RESPONSE", `generate_image → ERROR: image generation quota exceeded, try again later:\ntransport error (ResourceExhausted, HTTP 429):\nYou have exhausted your capacity on this model.\nYour quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)`)
+	t.Setenv("IMG_QUOTA_ONCE_MARKER", filepath.Join(t.TempDir(), "quota-once"))
+
+	req := pluginabi.ExecutorRequest{
+		Model:        imageModelID,
+		Format:       ImageFormat,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	}
+	_, err := ExecuteImage(req)
+	if err == nil {
+		t.Fatal("expected image quota failure")
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable=true", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	if pe.RetryAfterSeconds != 0 {
+		t.Fatalf("retry after = %d, want 0 so the host does not globally cool the credential for a model-scoped image quota", pe.RetryAfterSeconds)
+	}
+
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt for image quota failure, got %d: %q", len(lines), string(promptsRaw))
+	}
+
+	cfg, err := config.WithAccount(config.Current(), map[string]any{"home": home})
+	if err != nil {
+		t.Fatalf("WithAccount: %v", err)
+	}
+	if coolingErr := agy.AccountCoolingError(cfg); coolingErr != nil {
+		t.Fatalf("image quota must not cool the whole account for text models: %v", coolingErr)
+	}
+
+	resp, err := ExecuteImage(req)
+	if err != nil {
+		t.Fatalf("expected later image request on the same account to run, got: %v", err)
+	}
+	if len(resp.Payload) == 0 {
+		t.Fatal("expected a generated image payload on the later request")
+	}
+	promptsRaw, readErr = os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log after later request: %v", readErr)
+	}
+	lines = strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected the later request to run one prompt (total 2), got %d: %q", len(lines), string(promptsRaw))
+	}
+}
+
+func TestImageQuotaRPCErrorNormalizesRetryAfterAndPreservesUnrelated(t *testing.T) {
+	agy.AccountCooldowns.Reset()
+	t.Cleanup(agy.AccountCooldowns.Reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, config.ModeACP, pngFixture, "png")
+	t.Setenv("IMG_RPC_ERROR_MESSAGE", "image generation quota exceeded. Your quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)")
+
+	_, err := ExecuteImage(pluginabi.ExecutorRequest{
+		Model:        imageModelID,
+		Format:       ImageFormat,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	})
+	if err == nil {
+		t.Fatal("expected image quota RPC error")
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable=true", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	if pe.RetryAfterSeconds != 0 {
+		t.Fatalf("image quota RPC retry after = %d, want 0", pe.RetryAfterSeconds)
+	}
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt, got %d: %q", len(lines), string(promptsRaw))
+	}
+
+	unrelated := &pluginabi.Error{
+		Code:              "agy_rate_limit",
+		Message:           "Antigravity weekly limit for Gemini Models is exhausted; resets in 4h43m57s.",
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: 17037,
+	}
+	if got := pluginabi.AsError(normalizeImageQuotaError(unrelated)); got.RetryAfterSeconds != 17037 {
+		t.Fatalf("unrelated quota retry after = %d, want 17037", got.RetryAfterSeconds)
+	}
+	coordinator := &pluginabi.Error{
+		Code:              "agy_rate_limit",
+		Message:           "Quota exceeded for coordinator gemini-4-hydrogen-low. Resets in 4h43m57s.",
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: 17037,
+	}
+	if got := pluginabi.AsError(normalizeImageQuotaError(coordinator)); got.RetryAfterSeconds != 17037 {
+		t.Fatalf("coordinator quota retry after = %d, want 17037", got.RetryAfterSeconds)
+	}
+}
+
+func TestImageCapacityFailureResponseReturnsServiceUnavailable(t *testing.T) {
+	agy.AccountCooldowns.Reset()
+	t.Cleanup(agy.AccountCooldowns.Reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, config.ModeACP, pngFixture, "png")
+	t.Setenv("IMG_CAPACITY_RESPONSE", `Unable to generate the requested image due to a server capacity error from generate_image:\ntransport error (Unavailable, HTTP 503): No capacity available for model gemini-nano-banana-3 on the server:\nUNAVAILABLE (code 503): No capacity available for model gemini-nano-banana-3 on the server.`)
+
+	_, err := ExecuteImage(pluginabi.ExecutorRequest{
+		Model:        imageModelID,
+		Format:       ImageFormat,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	})
+	if err == nil {
+		t.Fatal("expected image capacity failure")
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != "agy_service_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_service_unavailable/503 retryable=true", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	if pe.RetryAfterSeconds != 120 {
+		t.Fatalf("retry after = %d, want 120", pe.RetryAfterSeconds)
+	}
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt for capacity failure, got %d: %q", len(lines), string(promptsRaw))
+	}
+}
+
+func TestImageMaintenanceResponseReturnsServiceUnavailable(t *testing.T) {
+	agy.AccountCooldowns.Reset()
+	t.Cleanup(agy.AccountCooldowns.Reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, config.ModeACP, pngFixture, "png")
+	t.Setenv("IMG_CAPACITY_RESPONSE", "The image-generator is unavailable (code 503). This is not a server capacity error; the service is down for maintenance.")
+
+	_, err := ExecuteImage(pluginabi.ExecutorRequest{
+		Model:        imageModelID,
+		Format:       ImageFormat,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	})
+	if err == nil {
+		t.Fatal("expected service unavailable")
+	}
+	pe := pluginabi.AsError(err)
+	if pe.Code != "agy_service_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 120 {
+		t.Fatalf("got %s/%d retryable=%v retry_after=%d, want agy_service_unavailable/503 retryable=true retry_after=120", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt, got %d: %q", len(lines), string(promptsRaw))
+	}
+}
+
+func TestIsImageCapacityFailureResponse(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"No capacity available for model gemini-nano-banana-3 on the server", true},
+		{"Unable to generate the requested image due to a server capacity error from generate_image", true},
+		{"The image-generator is unavailable (code 503). This is not a server capacity error; the service is down for maintenance.", true},
+		{"I cannot create this image because it violates the content policy. This is not a server capacity error.", false},
+		{"Image generation quota exceeded. RESOURCE_EXHAUSTED (code 429)", false},
+	} {
+		if got := isImageCapacityFailureResponse(tc.text); got != tc.want {
+			t.Fatalf("isImageCapacityFailureResponse(%q) = %t, want %t", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestIsImageQuotaFailureResponse(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"observed_image_generator_quota", "generate_image → ERROR: image generation quota exceeded, try again later:\ntransport error (ResourceExhausted, HTTP 429):\nYou have exhausted your capacity on this model.\nYour quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)", true},
+		{"resource_exhausted_code_429", "RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model.", true},
+		{"quota_mention_not_exhaustion", "I cannot determine the image generation quota because image-generator is unavailable.", false},
+		{"negated_exhaustion", "Image generation quota was not exceeded and remains available.", false},
+		{"depletion_wording_still_exhausted", "Image generation quota exceeded: no quota remaining. RESOURCE_EXHAUSTED (code 429)", true},
+		{"uncertain_reset_time_still_exhausted", "Image generation quota exceeded. Cannot determine the reset time.", true},
+		{"unrelated_image_generation_text", "The image generation quota setting is documented in the README.", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isImageQuotaFailureResponse(tc.text); got != tc.want {
+				t.Fatalf("isImageQuotaFailureResponse(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
 }
