@@ -29,6 +29,7 @@ if [ "$1" != "acp" ]; then
 fi
 echo "$$" >> "$ACP_PID_LOG"
 session_n=0
+prompt_n=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
@@ -48,7 +49,17 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
+      if [ -f "$ACP_PROMPT_LOG.replies" ]; then
+        prompt_n=$((prompt_n + 1))
+        reply=$(sed -n "${prompt_n}p" "$ACP_PROMPT_LOG.replies")
+        [ -n "$reply" ] || reply='"STOP"'
+        if [ -n "$ACP_TEST_UPDATE" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"%s","content":{"type":"text","text":"planning"}}}}\n' "$sid" "$ACP_TEST_UPDATE"
+        fi
+      else
+        reply="\"acp ok ($sid)\""
+      fi
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$reply"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
       ;;
     session/close)

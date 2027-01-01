@@ -75,8 +75,8 @@ type acpWriteReq struct {
 
 // acpSink queues one session's updates without blocking the shared reader.
 type acpSink struct {
-	observedUpdate bool             // Owned by runTurn; a started image job must not be replayed.
-	stagedReads    *acpStagedReads  // Owned by runTurn consuming updates.
+	observedUpdate bool            // Owned by runTurn; a started image job must not be replayed.
+	stagedReads    *acpStagedReads // Owned by runTurn consuming updates.
 	mu             sync.Mutex
 	callbackID     string
 	items          []acpUpdate

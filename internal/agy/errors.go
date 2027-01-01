@@ -651,6 +651,14 @@ func IdleBanner(body string, partial bool) bool {
 	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, strings.TrimLeftFunc(tail, unicode.IsSpace))))
 }
 
+func StreamIdleError(text string) error {
+	msg := strings.TrimSpace(text)
+	if strings.HasPrefix(msg, "⚠") && !strings.ContainsAny(msg, "\r\n") && IdleBanner(WarningBody(msg), false) {
+		return pluginabi.NewRetryableError("agy_upstream_stream_timeout", "Antigravity upstream stream idle timeout", http.StatusGatewayTimeout)
+	}
+	return nil
+}
+
 // IsErrorBanner reports whether msg is a leading ⚠ upstream error banner
 // emitted by agy as assistant content instead of a hard RPC/process failure.
 func IsErrorBanner(msg string) bool {
@@ -830,8 +838,8 @@ func ClassifyFailure(err error, structured StructuredError, hasStructured bool, 
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pluginabi.NewRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
 	}
-	if strings.HasPrefix(msg, "⚠") && IdleBanner(WarningBody(msg), false) {
-		return pluginabi.NewRetryableError("agy_upstream_stream_timeout", "Antigravity upstream stream idle timeout", http.StatusGatewayTimeout)
+	if idle := StreamIdleError(msg); idle != nil {
+		return idle
 	}
 	if hasNotFoundBannerLine(msg) {
 		return pluginabi.NewRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)

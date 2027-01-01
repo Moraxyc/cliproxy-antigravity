@@ -69,11 +69,11 @@ func (r *acpRecovery) close() {
 
 // retryIdle retries a completed upstream idle timeout without native tool activity.
 func (r *acpRecovery) retryIdle(ctx context.Context, result agytypes.Result, err error) bool {
-	if r == nil || r.reset == nil || !result.Completion.CanContinue() {
+	if r == nil || r.reset == nil || result.Completion.Stop != "end_turn" || !result.Completion.CanContinue() {
 		return false
 	}
 	pe := pluginabi.AsError(err)
-	if (pe.Code != "agy_upstream_stream_timeout" && pe.Code != "agy_timeout") || !pe.Retryable || pe.RetryAfterSeconds != 0 {
+	if pe.Code != "agy_upstream_stream_timeout" || !pe.Retryable || pe.RetryAfterSeconds != 0 {
 		return false
 	}
 	const delay = 250 * time.Millisecond

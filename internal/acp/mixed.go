@@ -155,7 +155,7 @@ func confirmMixedACP(ctx context.Context, cfg config.Config, rc *xmlRecoveryCont
 	}
 	var body string
 	switch {
-	case strings.HasPrefix(block, "<function_calls>"): 
+	case strings.HasPrefix(block, "<function_calls>"):
 		body = block
 	case strings.HasPrefix(block, "```tool_calls\n"), strings.HasPrefix(block, "```tool_calls\r\n"):
 		if !strings.HasSuffix(block, "\n```") {

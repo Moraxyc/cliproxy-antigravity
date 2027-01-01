@@ -152,10 +152,10 @@ func classifyACPBanner(banner string, strict bool) error {
 	}
 	lower := strings.ToLower(banner)
 	if body := agy.WarningBody(banner); strings.HasPrefix(body, agy.IdleBannerPrefix) {
-		if strict || !agy.IdleBanner(body, false) {
+		if strict {
 			return nil
 		}
-		return agy.ClassifyError(errors.New("⚠ "+body), "")
+		return agy.StreamIdleError("⚠ " + body)
 	}
 	// NOT_FOUND is classified only as the exact standalone leading banner; a
 	// trailing or multi-line explanation is ordinary reply text.

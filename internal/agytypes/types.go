@@ -99,14 +99,14 @@ type Result struct {
 	ClientCallError    string         `json:"-"`
 	Completion         TurnCompletion `json:"-"`
 	ConfirmedReference bool           `json:"-"`
-	ConversationID   string       `json:"conversation_id"`
-	Status           string       `json:"status"`
-	Response         string       `json:"response"`
-	Thinking         string       `json:"thinking,omitempty"`
-	Error            string       `json:"error"`
-	DurationSeconds  float64      `json:"duration_seconds"`
-	NumTurns         int          `json:"num_turns"`
-	Usage            Usage        `json:"usage"`
+	ConversationID     string         `json:"conversation_id"`
+	Status             string         `json:"status"`
+	Response           string         `json:"response"`
+	Thinking           string         `json:"thinking,omitempty"`
+	Error              string         `json:"error"`
+	DurationSeconds    float64        `json:"duration_seconds"`
+	NumTurns           int            `json:"num_turns"`
+	Usage              Usage          `json:"usage"`
 	// DeniedActions lists native tool calls print mode soft-denied. agy
 	// cancels the turn on the first one, so it explains an empty response.
 	DeniedActions []DeniedAction     `json:"denied_actions"`

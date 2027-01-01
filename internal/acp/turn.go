@@ -382,11 +382,11 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 		result := agytypes.Result{
 			CanContinueEmpty: res.StopReason == "end_turn" && !completion.unsupportedRequest && !sawToolCall && !batch.active() && strings.TrimSpace(text.String()) == "",
 			ConversationID:   sessionID, NativeTools: batch.binding != nil, ClientCalls: batch.calls, ClientCallError: batch.reason,
-			Completion:       completion.summary(),
-			Status:           "SUCCESS",
-			Response:         text.String(),
-			Thinking:         thinking.String(),
-			Usage:            clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
+			Completion: completion.summary(),
+			Status:     "SUCCESS",
+			Response:   text.String(),
+			Thinking:   thinking.String(),
+			Usage:      clampACPUsage(acpUsageToAgy(res.Usage), lastUsedTokens, sawToolCall),
 		}
 		if strings.TrimSpace(result.Response) == "" && len(result.ClientCalls) == 0 && result.ClientCallError == "" {
 			completion.logEmpty()
@@ -398,6 +398,12 @@ func runTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink,
 			}
 		}
 		c.lastDone.Store(time.Now().UnixNano())
+		// Replay is decided before the stream's final warning classification.
+		if cfg.ACPRecoveryTimeout > 0 && !cfg.UseNativeMCPTools() && onDelta != nil {
+			if err := agy.StreamIdleError(result.Response); err != nil {
+				return result, err, false
+			}
+		}
 		return result, nil, false
 	}
 }

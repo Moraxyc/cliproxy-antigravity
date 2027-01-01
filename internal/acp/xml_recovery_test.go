@@ -209,7 +209,10 @@ func TestRecoveryRetryIdleAndBoundedReplay(t *testing.T) {
 	r := &acpRecovery{timeout: 2 * time.Second, reset: func() bool { resetCalled = true; return true }}
 	defer r.close()
 	result := agytypes.Result{Completion: agytypes.TurnCompletion{Stop: "end_turn"}}
-	ready := r.retryIdle(context.Background(), result, pluginabi.NewRetryableError("agy_timeout", "idle", 504))
+	if r.retryIdle(t.Context(), result, pluginabi.NewRetryableError("agy_timeout", "local stall", 504)) || resetCalled {
+		t.Fatal("local timeout must not replay an unfinished prompt")
+	}
+	ready := r.retryIdle(t.Context(), result, ClassifyWarningReply(idleBanner))
 	if !ready || !resetCalled {
 		t.Fatalf("expected retryIdle to trigger reset, ready=%t resetCalled=%t", ready, resetCalled)
 	}
