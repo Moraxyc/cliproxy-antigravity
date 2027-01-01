@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Align with CLIProxyAPI `v8.2.0`. Use the v8 plugin quota and model refresh endpoints. The host still serves plugin-owned `/v0/management/agy/*` routes. ABI v2 is unchanged. Keep schema `v13` (`v12` fallback) because the plugin does not implement session binding (`v14`–`v16`).
+
 ## [0.18.0] - 2026-12-29
 
 ### Added

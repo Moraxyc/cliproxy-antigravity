@@ -39,6 +39,8 @@ Panel notes:
 
 Without an enabled `agy` auth file, no `agy` models are registered. An auth file omitting `home` uses the CLIProxyAPI process `HOME`.
 
+`POST /v8/management/plugins/cliproxy-antigravity/models/refresh` re-registers static and per-account models with CLIProxyAPI. Discovery can reuse the account catalog (1 minute) and the resident ACP worker’s model list (1 hour).
+
 ### Routing Across Accounts
 
 For new chats without `conversation_id`, CLIProxyAPI selects an eligible account using `routing.strategy` (`round-robin`, `fill-first`, or `weighted-round-robin` with numeric `weight` fields in auth files). Warm ACP turns emit `X-AGY-ACP-Transcript` for soft affinity and fall back cleanly when the pinned account is cooling down.
@@ -51,7 +53,7 @@ With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quota
    - `GET /v0/management/agy/limits` (default account, or `?file=<auth-file.json>` for a single Antigravity account; add `&refresh=1` to bypass the cache)
    - `GET /v0/management/agy/accounts` (account list with host runtime status, host-registered models, and already-cached limits without probing; add `?limits=1` to probe missing limits with concurrency capped at 4, or `?refresh=1` to force-refresh)
    - `POST /v0/management/agy/accounts/reset-cooldown` (clears plugin local cooldown cache and calls `host.routing.reset_cooldown` for the matching `auth_index` or `file` without modifying token files)
-2. **CLIProxyAPI Quota API**: implements `quota_provider` (`quota.identifier`, `quota.describe`, `quota.fetch`, `quota.reset`), backing `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota`. `quota.reset` clears the plugin's local runtime exhaustion cache and marks cached usage limits stale (remote Antigravity quota still refreshes on Google's schedule). If `agy usage` reports an account verification challenge, `quota.fetch` returns the non-retryable `agy_validation_required` plugin error (including the validated Google continuation URL when available) instead of serving stale cached quota, and `/v0/management/agy/{accounts,limits}` expose `code: "agy_validation_required"` and `verification_url` for the accounts page without disabling or cooling the credential.
+2. **CLIProxyAPI Quota API**: Use `GET`, `POST`, or `DELETE` on `/v8/management/plugins/cliproxy-antigravity/quota` to describe, fetch, or reset quota. `quota.reset` clears the plugin's local runtime exhaustion cache and marks cached usage limits stale (remote Antigravity quota still refreshes on Google's schedule). If `agy usage` reports an account verification challenge, `quota.fetch` returns the non-retryable `agy_validation_required` plugin error (including the validated Google continuation URL when available) instead of serving stale cached quota, and `/v0/management/agy/{accounts,limits}` expose `code: "agy_validation_required"` and `verification_url` for the accounts page without disabling or cooling the credential.
 3. **Response Headers** (forwarded when `requests.passthrough-headers: true` is set in CLIProxyAPI):
    - `X-AGY-Limit-Group`
    - `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset` (and `5h` / window equivalents)
