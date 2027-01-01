@@ -49,6 +49,7 @@ To prevent command injection, binary substitution, or PATH manipulation attacks:
 
 - **Safe Defaults**: `dangerously_skip_permissions` defaults to `false`.
 - **Sandbox Mode**: When `sandbox: true` is configured in `config.yaml`, the `--sandbox` flag is passed to `agy`, enforcing strict workspace boundaries on internal tool execution.
+- **XML stream recovery**: With `acp_recovery_timeout` enabled, the model can request one new inspection using a declared `read_file`, `search_files`, `web_search`, `web_extract`, `skills_list`, `skill_view`, `find_path`, `grep`, `list_directory`, or `diagnostics` tool. Auto-approval can let the model contact a URL it chooses. Require client approval for `web_search` and `web_extract` or omit them from the tool list.
 
 ---
 

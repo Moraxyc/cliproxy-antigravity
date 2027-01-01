@@ -8,7 +8,7 @@
 | Prompt delivery | Piped to `stdin` with `--disable-slash-commands` | Inline JSON-RPC `session/new` + `session/prompt` | `session/new` (with `_meta.antigravity.systemPrompt.append`) / `session/resume` / `session/prompt` |
 | Multi-turn reuse | Explicit `conversation_id` (`agy.v1.*`) via `--conversation` | In-memory transcript-fingerprinted cache (30m idle TTL, max 256) | In-memory cache + disk index (`acp-sessions.json`, 7d TTL / 2048 cap) + soft affinity (`acp-affinity.json`) |
 | Oversized prompts | Private temp file (`stage`) or HTTP `413` (`error`) | Private temp file (`stage`), middle `trim`, or HTTP `413` (`error`) | `<workdir>/cpa-stage/<account>/turn-*/prompt.txt` (`stage`), middle `trim`, or HTTP `413` (`error`) |
-| Client tools | HTTP 400 | Native MCP | Native MCP |
+| Client tools | HTTP 400 | Native MCP or XML | Native MCP or XML |
 | Multimodal blocks | Current-turn `image_url` (`data:image/`, `https://`), `input_audio`, `video_url`/`input_video`, `file`/`input_file` (`@path`) | Images + `input_audio`, `file`/`input_file` (`resource_link`); current-turn video routes to `print` | Same as `acp-thin` |
 | Thinking output | From `agy` response when present | Streaming `agent_thought_chunk` -> `reasoning_content` (non-streaming ignored) | `agent_thought_chunk` -> `reasoning_content` (streaming & non-streaming) |
 | Inline `⚠` error guard | Enabled (`StreamGuard` + `PrintResultError`) | Enabled (`StreamGuard` + `ClassifyWarningReply`) | Enabled |
@@ -64,7 +64,10 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 ## Client-Side Tool Calling
 
-ACP registers the effective `tools[]` catalog with `agy` through `cliproxy-antigravity-mcp` over stdio. Equivalent catalogs reuse registrations within a worker. The helper declares tools; the client executes validated OpenAI `tool_calls` and returns results in the next request. Unknown names, undeclared arguments and simulated results are rejected. Keep the helper on PATH.
+Both ACP profiles start `agy acp` with `--disable-telemetry` and return validated OpenAI `tool_calls` for the client to execute. Send results in the next request.
+
+- `acp_tool_protocol: native` (default): keep `cliproxy-antigravity-mcp` on PATH. The stdio helper declares tools to `agy`. A worker reuses equivalent catalogs.
+- `acp_tool_protocol: xml`: the model emits `<function_calls>` in text. With `acp_recovery_timeout` enabled, a stream can retry an idle turn once while output is deferred, confirm calls mixed with prose, or request one fresh [read-only inspection](../SECURITY.md#5-sandboxing--permission-model) after discarding a malformed batch.
 
 ## Images
 

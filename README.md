@@ -29,7 +29,7 @@ Google Antigravity
 >
 > **Added in this fork:**
 > - **ACP profiles**: `acp` aliases `acp-thin` for in-memory session reuse. `acp-fat` adds persistent resume, transcript affinity, system prompt controls and non-streaming reasoning.
-> - **Client tools**: ACP registers tools through a native stdio MCP helper and returns validated calls to the client for execution. Print mode rejects requests with client tools.
+> - **Client tools**: ACP uses native stdio MCP by default or XML with `acp_tool_protocol: xml`. The client executes validated calls. Print mode rejects requests with client tools.
 > - **Images**: Enable `image_generation_enabled: true` in ACP mode to use `nano-banana` for [image generation and editing](docs/modes-and-features.md#images).
 > - **Web Search (`search_web`)**: Detects Gemini `googleSearch` / `google_search` / `googleSearchRetrieval` as well as OpenAI (`web_search` / `web_search_*`) and Anthropic (`web_search_20250305`) built-in search tools in `OriginalRequest`, respecting `tool_choice: none` and rejecting unenforceable domain/usage limits with HTTP `400`, while keeping filesystem/shell/editor/browser/URL-fetching restricted and isolating ACP sessions.
 > - **Quota & model metadata**: `X-Antigravity-Quota-{5h,1d,7d}-{Remaining-Fraction,Reset}` response headers, `Retry-After` extraction and runtime group cooldowns (including ACP inline `⚠` warning banners), and populated `ContextLength` / `MaxCompletionTokens` limits for `gemini-*`, `claude-*`, and `gpt-oss-*`.
@@ -64,7 +64,7 @@ nix build
 
 The shared library is installed at `result/lib/cliproxyapi/plugins/<os>/<arch>/cliproxy-antigravity.<ext>`.
 
-For ACP client tools, put the release archive's `cliproxy-antigravity-mcp` (`.exe` on Windows) on the PATH inherited by `agy`. Nix installs the helper in `result/bin/`.
+For native MCP client tools, put the release archive's `cliproxy-antigravity-mcp` (`.exe` on Windows) on the PATH inherited by `agy`. Nix installs the helper in `result/bin/`.
 
 ### 2. Enable in CLIProxyAPI `config.yaml`
 

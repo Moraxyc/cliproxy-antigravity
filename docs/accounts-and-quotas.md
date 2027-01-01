@@ -61,6 +61,8 @@ With `limits_tracking: true` (default), the plugin reads weekly and 5-hour quota
    - `X-Antigravity-Quota-1d-Remaining-Fraction`, `X-Antigravity-Quota-1d-Reset`
    - `X-Antigravity-Quota-7d-Remaining-Fraction`, `X-Antigravity-Quota-7d-Reset`
 
+Background usage polling skips cooling accounts and accounts with all known quota groups exhausted until reset. After a terminal account error, polling pauses for 15 minutes. Explicit invalidation and binary changes bypass these checks.
+
 ### Error Classification & Runtime Cooldowns
 
 - Client payload faults return `request_scoped` (`400`) without cooling down credentials; unrecognized models return `model_not_found` (`404`); pre-connection network/dial/TLS errors return `transient_transport` (`502`) so CLIProxyAPI retries without cooling credentials.
