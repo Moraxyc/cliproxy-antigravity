@@ -4,9 +4,23 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-02
+
+### Added
+
+- Select XML client tools with `acp_tool_protocol: xml` in either ACP profile. Native stdio MCP remains the default.
+- Set `acp_recovery_timeout` to give XML streams a shared deadline for replay, confirmation and repair. Enable `acp_repair_parameter_tags` for local tag repair. Both options default to off (#110).
+
 ### Changed
 
+- Disable ACP telemetry, cache worker models for one hour and refresh them on session resume.
+- Skip background usage checks during account cooldowns and full quota exhaustion. Back off for 15 minutes after terminal usage errors.
 - Align with CLIProxyAPI `v8.2.0`. Use the v8 plugin quota and model refresh endpoints. The host still serves plugin-owned `/v0/management/agy/*` routes. ABI v2 is unchanged. Keep schema `v13` (`v12` fallback) because the plugin does not implement session binding (`v14`–`v16`).
+
+### Fixed
+
+- Recognize a completed upstream idle timeout before deciding whether to replay an XML stream. Retry at most once before output, with no native tool activity. Local timeouts never trigger this replay (#110).
+- Give intercepted MCP calls time to finish before sending a fallback `session/cancel`.
 
 ## [0.18.0] - 2026-12-29
 
